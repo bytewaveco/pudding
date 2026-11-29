@@ -140,6 +140,34 @@ test('eventually catches finite counterexample when a fault drops the only messa
   )
 })
 
+test('eventually checks <>Q from initial states so non-absorbing milestones pass', () => {
+  interface PipelineState {
+    stage: 'start' | 'authorized' | 'archived'
+  }
+
+  const report = checkModel<PipelineState>({
+    init: () => ({ stage: 'start' }),
+    actions: {
+      authorize: (s) => (s.stage === 'start' ? { stage: 'authorized' } : undefined),
+      archive: (s) => (s.stage === 'authorized' ? { stage: 'archived' } : undefined),
+    },
+    eventually: {
+      'passes through authorized': (s) => s.stage === 'authorized',
+    },
+    leadsTo: {
+      'always returns to authorized (recurrence)': {
+        from: () => true,
+        to: (s) => s.stage === 'authorized',
+      },
+    },
+  })
+
+  assert.equal(report.ok, false)
+  assert.equal(report.violations.length, 1)
+  assert.equal(report.violations[0]?.section, 'leads-to')
+  assert.equal(report.violations[0]?.property, 'always returns to authorized (recurrence)')
+})
+
 test('weak fairness distinguishes unfair starvation cycles from genuinely fair cycles', () => {
   interface WorkerState {
     phase: 'ready' | 'retrying' | 'done'
@@ -621,6 +649,74 @@ model('broken counter', {
     assert.match(output, /eventually "always reaches 3" violated/)
     assert.match(output, /repeats from step/)
     assert.doesNotMatch(output, /Serialized Error:/)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('model() coexists with the pudding() Vitest plugin and isolates section property names', () => {
+  const dir = mkdtempSync(join(FIXTURES, '.tmp-model-plugin-'))
+
+  try {
+    const modelImport = join(ROOT, 'src', 'model.ts')
+
+    writeFileSync(
+      join(dir, 'vitest.config.ts'),
+      `import { defineConfig } from 'vitest/config'
+import { pudding } from '@bytewaveco/pudding/vitest'
+
+export default defineConfig({
+  plugins: [pudding()],
+})
+`,
+    )
+    writeFileSync(
+      join(dir, 'sample.law.ts'),
+      `import { domain, expect, law } from '@bytewaveco/pudding'
+
+law('boolean double negation', domain<boolean>(), (b) => {
+  expect(!!b).toBe(b)
+})
+`,
+    )
+    writeFileSync(
+      join(dir, 'sample.model.test.ts'),
+      `import { model } from ${JSON.stringify(modelImport)}
+
+model('coexists with laws', {
+  init: () => ({ step: 'start' as 'start' | 'done' }),
+  actions: {
+    finish: (s) => (s.step === 'start' ? { step: 'done' } : undefined),
+  },
+  invariants: {
+    'same name across sections': (s) => s.step === 'start' || s.step === 'done',
+  },
+  canReach: {
+    'same name across sections': {
+      from: (s) => s.step === 'start',
+      to: (s) => s.step === 'done',
+    },
+  },
+  leadsTo: {
+    'same name across sections': {
+      from: (s) => s.step === 'start',
+      to: (s) => s.step === 'done',
+    },
+  },
+  terminal: (s) => s.step === 'done',
+})
+`,
+    )
+
+    const run = spawnSync('npx', ['vitest', 'run', '--root', dir, '--reporter=verbose'], {
+      cwd: ROOT,
+      encoding: 'utf8',
+    })
+    assert.equal(run.status, 0, `${run.stdout}\n${run.stderr}`)
+    assert.match(run.stdout, /boolean double negation/)
+    assert.match(run.stdout, /coexists with laws/)
+    assert.match(run.stdout, /can reach: same name across sections/)
+    assert.match(run.stdout, /leads to: same name across sections/)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
