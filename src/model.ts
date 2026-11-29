@@ -783,7 +783,9 @@ function checkLivenessProperty<State>(
   const queue: number[] = []
 
   for (const node of nodes) {
-    if (!satisfiesTo[node.id] && satisfiesFrom[node.id]) {
+    const isStart = kind === 'eventually' ? node.parent === -1 : Boolean(satisfiesFrom[node.id])
+
+    if (!satisfiesTo[node.id] && isStart) {
       triggers.push(node.id)
       reachableAvoid.add(node.id)
       avoidOrigin.set(node.id, node.id)
