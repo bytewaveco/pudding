@@ -193,6 +193,159 @@ test('weak fairness distinguishes unfair starvation cycles from genuinely fair c
   assert.ok(intermittent.violations[0]?.cycle && intermittent.violations[0].cycle.length >= 2)
 })
 
+test('strongFair rules out intermittent-enable retry loops while still catching unfair-free sub-SCCs', () => {
+  interface RetryState {
+    phase: 'ready' | 'retrying' | 'stuck_a' | 'stuck_b' | 'done'
+  }
+
+  const retryLoopPasses = checkModel<RetryState>({
+    init: () => ({ phase: 'ready' }),
+    actions: {
+      retry: (s) =>
+        s.phase === 'ready'
+          ? { phase: 'retrying' }
+          : s.phase === 'retrying'
+            ? { phase: 'ready' }
+            : undefined,
+      complete: (s) => (s.phase === 'ready' ? { phase: 'done' } : undefined),
+    },
+    strongFair: ['complete'],
+    eventually: {
+      'work completes': (s) => s.phase === 'done',
+    },
+  })
+  assert.equal(retryLoopPasses.ok, true)
+
+  const subSccStillCaught = checkModel<RetryState>({
+    init: () => ({ phase: 'ready' }),
+    actions: {
+      retry: (s) =>
+        s.phase === 'ready'
+          ? { phase: 'retrying' }
+          : s.phase === 'retrying'
+            ? { phase: 'ready' }
+            : undefined,
+      enterStuck: (s) => (s.phase === 'retrying' ? { phase: 'stuck_a' } : undefined),
+      bounceStuck: (s) =>
+        s.phase === 'stuck_a'
+          ? { phase: 'stuck_b' }
+          : s.phase === 'stuck_b'
+            ? { phase: 'stuck_a' }
+            : undefined,
+      recoverFromStuck: (s) => (s.phase === 'stuck_b' ? { phase: 'ready' } : undefined),
+      complete: (s) => (s.phase === 'ready' ? { phase: 'done' } : undefined),
+    },
+    strongFair: ['complete'],
+    eventually: {
+      'work completes': (s) => s.phase === 'done',
+    },
+  })
+  assert.equal(subSccStillCaught.ok, false)
+  assert.equal(subSccStillCaught.violations[0]?.kind, 'eventually')
+  assert.match(subSccStillCaught.format(), /strongly-fair cycle/)
+  assert.ok(
+    subSccStillCaught.violations[0]?.cycle?.every(
+      (stepItem) => stepItem.state.phase === 'stuck_a' || stepItem.state.phase === 'stuck_b',
+    ),
+  )
+
+  const badStrongFair = checkModel({
+    init: () => ({ n: 0 }),
+    actions: { inc: (s) => ({ n: s.n + 1 }) },
+    strongFair: ['typo'],
+  })
+  assert.equal(badStrongFair.ok, false)
+  assert.equal(badStrongFair.violations[0]?.kind, 'config-error')
+})
+
+test('view collapses symmetric states while still detecting mutations to hidden fields', () => {
+  interface PoolState {
+    workers: readonly ('idle' | 'busy' | 'done')[]
+    auditLog: string[]
+  }
+
+  const withoutView = checkModel<PoolState>({
+    init: () => ({ workers: ['idle', 'idle', 'idle'], auditLog: [] }),
+    actions: {
+      advance: (s) =>
+        branch(
+          [0, 1, 2].flatMap((i) => {
+            const cur = s.workers[i]!
+            if (cur === 'done') return []
+            const next = [...s.workers]
+            next[i] = cur === 'idle' ? 'busy' : 'done'
+            return [step(`w${i}`, { workers: next, auditLog: s.auditLog })]
+          }),
+        ),
+    },
+  })
+
+  const withView = checkModel<PoolState>({
+    init: () => ({ workers: ['idle', 'idle', 'idle'], auditLog: [] }),
+    actions: {
+      advance: (s) =>
+        branch(
+          [0, 1, 2].flatMap((i) => {
+            const cur = s.workers[i]!
+            if (cur === 'done') return []
+            const next = [...s.workers]
+            next[i] = cur === 'idle' ? 'busy' : 'done'
+            return [step(`w${i}`, { workers: next, auditLog: s.auditLog })]
+          }),
+        ),
+    },
+    view: (s) => [...s.workers].sort(),
+  })
+
+  assert.equal(withoutView.states, 27)
+  assert.equal(withView.states, 10)
+
+  const hiddenMutation = checkModel<PoolState>({
+    init: () => ({ workers: ['idle', 'idle', 'idle'], auditLog: [] }),
+    actions: {
+      mutateHidden: (s) => {
+        s.auditLog.push('mutated')
+        return { workers: ['busy', 'idle', 'idle'], auditLog: [] }
+      },
+    },
+    view: (s) => [...s.workers].sort(),
+  })
+  assert.equal(hiddenMutation.ok, false)
+  assert.equal(hiddenMutation.violations[0]?.kind, 'state-mutated')
+
+  const bothKeyAndView = checkModel({
+    init: () => ({ n: 0 }),
+    actions: {},
+    key: (s) => String(s.n),
+    view: (s) => s.n,
+  })
+  assert.equal(bothKeyAndView.ok, false)
+  assert.equal(bothKeyAndView.violations[0]?.kind, 'config-error')
+})
+
+test('constraint prunes out-of-scope states without false deadlocks and marks run bounded', () => {
+  const report = checkModel({
+    init: () => ({ n: 0 }),
+    actions: {
+      inc: (s) => ({ n: s.n + 1 }),
+    },
+    constraint: (s) => s.n <= 5,
+    invariants: {
+      'stays within constraint': (s) => s.n <= 5,
+    },
+    deadlockFree: true,
+    eventually: {
+      'reaches 100': (s) => s.n === 100,
+    },
+  })
+
+  assert.equal(report.ok, true)
+  assert.equal(report.status, 'bounded')
+  assert.equal(report.stopReason, 'constraint')
+  assert.equal(report.states, 6)
+  assert.ok(report.notes.some((n) => n.includes('constraint')))
+})
+
 test('leadsTo checks P ~> Q, records trigger step, and fails when vacuous', () => {
   interface State {
     requested: boolean
