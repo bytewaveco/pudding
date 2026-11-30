@@ -36,9 +36,10 @@ Commit messages follow `type(scope): summary`, as in
 - [src/runner.ts](src/runner.ts): the run, caching and explaining failures.
 - [src/crosscheck.ts](src/crosscheck.ts): executing laws against the real code.
 - [src/vitest.ts](src/vitest.ts): the bridge that turns each law into a Vitest test.
+- [src/model.ts](src/model.ts): explicit-state transition-system model checker (`@bytewaveco/pudding/model`).
 - [scripts/pack-runtime.mjs](scripts/pack-runtime.mjs): builds the trimmed Lean runtime for a platform.
 - [scripts/fuzz.mjs](scripts/fuzz.mjs): the differential fuzzer.
-- [examples/](examples): laws that pass, over small modules of the kind business code is made of: money, orders, stock, leave requests.
+- [examples/](examples): laws (`*.law.ts`) and state-machine models (`*.model.test.ts`) that pass, over small modules of the kind business code is made of: money, orders, stock, ballots, job queues and leave requests.
 - [test/fixtures/](test/fixtures): laws that are meant to fail, be vacuous, or fall back, with the tests that pin each outcome.
 
 ## The fuzzer
