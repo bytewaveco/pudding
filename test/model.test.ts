@@ -15,6 +15,14 @@ import {
 
 const ROOT = resolve(import.meta.dirname, '..')
 const FIXTURES = join(ROOT, 'test', 'fixtures')
+const VITEST_BIN = join(ROOT, 'node_modules', 'vitest', 'vitest.mjs')
+
+function runVitest(args: readonly string[]) {
+  return spawnSync(process.execPath, [VITEST_BIN, ...args], {
+    cwd: ROOT,
+    encoding: 'utf8',
+  })
+}
 
 test('catches shortest multi-step transition counterexample on unfenced lease', () => {
   type Client = 'a' | 'b'
@@ -640,10 +648,7 @@ test('bounded exploration reports honestly, skips liveness, and fails under stri
 })
 
 test('Vitest integration runs model() suites and reports clean diff traces without serialized noise', () => {
-  const passRun = spawnSync('npx', ['vitest', 'run', '--reporter=verbose', 'test/model.spec.ts'], {
-    cwd: ROOT,
-    encoding: 'utf8',
-  })
+  const passRun = runVitest(['run', '--reporter=verbose', 'test/model.spec.ts'])
   assert.equal(passRun.status, 0, `${passRun.stdout}\n${passRun.stderr}`)
   assert.match(passRun.stdout, /order lifecycle/)
   assert.match(passRun.stdout, /transition: storage token is monotonically non-decreasing/)
@@ -676,10 +681,7 @@ model('broken counter', {
 })
 `,
     )
-    const failRun = spawnSync('npx', ['vitest', 'run', specFile], {
-      cwd: ROOT,
-      encoding: 'utf8',
-    })
+    const failRun = runVitest(['run', specFile])
     assert.notEqual(failRun.status, 0)
     const output = `${failRun.stdout}\n${failRun.stderr}`
     assert.match(output, /invariant "never reaches 3" violated/)
@@ -747,10 +749,7 @@ model('coexists with laws', {
 `,
     )
 
-    const run = spawnSync('npx', ['vitest', 'run', '--root', dir, '--reporter=verbose'], {
-      cwd: ROOT,
-      encoding: 'utf8',
-    })
+    const run = runVitest(['run', '--root', dir, '--reporter=verbose'])
     assert.equal(run.status, 0, `${run.stdout}\n${run.stderr}`)
     assert.match(run.stdout, /boolean double negation/)
     assert.match(run.stdout, /coexists with laws/)
@@ -1023,6 +1022,59 @@ test('preserves -0 vs 0, rejects built-in subclasses and symbol keys, catches vi
   holeArr.length = 1
   const diff = formatStateDiff({ a: 1, arr: [undefined] }, { a: 2, arr: holeArr })
   assert.match(diff, /arr\[0\]: undefined -> <empty>/)
+
+  const symValReport = checkModel({
+    init: () => branch([[Symbol('x),sym:Symbol(y')], [Symbol('x'), Symbol('y')]]),
+    actions: {},
+  })
+  assert.equal(symValReport.ok, false)
+  assert.equal(symValReport.status, 'incomplete')
+  assert.equal(symValReport.violations[0]?.kind, 'key-error')
+
+  const mutateAndReturnUndefined = checkModel({
+    init: () => ({ n: 0 }),
+    actions: {
+      bad: (s) => {
+        s.n = 1
+      },
+      readonly: (s) => ({ n: s.n }),
+    },
+  })
+  assert.equal(mutateAndReturnUndefined.ok, false)
+  assert.equal(mutateAndReturnUndefined.violations.length, 1)
+  assert.equal(mutateAndReturnUndefined.violations[0]?.kind, 'state-mutated')
+  assert.equal(mutateAndReturnUndefined.violations[0]?.property, 'bad')
+
+  const mutateThenThrow = checkModel({
+    init: () => ({ n: 0 }),
+    actions: {
+      bad: (s) => {
+        s.n = 1
+        throw new Error('after mutate')
+      },
+      readonly: (s) => ({ n: s.n }),
+    },
+  })
+  assert.equal(mutateThenThrow.ok, false)
+  assert.deepEqual(
+    mutateThenThrow.violations.map((v) => [v.kind, v.property]),
+    [
+      ['action-error', 'bad'],
+      ['state-mutated', 'bad'],
+    ],
+  )
+
+  const zeroDepth = checkModel({
+    init: () => ({ n: 0 }),
+    actions: { inc: (s) => ({ n: s.n + 1 }) },
+    transitions: { neverRuns: () => false },
+    deadlockFree: true,
+    maxDepth: 0,
+  })
+  assert.equal(zeroDepth.ok, true)
+  assert.equal(zeroDepth.status, 'bounded')
+  assert.ok(zeroDepth.skipped.some((s) => s.section === 'transition' && s.property === 'neverRuns'))
+  assert.ok(zeroDepth.skipped.some((s) => s.section === 'deadlock'))
 })
 
 test('stuttering self-loops and combined fair + strongFair follow TLA+ semantics', () => {
@@ -1107,19 +1159,11 @@ model.skip('skipped model', {
 `,
     )
 
-    const filteredStrict = spawnSync(
-      'npx',
-      ['vitest', 'run', specFile, '-t', 'strict bounded.*reaches 1000$'],
-      { cwd: ROOT, encoding: 'utf8' },
-    )
+    const filteredStrict = runVitest(['run', specFile, '-t', 'strict bounded.*reaches 1000$'])
     assert.notEqual(filteredStrict.status, 0, `${filteredStrict.stdout}\n${filteredStrict.stderr}`)
     assert.match(filteredStrict.stdout + filteredStrict.stderr, /strict mode/)
 
-    const filteredWitnessedStrict = spawnSync(
-      'npx',
-      ['vitest', 'run', specFile, '-t', 'strict bounded.*reaches 5$'],
-      { cwd: ROOT, encoding: 'utf8' },
-    )
+    const filteredWitnessedStrict = runVitest(['run', specFile, '-t', 'strict bounded.*reaches 5$'])
     assert.notEqual(
       filteredWitnessedStrict.status,
       0,
@@ -1127,11 +1171,7 @@ model.skip('skipped model', {
     )
     assert.match(filteredWitnessedStrict.stdout + filteredWitnessedStrict.stderr, /strict mode/)
 
-    const laxRun = spawnSync(
-      'npx',
-      ['vitest', 'run', specFile, '-t', 'lax bounded', '--reporter=verbose'],
-      { cwd: ROOT, encoding: 'utf8' },
-    )
+    const laxRun = runVitest(['run', specFile, '-t', 'lax bounded', '--reporter=verbose'])
     assert.equal(laxRun.status, 0, `${laxRun.stdout}\n${laxRun.stderr}`)
     assert.match(laxRun.stdout, /reachable: reaches 5/)
     assert.match(
