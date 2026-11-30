@@ -76,6 +76,7 @@ export type PropertySection =
   | 'transition'
   | 'reachable'
   | 'can-reach'
+  | 'deadlock'
   | 'eventually'
   | 'leads-to'
 
@@ -187,7 +188,7 @@ function canonicalKeyInner(value: unknown, seen: Set<object>): string {
     case 'string':
       return `str:${JSON.stringify(value)}`
     case 'symbol':
-      return `sym:${String(value)}`
+      throw new Error('model state cannot contain symbols without a custom `key` or `view`')
     case 'function':
       throw new Error('model state cannot contain functions without a custom `key` or `view`')
     case 'object': {
@@ -1211,6 +1212,8 @@ export function checkModel<State>(spec: ModelSpec<State>): ModelReport<State> {
 
   const reachedTargets = new Set<string>()
   const erroredReachables = new Set<string>()
+  const brokenTransitions = new Set<string>()
+  const transitionEntries = Object.entries(spec.transitions ?? {})
   const reachableEntries = Object.entries(spec.reachable ?? {})
 
   const recordError = (violation: ModelViolation<State>) => {
@@ -1220,6 +1223,18 @@ export function checkModel<State>(spec: ModelSpec<State>): ModelReport<State> {
 
   const populateSkipped = () => {
     if (bounds.stopReason === undefined || skipped.length > 0) return
+
+    if (transitions === 0) {
+      for (const [name] of transitionEntries) {
+        if (!brokenTransitions.has(name)) {
+          skipped.push({ section: 'transition', property: name })
+        }
+      }
+    }
+
+    if (checkDeadlocks && expandedStates === 0) {
+      skipped.push({ section: 'deadlock', property: 'no deadlocks' })
+    }
 
     for (const [name] of reachableEntries) {
       if (!reachedTargets.has(name) && !erroredReachables.has(name)) {
@@ -1379,10 +1394,8 @@ export function checkModel<State>(spec: ModelSpec<State>): ModelReport<State> {
   const seen = new Map<string, number>()
   const queue: number[] = []
   const brokenInvariants = new Set<string>()
-  const brokenTransitions = new Set<string>()
   const firedActions = new Set<string>()
   const invariantEntries = Object.entries(spec.invariants ?? {})
-  const transitionEntries = Object.entries(spec.transitions ?? {})
 
   const unwrapOutcome = (
     item: State | LabeledStep<State>,
@@ -1584,7 +1597,27 @@ export function checkModel<State>(spec: ModelSpec<State>): ModelReport<State> {
   let foundDeadlock = false
   let terminalErrored = false
   const erroredActions = new Set<string>()
-  const mutatedActions = new Set<string>()
+
+  const checkInputMutated = (node: Node<State>, actionName: string): boolean => {
+    if (!detectMutation || node.mutationBaseline === undefined) return false
+    let mutated: boolean
+
+    try {
+      mutated = !checkMutationMatches(node.state, node.mutationBaseline)
+    } catch {
+      mutated = true
+    }
+
+    if (!mutated) return false
+
+    recordError({
+      kind: 'state-mutated',
+      property: actionName,
+      message: `action "${actionName}" mutated its input state in place`,
+      trace: traceTo(nodes, node.id),
+    })
+    return true
+  }
 
   while (head < queue.length && !hitMaxStates) {
     const u = queue[head++]!
@@ -1611,32 +1644,11 @@ export function checkModel<State>(spec: ModelSpec<State>): ModelReport<State> {
           })
         }
 
+        if (checkInputMutated(node, actionName)) return finalize()
         continue
       }
 
-      if (
-        detectMutation &&
-        !mutatedActions.has(actionName) &&
-        node.mutationBaseline !== undefined
-      ) {
-        let mutated: boolean
-
-        try {
-          mutated = !checkMutationMatches(node.state, node.mutationBaseline)
-        } catch {
-          mutated = true
-        }
-
-        if (mutated) {
-          mutatedActions.add(actionName)
-          recordError({
-            kind: 'state-mutated',
-            property: actionName,
-            message: `action "${actionName}" mutated its input state in place`,
-            trace: traceTo(nodes, u),
-          })
-        }
-      }
+      if (checkInputMutated(node, actionName)) return finalize()
 
       if (result === undefined) continue
 
@@ -1962,11 +1974,12 @@ function registerVitestModel(modifier: VitestModifier): ModelFunction {
           const report = getReport()
           const violation = report.violations.find((v) => v.kind === 'deadlock')
           if (violation) failWith(report, violation)
+          const wasSkipped = report.skipped.some((s) => s.section === 'deadlock')
           await handleIncompleteOrSkipped(
             context as unknown as VitestTaskContext,
             report,
             'deadlock check',
-            false,
+            wasSkipped,
           )
         })
       }
