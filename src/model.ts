@@ -1,5 +1,5 @@
-const BRANCH = Symbol('pudding.model.branch')
-const STEP = Symbol('pudding.model.step')
+const BRANCH = Symbol.for('pudding.model.branch')
+const STEP = Symbol.for('pudding.model.step')
 
 export interface LabeledStep<State> {
   readonly [STEP]: true
@@ -31,28 +31,31 @@ export interface LeadsTo<State> {
 export interface ModelSpec<State> {
   init: () => InitResult<State>
   actions: Record<string, ActionHandler<State>>
-  invariants?: Record<string, (state: State) => boolean>
-  transitions?: Record<string, TransitionCheck<State>>
-  reachable?: Record<string, (state: State) => boolean>
-  canReach?: Record<string, LeadsTo<State>>
-  terminal?: (state: State) => boolean
-  deadlockFree?: boolean
-  eventually?: Record<string, (state: State) => boolean>
-  leadsTo?: Record<string, LeadsTo<State>>
-  fair?: 'all' | readonly string[]
-  strongFair?: 'all' | readonly string[]
-  constraint?: (state: State) => boolean
-  view?: (state: State) => unknown
-  maxStates?: number
-  maxDepth?: number
-  key?: (state: State) => string
-  detectMutation?: boolean
+  invariants?: Record<string, (state: State) => boolean> | undefined
+  transitions?: Record<string, TransitionCheck<State>> | undefined
+  reachable?: Record<string, (state: State) => boolean> | undefined
+  canReach?: Record<string, LeadsTo<State>> | undefined
+  terminal?: ((state: State) => boolean) | undefined
+  deadlockFree?: boolean | undefined
+  eventually?: Record<string, (state: State) => boolean> | undefined
+  leadsTo?: Record<string, LeadsTo<State>> | undefined
+  fair?: 'all' | readonly string[] | undefined
+  strongFair?: 'all' | readonly string[] | undefined
+  constraint?: ((state: State) => boolean) | undefined
+  view?: ((state: State) => unknown) | undefined
+  maxStates?: number | undefined
+  maxDepth?: number | undefined
+  key?: ((state: State) => string) | undefined
+  detectMutation?: boolean | undefined
 }
 
 export type ViolationKind =
   | 'init-error'
   | 'empty-init'
   | 'config-error'
+  | 'key-error'
+  | 'constraint-error'
+  | 'terminal-error'
   | 'action-error'
   | 'state-mutated'
   | 'invariant'
@@ -76,7 +79,12 @@ export type PropertySection =
   | 'eventually'
   | 'leads-to'
 
-export type StopReason = 'maxStates' | 'maxDepth' | 'constraint'
+export type StopReason = 'maxStates' | 'maxDepth' | 'constraint' | 'error'
+
+export interface SkippedProperty {
+  section: PropertySection
+  property: string
+}
 
 export interface TraceStep<State> {
   action?: string
@@ -96,7 +104,7 @@ export interface ModelViolation<State> {
 
 export interface ModelReport<State> {
   ok: boolean
-  status: 'exhaustive' | 'bounded'
+  status: 'exhaustive' | 'bounded' | 'incomplete'
   stopReason?: StopReason
   states: number
   expandedStates: number
@@ -104,19 +112,20 @@ export interface ModelReport<State> {
   maxDepthReached: number
   durationMs: number
   unusedActions: readonly string[]
+  skipped: readonly SkippedProperty[]
   violations: readonly ModelViolation<State>[]
   notes: readonly string[]
   format(options?: FormatViolationOptions): string
 }
 
 export interface AssertModelOptions {
-  strict?: boolean
+  strict?: boolean | undefined
 }
 
 export interface FormatViolationOptions {
-  states?: number
-  transitions?: number
-  fullStates?: boolean
+  states?: number | undefined
+  transitions?: number | undefined
+  fullStates?: boolean | undefined
 }
 
 export function step<State>(label: string, state: State): LabeledStep<State> {
@@ -137,22 +146,26 @@ function isLabeledStep<State>(value: unknown): value is LabeledStep<State> {
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   if (typeof value !== 'object' || value === null) return false
-
-  if (
-    Array.isArray(value) ||
-    value instanceof Date ||
-    value instanceof Map ||
-    value instanceof Set
-  ) {
-    return false
-  }
-
   const proto = Object.getPrototypeOf(value) as unknown
   return proto === Object.prototype || proto === null
 }
 
 function isScalar(value: unknown): boolean {
   return value === null || typeof value !== 'object'
+}
+
+function shouldCheckDeadlocks<State>(spec: ModelSpec<State>): boolean {
+  return spec.deadlockFree ?? spec.terminal !== undefined
+}
+
+function strictStatusMessage<State>(report: ModelReport<State>, subject?: string): string {
+  const detail =
+    report.status === 'incomplete'
+      ? 'exploration stopped due to an error'
+      : `exploration hit ${report.stopReason} at ${report.states} states`
+  return subject
+    ? `${subject} could not be verified because ${detail}; strict mode requires exhaustive exploration`
+    : `Model exploration was ${report.status} (${detail}); strict mode requires exhaustive exploration`
 }
 
 const sharedSeen = new Set<object>()
@@ -167,7 +180,7 @@ function canonicalKeyInner(value: unknown, seen: Set<object>): string {
       return value ? 'true' : 'false'
     case 'number':
       if (Number.isNaN(value)) return 'num:NaN'
-      if (value === 0) return 'num:0'
+      if (Object.is(value, -0)) return 'num:-0'
       return `num:${String(value)}`
     case 'bigint':
       return `big:${value.toString()}`
@@ -176,41 +189,67 @@ function canonicalKeyInner(value: unknown, seen: Set<object>): string {
     case 'symbol':
       return `sym:${String(value)}`
     case 'function':
-      throw new Error('model state cannot contain functions without a custom `key` function')
+      throw new Error('model state cannot contain functions without a custom `key` or `view`')
     case 'object': {
       if (seen.has(value)) throw new Error('model state cannot contain circular references')
       seen.add(value)
 
       try {
-        if (value instanceof Date) return `date:${String(value.getTime())}`
+        const proto = Object.getPrototypeOf(value) as unknown
 
-        if (Array.isArray(value)) {
+        if (proto === Date.prototype && value instanceof Date) {
+          return `date:${String(value.getTime())}`
+        }
+
+        if (proto === Array.prototype && Array.isArray(value)) {
           let out = 'arr:['
 
           for (let i = 0; i < value.length; i++) {
             if (i > 0) out += ','
-            out += canonicalKeyInner(value[i], seen)
+            out += i in value ? canonicalKeyInner(value[i], seen) : 'hole'
           }
 
           return `${out}]`
         }
 
-        if (value instanceof Set) {
-          const entries: string[] = []
-          for (const item of value) entries.push(canonicalKeyInner(item, seen))
-          if (entries.length > 1) entries.sort()
-          return `set:{${entries.join(',')}}`
-        }
+        if (proto === Set.prototype && value instanceof Set) {
+          let out = 'set:{'
+          let first = true
 
-        if (value instanceof Map) {
-          const entries: string[] = []
-
-          for (const [k, v] of value) {
-            entries.push(`${canonicalKeyInner(k, seen)}=>${canonicalKeyInner(v, seen)}`)
+          for (const item of value) {
+            if (!first) out += ','
+            first = false
+            out += canonicalKeyInner(item, seen)
           }
 
-          if (entries.length > 1) entries.sort()
-          return `map:{${entries.join(',')}}`
+          return `${out}}`
+        }
+
+        if (proto === Map.prototype && value instanceof Map) {
+          let out = 'map:{'
+          let first = true
+
+          for (const [k, v] of value) {
+            if (!first) out += ','
+            first = false
+            out += `${canonicalKeyInner(k, seen)}=>${canonicalKeyInner(v, seen)}`
+          }
+
+          return `${out}}`
+        }
+
+        if (proto !== Object.prototype && proto !== null) {
+          const ctorName = (value as { constructor?: { name?: string } }).constructor?.name
+          const label = ctorName && ctorName !== 'Object' ? ctorName : 'non-plain object'
+          throw new Error(
+            `model state contains unsupported ${label}; use plain data or provide a \`key\` or \`view\` function`,
+          )
+        }
+
+        if (Object.getOwnPropertySymbols(value).length > 0) {
+          throw new Error(
+            'model state contains symbol keys; use string keys or provide a `key` or `view` function',
+          )
         }
 
         const record = value as Record<string, unknown>
@@ -235,7 +274,6 @@ function canonicalKeyInner(value: unknown, seen: Set<object>): string {
 }
 
 function canonicalKey(value: unknown): string {
-  if (sharedSeen.size > 0) sharedSeen.clear()
   return canonicalKeyInner(value, sharedSeen)
 }
 
@@ -249,7 +287,7 @@ function sameValue(a: unknown, b: unknown): boolean {
   }
 }
 
-export function formatValue(value: unknown): string {
+function formatValueInner(value: unknown, seen: Set<object>): string {
   if (value === null) return 'null'
 
   switch (typeof value) {
@@ -258,7 +296,7 @@ export function formatValue(value: unknown): string {
     case 'boolean':
       return value ? 'true' : 'false'
     case 'number':
-      return Object.is(value, -0) ? '0' : String(value)
+      return Object.is(value, -0) ? '-0' : String(value)
     case 'bigint':
       return `${value.toString()}n`
     case 'string':
@@ -267,127 +305,208 @@ export function formatValue(value: unknown): string {
     case 'function':
       return String(value)
     case 'object': {
-      if (value instanceof Date) return `Date(${value.toISOString()})`
-      if (Array.isArray(value)) return `[${value.map((item) => formatValue(item)).join(', ')}]`
-      if (value instanceof Set) return `Set { ${[...value].map(formatValue).join(', ')} }`
+      if (seen.has(value)) return '[Circular]'
+      seen.add(value)
 
-      if (value instanceof Map) {
-        const entries = [...value.entries()].map(
-          ([k, v]) => `${formatValue(k)} => ${formatValue(v)}`,
-        )
-        return `Map { ${entries.join(', ')} }`
+      try {
+        if (value instanceof Date) {
+          return Number.isNaN(value.getTime())
+            ? 'Date(Invalid Date)'
+            : `Date(${value.toISOString()})`
+        }
+
+        if (Array.isArray(value)) {
+          const items: string[] = []
+
+          for (let i = 0; i < value.length; i++) {
+            if (!(i in value)) {
+              items.push('<empty>')
+              continue
+            }
+
+            try {
+              items.push(formatValueInner(value[i], seen))
+            } catch {
+              items.push('[unreadable]')
+            }
+          }
+
+          return `[${items.join(', ')}]`
+        }
+
+        if (value instanceof Set) {
+          return `Set { ${[...value].map((item) => formatValueInner(item, seen)).join(', ')} }`
+        }
+
+        if (value instanceof Map) {
+          const entries = [...value.entries()].map(
+            ([k, v]) => `${formatValueInner(k, seen)} => ${formatValueInner(v, seen)}`,
+          )
+          return `Map { ${entries.join(', ')} }`
+        }
+
+        const record = value as Record<string, unknown>
+        const keys = Object.keys(record)
+        if (!keys.length) return '{}'
+        return `{ ${keys
+          .map((k) => {
+            try {
+              return `${k}: ${formatValueInner(record[k], seen)}`
+            } catch {
+              return `${k}: [unreadable]`
+            }
+          })
+          .join(', ')} }`
+      } catch {
+        return '[unprintable object]'
+      } finally {
+        seen.delete(value)
       }
-
-      const record = value as Record<string, unknown>
-      const keys = Object.keys(record)
-      if (!keys.length) return '{}'
-      return `{ ${keys.map((k) => `${k}: ${formatValue(record[k])}`).join(', ')} }`
     }
     default:
-      return String(value)
+      return '[unprintable value]'
   }
 }
 
-function collectDiffs(prev: unknown, next: unknown, prefix: string, out: string[]): void {
+export function formatValue(value: unknown): string {
+  try {
+    return formatValueInner(value, new Set<object>())
+  } catch {
+    return '[unprintable value]'
+  }
+}
+
+function collectDiffs(
+  prev: unknown,
+  next: unknown,
+  prefix: string,
+  out: string[],
+  seenPrev: Set<object>,
+  seenNext: Set<object>,
+): void {
   if (sameValue(prev, next)) return
 
-  if (isPlainObject(prev) && isPlainObject(next)) {
-    const keys = new Set([...Object.keys(prev), ...Object.keys(next)])
+  if (typeof prev === 'object' && prev !== null && typeof next === 'object' && next !== null) {
+    if (seenPrev.has(prev) || seenNext.has(next)) {
+      out.push(prefix ? `${prefix}: ${formatValue(next)}` : formatValue(next))
+      return
+    }
 
-    for (const key of keys) {
-      const path = prefix ? `${prefix}.${key}` : key
-      const inPrev = Object.hasOwn(prev, key)
-      const inNext = Object.hasOwn(next, key)
+    seenPrev.add(prev)
+    seenNext.add(next)
+  }
 
-      if (inPrev && !inNext) {
-        out.push(`-${path}`)
-      } else if (!inPrev && inNext) {
-        out.push(`${path}: ${formatValue(next[key])}`)
-      } else {
-        collectDiffs(prev[key], next[key], path, out)
+  try {
+    if (isPlainObject(prev) && isPlainObject(next)) {
+      const keys = new Set([...Object.keys(prev), ...Object.keys(next)])
+
+      for (const key of keys) {
+        const path = prefix ? `${prefix}.${key}` : key
+        const inPrev = Object.hasOwn(prev, key)
+        const inNext = Object.hasOwn(next, key)
+
+        if (inPrev && !inNext) {
+          out.push(`-${path}`)
+        } else if (!inPrev && inNext) {
+          out.push(`${path}: ${formatValue(next[key])}`)
+        } else {
+          collectDiffs(prev[key], next[key], path, out, seenPrev, seenNext)
+        }
+      }
+
+      return
+    }
+
+    if (Array.isArray(prev) && Array.isArray(next)) {
+      if (next.length >= prev.length) {
+        for (let i = 0; i < prev.length; i++) {
+          const path = prefix ? `${prefix}[${i}]` : `[${i}]`
+          const inPrev = i in prev
+          const inNext = i in next
+
+          if (inPrev !== inNext) {
+            out.push(
+              `${path}: ${inPrev ? formatValue(prev[i]) : '<empty>'} -> ${inNext ? formatValue(next[i]) : '<empty>'}`,
+            )
+          } else if (inPrev) {
+            collectDiffs(prev[i], next[i], path, out, seenPrev, seenNext)
+          }
+        }
+
+        for (let i = prev.length; i < next.length; i++) {
+          const path = prefix ? `${prefix}[+${i}]` : `[+${i}]`
+          out.push(`${path}: ${i in next ? formatValue(next[i]) : '<empty>'}`)
+        }
+
+        return
+      }
+
+      out.push(prefix ? `${prefix}: ${formatValue(next)}` : formatValue(next))
+      return
+    }
+
+    if (prev instanceof Set && next instanceof Set) {
+      const prevByKey = new Map<string, unknown>()
+      const nextByKey = new Map<string, unknown>()
+
+      for (const item of prev) prevByKey.set(canonicalKey(item), item)
+      for (const item of next) nextByKey.set(canonicalKey(item), item)
+
+      const parts: string[] = []
+
+      for (const [k, v] of nextByKey) {
+        if (!prevByKey.has(k)) parts.push(`+${formatValue(v)}`)
+      }
+
+      for (const [k, v] of prevByKey) {
+        if (!nextByKey.has(k)) parts.push(`-${formatValue(v)}`)
+      }
+
+      if (parts.length > 0) {
+        out.push(prefix ? `${prefix}: ${parts.join(' ')}` : parts.join(' '))
+        return
       }
     }
 
-    return
-  }
+    if (prev instanceof Map && next instanceof Map) {
+      const prevByKey = new Map<string, [unknown, unknown]>()
+      const nextByKey = new Map<string, [unknown, unknown]>()
 
-  if (Array.isArray(prev) && Array.isArray(next)) {
-    if (next.length >= prev.length) {
-      for (let i = 0; i < prev.length; i++) {
-        const path = prefix ? `${prefix}[${i}]` : `[${i}]`
-        collectDiffs(prev[i], next[i], path, out)
+      for (const [k, v] of prev) prevByKey.set(canonicalKey(k), [k, v])
+      for (const [k, v] of next) nextByKey.set(canonicalKey(k), [k, v])
+
+      for (const [k, [rawKey, nextVal]] of nextByKey) {
+        const path = prefix ? `${prefix}[${formatValue(rawKey)}]` : `[${formatValue(rawKey)}]`
+        const existing = prevByKey.get(k)
+
+        if (!existing) {
+          out.push(`${path}: ${formatValue(nextVal)}`)
+        } else {
+          collectDiffs(existing[1], nextVal, path, out, seenPrev, seenNext)
+        }
       }
 
-      for (let i = prev.length; i < next.length; i++) {
-        const path = prefix ? `${prefix}[+${i}]` : `[+${i}]`
-        out.push(`${path}: ${formatValue(next[i])}`)
+      for (const [k, [rawKey]] of prevByKey) {
+        if (!nextByKey.has(k)) {
+          const path = prefix ? `${prefix}[${formatValue(rawKey)}]` : `[${formatValue(rawKey)}]`
+          out.push(`-${path}`)
+        }
       }
 
+      return
+    }
+
+    if (isScalar(prev) && isScalar(next)) {
+      const change = `${formatValue(prev)} -> ${formatValue(next)}`
+      out.push(prefix ? `${prefix}: ${change}` : change)
       return
     }
 
     out.push(prefix ? `${prefix}: ${formatValue(next)}` : formatValue(next))
-    return
+  } finally {
+    if (typeof prev === 'object' && prev !== null) seenPrev.delete(prev)
+    if (typeof next === 'object' && next !== null) seenNext.delete(next)
   }
-
-  if (prev instanceof Set && next instanceof Set) {
-    const prevByKey = new Map<string, unknown>()
-    const nextByKey = new Map<string, unknown>()
-
-    for (const item of prev) prevByKey.set(canonicalKey(item), item)
-    for (const item of next) nextByKey.set(canonicalKey(item), item)
-
-    const parts: string[] = []
-
-    for (const [k, v] of nextByKey) {
-      if (!prevByKey.has(k)) parts.push(`+${formatValue(v)}`)
-    }
-
-    for (const [k, v] of prevByKey) {
-      if (!nextByKey.has(k)) parts.push(`-${formatValue(v)}`)
-    }
-
-    if (parts.length > 0) {
-      out.push(prefix ? `${prefix}: ${parts.join(' ')}` : parts.join(' '))
-      return
-    }
-  }
-
-  if (prev instanceof Map && next instanceof Map) {
-    const prevByKey = new Map<string, [unknown, unknown]>()
-    const nextByKey = new Map<string, [unknown, unknown]>()
-
-    for (const [k, v] of prev) prevByKey.set(canonicalKey(k), [k, v])
-    for (const [k, v] of next) nextByKey.set(canonicalKey(k), [k, v])
-
-    for (const [k, [rawKey, nextVal]] of nextByKey) {
-      const path = prefix ? `${prefix}[${formatValue(rawKey)}]` : `[${formatValue(rawKey)}]`
-      const existing = prevByKey.get(k)
-
-      if (!existing) {
-        out.push(`${path}: ${formatValue(nextVal)}`)
-      } else {
-        collectDiffs(existing[1], nextVal, path, out)
-      }
-    }
-
-    for (const [k, [rawKey]] of prevByKey) {
-      if (!nextByKey.has(k)) {
-        const path = prefix ? `${prefix}[${formatValue(rawKey)}]` : `[${formatValue(rawKey)}]`
-        out.push(`-${path}`)
-      }
-    }
-
-    return
-  }
-
-  if (isScalar(prev) && isScalar(next)) {
-    const change = `${formatValue(prev)} -> ${formatValue(next)}`
-    out.push(prefix ? `${prefix}: ${change}` : change)
-    return
-  }
-
-  out.push(prefix ? `${prefix}: ${formatValue(next)}` : formatValue(next))
 }
 
 export function formatStateDiff(prev: unknown, next: unknown): string {
@@ -396,7 +515,7 @@ export function formatStateDiff(prev: unknown, next: unknown): string {
   const diffs: string[] = []
 
   try {
-    collectDiffs(prev, next, '', diffs)
+    collectDiffs(prev, next, '', diffs, new Set<object>(), new Set<object>())
   } catch {
     return formatValue(next)
   }
@@ -467,41 +586,30 @@ export function formatViolation<State>(
   return lines.join('\n')
 }
 
-const errorDetails = new WeakMap<
-  ModelViolationError<unknown>,
-  { report: ModelReport<unknown>; violation: ModelViolation<unknown> | undefined }
->()
-
 export class ModelViolationError<State = unknown> extends Error {
+  declare readonly report: ModelReport<State>
+  declare readonly violation: ModelViolation<State> | undefined
+
   constructor(message: string, report: ModelReport<State>, violation?: ModelViolation<State>) {
     super(message)
     this.name = 'ModelViolation'
-    errorDetails.set(this as ModelViolationError<unknown>, {
-      report: report as ModelReport<unknown>,
-      violation: violation as ModelViolation<unknown> | undefined,
-    })
+    Object.defineProperty(this, 'report', { value: report, enumerable: false })
+    Object.defineProperty(this, 'violation', { value: violation, enumerable: false })
   }
+}
 
-  get report(): ModelReport<State> {
-    return errorDetails.get(this as ModelViolationError<unknown>)!.report as ModelReport<State>
-  }
-
-  get violation(): ModelViolation<State> | undefined {
-    return errorDetails.get(this as ModelViolationError<unknown>)?.violation as
-      | ModelViolation<State>
-      | undefined
-  }
+interface MutationBaseline {
+  mode: 'raw' | 'key'
+  key: string
 }
 
 interface Node<State> {
   id: number
   state: State
-  key: string
-  mutationKey?: string
+  mutationBaseline?: MutationBaseline
   depth: number
   parent: number
   parentAction?: string
-  expanded: boolean
 }
 
 interface Edge {
@@ -512,7 +620,19 @@ interface Edge {
 }
 
 function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
+  if (error instanceof Error) {
+    try {
+      return typeof error.message === 'string' ? error.message : String(error.message)
+    } catch {
+      return error.name || 'Error'
+    }
+  }
+
+  try {
+    return String(error)
+  } catch {
+    return formatValue(error)
+  }
 }
 
 function traceTo<State>(nodes: readonly Node<State>[], targetId: number): TraceStep<State>[] {
@@ -665,6 +785,40 @@ function shortestNonEmptyCycle(
   return best ?? []
 }
 
+function evaluateNodePredicates<State>(
+  section: 'can-reach' | 'eventually' | 'leads-to',
+  label: string,
+  name: string,
+  fromPred: (state: State) => boolean,
+  toPred: (state: State) => boolean,
+  nodes: readonly Node<State>[],
+):
+  | { ok: true; satisfiesFrom: boolean[]; satisfiesTo: boolean[] }
+  | { ok: false; violation: ModelViolation<State> } {
+  const satisfiesFrom: boolean[] = []
+  const satisfiesTo: boolean[] = []
+
+  for (const node of nodes) {
+    try {
+      satisfiesFrom.push(fromPred(node.state))
+      satisfiesTo.push(toPred(node.state))
+    } catch (error) {
+      return {
+        ok: false,
+        violation: {
+          kind: 'liveness-error',
+          section,
+          property: name,
+          message: `${label} predicate threw: ${errorMessage(error)}`,
+          trace: traceTo(nodes, node.id),
+        },
+      }
+    }
+  }
+
+  return { ok: true, satisfiesFrom, satisfiesTo }
+}
+
 function checkCanReachProperty<State>(
   name: string,
   fromPred: (state: State) => boolean,
@@ -672,22 +826,16 @@ function checkCanReachProperty<State>(
   nodes: readonly Node<State>[],
   outEdges: readonly (readonly Edge[])[],
 ): ModelViolation<State> | undefined {
+  const label = `canReach "${name}"`
+  const evaluated = evaluateNodePredicates('can-reach', label, name, fromPred, toPred, nodes)
+  if (!evaluated.ok) return evaluated.violation
+
   const triggers: number[] = []
   const targets: number[] = []
 
   for (const node of nodes) {
-    try {
-      if (fromPred(node.state)) triggers.push(node.id)
-      if (toPred(node.state)) targets.push(node.id)
-    } catch (error) {
-      return {
-        kind: 'liveness-error',
-        section: 'can-reach',
-        property: name,
-        message: `canReach "${name}" predicate threw: ${errorMessage(error)}`,
-        trace: traceTo(nodes, node.id),
-      }
-    }
+    if (evaluated.satisfiesFrom[node.id]) triggers.push(node.id)
+    if (evaluated.satisfiesTo[node.id]) targets.push(node.id)
   }
 
   if (triggers.length === 0) {
@@ -695,7 +843,7 @@ function checkCanReachProperty<State>(
       kind: 'vacuous',
       section: 'can-reach',
       property: name,
-      message: `canReach "${name}" is vacuous (trigger predicate never matched any reachable state)`,
+      message: `${label} is vacuous (trigger predicate never matched any reachable state)`,
       trace: [],
     }
   }
@@ -728,7 +876,7 @@ function checkCanReachProperty<State>(
         kind: 'can-reach',
         section: 'can-reach',
         property: name,
-        message: `canReach "${name}" violated (target is unreachable from this state)`,
+        message: `${label} violated (target is unreachable from this state)`,
         trace: traceTo(nodes, triggerId),
       }
     }
@@ -747,53 +895,40 @@ function checkLivenessProperty<State>(
   weakFair: readonly string[],
   strongFair: readonly string[],
 ): ModelViolation<State> | undefined {
-  const satisfiesTo: boolean[] = []
-  const satisfiesFrom: boolean[] = []
+  const label = kind === 'eventually' ? `eventually "${name}"` : `leadsTo "${name}"`
+  const evaluated = evaluateNodePredicates(kind, label, name, fromPred, toPred, nodes)
+  if (!evaluated.ok) return evaluated.violation
 
-  for (const node of nodes) {
-    try {
-      satisfiesTo.push(toPred(node.state))
-      satisfiesFrom.push(fromPred(node.state))
-    } catch (error) {
-      const label = kind === 'eventually' ? `eventually "${name}"` : `leadsTo "${name}"`
-      return {
-        kind: 'liveness-error',
-        section: kind,
-        property: name,
-        message: `${label} predicate threw: ${errorMessage(error)}`,
-        trace: traceTo(nodes, node.id),
-      }
-    }
-  }
+  const { satisfiesFrom, satisfiesTo } = evaluated
 
   if (kind === 'leads-to' && !satisfiesFrom.some(Boolean)) {
     return {
       kind: 'vacuous',
       section: 'leads-to',
       property: name,
-      message: `leadsTo "${name}" is vacuous (trigger predicate never matched any reachable state)`,
+      message: `${label} is vacuous (trigger predicate never matched any reachable state)`,
       trace: [],
     }
   }
 
-  const triggers: number[] = []
   const reachableAvoid = new Set<number>()
   const avoidParent = new Map<number, Edge>()
   const avoidOrigin = new Map<number, number>()
+  const avoidTraceLen = new Map<number, number>()
   const queue: number[] = []
 
   for (const node of nodes) {
     const isStart = kind === 'eventually' ? node.parent === -1 : Boolean(satisfiesFrom[node.id])
 
     if (!satisfiesTo[node.id] && isStart) {
-      triggers.push(node.id)
       reachableAvoid.add(node.id)
       avoidOrigin.set(node.id, node.id)
+      avoidTraceLen.set(node.id, node.depth + 1)
       queue.push(node.id)
     }
   }
 
-  if (triggers.length === 0) return undefined
+  if (queue.length === 0) return undefined
 
   let head = 0
   let deadEndId: number | undefined
@@ -806,11 +941,14 @@ function checkLivenessProperty<State>(
       deadEndId = u
     }
 
+    const nextLen = avoidTraceLen.get(u)! + 1
+
     for (const edge of edges) {
       if (satisfiesTo[edge.to] || reachableAvoid.has(edge.to)) continue
       reachableAvoid.add(edge.to)
       avoidParent.set(edge.to, edge)
       avoidOrigin.set(edge.to, avoidOrigin.get(u)!)
+      avoidTraceLen.set(edge.to, nextLen)
       queue.push(edge.to)
     }
   }
@@ -819,28 +957,41 @@ function checkLivenessProperty<State>(
     targetId: number,
   ): { trace: TraceStep<State>[]; triggerIndex: number } => {
     const originId = avoidOrigin.get(targetId)!
+    const prefixIds: number[] = []
+    let p = originId
+
+    while (p !== -1) {
+      prefixIds.push(p)
+      p = nodes[p]!.parent
+    }
+
+    prefixIds.reverse()
     const prefix = traceTo(nodes, originId)
     const suffix: TraceStep<State>[] = []
+    const suffixIds: number[] = []
     let cur = targetId
 
     while (cur !== originId) {
       const edge = avoidParent.get(cur)!
       suffix.push({ action: edge.label, state: nodes[edge.to]!.state })
+      suffixIds.push(edge.to)
       cur = edge.from
     }
 
     suffix.reverse()
+    suffixIds.reverse()
     const trace = [...prefix, ...suffix]
+    const traceIds = [...prefixIds, ...suffixIds]
 
     let triggerIndex = prefix.length - 1
     let lastTo = -1
 
-    for (let i = 0; i < trace.length; i++) {
-      if (toPred(trace[i]!.state)) lastTo = i
+    for (let i = 0; i < traceIds.length; i++) {
+      if (satisfiesTo[traceIds[i]!]) lastTo = i
     }
 
-    for (let i = lastTo + 1; i < trace.length; i++) {
-      if (fromPred(trace[i]!.state)) {
+    for (let i = lastTo + 1; i < traceIds.length; i++) {
+      if (satisfiesFrom[traceIds[i]!]) {
         triggerIndex = i
         break
       }
@@ -851,7 +1002,6 @@ function checkLivenessProperty<State>(
 
   if (deadEndId !== undefined) {
     const { trace, triggerIndex } = buildAvoidTrace(deadEndId)
-    const label = kind === 'eventually' ? `eventually "${name}"` : `leadsTo "${name}"`
     return {
       kind,
       section: kind,
@@ -863,23 +1013,29 @@ function checkLivenessProperty<State>(
   }
 
   const avoidAdj = new Map<number, Edge[]>()
-
-  for (const u of reachableAvoid) {
-    const edges = (outEdges[u] ?? []).filter((e) => reachableAvoid.has(e.to))
-    avoidAdj.set(u, edges)
-  }
-
   const enabledFull = new Map<number, Set<string>>()
 
   for (const u of reachableAvoid) {
+    const fullEdges = outEdges[u] ?? []
+    avoidAdj.set(
+      u,
+      fullEdges.filter((e) => reachableAvoid.has(e.to)),
+    )
     const enabled = new Set<string>()
 
-    for (const edge of outEdges[u] ?? []) {
+    for (const edge of fullEdges) {
       if (edge.to !== u) enabled.add(edge.action)
     }
 
     enabledFull.set(u, enabled)
   }
+
+  const internalActionEdge = (
+    u: number,
+    action: string,
+    sccSet: ReadonlySet<number>,
+  ): Edge | undefined =>
+    (avoidAdj.get(u) ?? []).find((e) => sccSet.has(e.to) && e.to !== u && e.action === action)
 
   const worklist: number[][] = tarjanScc([...reachableAvoid], avoidAdj)
 
@@ -890,31 +1046,18 @@ function checkLivenessProperty<State>(
       scc.length > 1 || (avoidAdj.get(scc[0]!) ?? []).some((e) => sccSet.has(e.to))
     if (!hasInternalEdge) continue
 
-    let wfOk = true
+    const isTakenInScc = (action: string) =>
+      scc.some((u) => internalActionEdge(u, action, sccSet) !== undefined)
 
-    for (const action of weakFair) {
-      const disabledSomewhere = scc.some((u) => !enabledFull.get(u)!.has(action))
-      if (disabledSomewhere) continue
-
-      const takenInside = scc.some((u) =>
-        (avoidAdj.get(u) ?? []).some((e) => sccSet.has(e.to) && e.to !== u && e.action === action),
-      )
-
-      if (!takenInside) {
-        wfOk = false
-        break
-      }
-    }
-
-    if (!wfOk) continue
+    const violatesWeakFair = weakFair.some(
+      (action) => scc.every((u) => enabledFull.get(u)!.has(action)) && !isTakenInScc(action),
+    )
+    if (violatesWeakFair) continue
 
     const toRemove = new Set<number>()
 
     for (const action of strongFair) {
-      const takenInside = scc.some((u) =>
-        (avoidAdj.get(u) ?? []).some((e) => sccSet.has(e.to) && e.to !== u && e.action === action),
-      )
-      if (takenInside) continue
+      if (isTakenInScc(action)) continue
 
       for (const u of scc) {
         if (enabledFull.get(u)!.has(action)) toRemove.add(u)
@@ -944,19 +1087,19 @@ function checkLivenessProperty<State>(
     }
 
     let entry = scc[0]!
-    let bestBuilt = buildAvoidTrace(entry)
+    let bestLen = avoidTraceLen.get(entry)!
 
     for (let i = 1; i < scc.length; i++) {
       const candidate = scc[i]!
-      const built = buildAvoidTrace(candidate)
+      const len = avoidTraceLen.get(candidate)!
 
-      if (built.trace.length < bestBuilt.trace.length) {
+      if (len < bestLen) {
         entry = candidate
-        bestBuilt = built
+        bestLen = len
       }
     }
 
-    const { trace, triggerIndex } = bestBuilt
+    const { trace, triggerIndex } = buildAvoidTrace(entry)
     const cycleStartIndex = trace.length - 1
 
     let current = entry
@@ -973,6 +1116,20 @@ function checkLivenessProperty<State>(
       }
     }
 
+    const pathToActionOrigin = (action: string) =>
+      shortestPathInSet(
+        current,
+        (u) => internalActionEdge(u, action, sccSet) !== undefined,
+        avoidAdj,
+        sccSet,
+      )
+
+    const takeAction = (action: string, toOrigin: readonly Edge[]) => {
+      appendEdges(toOrigin)
+      const witness = internalActionEdge(current, action, sccSet)
+      if (witness) appendEdges([witness])
+    }
+
     for (const action of weakFair) {
       const alreadySatisfied =
         takenActions.has(action) ||
@@ -985,48 +1142,19 @@ function checkLivenessProperty<State>(
         avoidAdj,
         sccSet,
       )
-      const toEdgeOrigin = shortestPathInSet(
-        current,
-        (u) =>
-          (avoidAdj.get(u) ?? []).some(
-            (e) => sccSet.has(e.to) && e.to !== u && e.action === action,
-          ),
-        avoidAdj,
-        sccSet,
-      )
+      const toOrigin = pathToActionOrigin(action)
 
-      if (toDisabled && (!toEdgeOrigin || toDisabled.length <= toEdgeOrigin.length + 1)) {
+      if (toDisabled && (!toOrigin || toDisabled.length <= toOrigin.length + 1)) {
         appendEdges(toDisabled)
-      } else if (toEdgeOrigin) {
-        appendEdges(toEdgeOrigin)
-        const witnessEdge = (avoidAdj.get(current) ?? []).find(
-          (e) => sccSet.has(e.to) && e.to !== current && e.action === action,
-        )!
-        appendEdges([witnessEdge])
+      } else if (toOrigin) {
+        takeAction(action, toOrigin)
       }
     }
 
     for (const action of strongFair) {
-      const enabledInScc = scc.some((u) => enabledFull.get(u)!.has(action))
-      if (!enabledInScc || takenActions.has(action)) continue
-
-      const toEdgeOrigin = shortestPathInSet(
-        current,
-        (u) =>
-          (avoidAdj.get(u) ?? []).some(
-            (e) => sccSet.has(e.to) && e.to !== u && e.action === action,
-          ),
-        avoidAdj,
-        sccSet,
-      )
-
-      if (toEdgeOrigin) {
-        appendEdges(toEdgeOrigin)
-        const witnessEdge = (avoidAdj.get(current) ?? []).find(
-          (e) => sccSet.has(e.to) && e.to !== current && e.action === action,
-        )!
-        appendEdges([witnessEdge])
-      }
+      if (takenActions.has(action) || !scc.some((u) => enabledFull.get(u)!.has(action))) continue
+      const toOrigin = pathToActionOrigin(action)
+      if (toOrigin) takeAction(action, toOrigin)
     }
 
     if (cycleEdges.length === 0) {
@@ -1040,7 +1168,6 @@ function checkLivenessProperty<State>(
       action: e.label,
       state: nodes[e.to]!.state,
     }))
-    const label = kind === 'eventually' ? `eventually "${name}"` : `leadsTo "${name}"`
     const fairnessNote =
       strongFair.length > 0 && weakFair.length > 0
         ? ' (fair cycle)'
@@ -1071,61 +1198,110 @@ export function checkModel<State>(spec: ModelSpec<State>): ModelReport<State> {
   const maxDepth = spec.maxDepth ?? Number.POSITIVE_INFINITY
   const detectMutation = spec.detectMutation ?? true
   const actionNames = Object.keys(spec.actions)
-  const checkDeadlocks = spec.deadlockFree ?? spec.terminal !== undefined
+  const checkDeadlocks = shouldCheckDeadlocks(spec)
   const violations: ModelViolation<State>[] = []
   const notes: string[] = []
+  const skipped: SkippedProperty[] = []
+  const nodes: Node<State>[] = []
+  let transitions = 0
+  let expandedStates = 0
+  let maxDepthReached = 0
+  let unusedActions: string[] = []
+  const bounds: { stopReason?: StopReason } = {}
 
-  const finalize = (
-    status: 'exhaustive' | 'bounded',
-    stopReason: StopReason | undefined,
-    states: number,
-    expandedStates: number,
-    transitions: number,
-    maxDepthReached: number,
-    unusedActions: readonly string[],
-  ): ModelReport<State> => ({
-    ok: violations.length === 0,
-    status,
-    ...(stopReason ? { stopReason } : {}),
-    states,
-    expandedStates,
-    transitions,
-    maxDepthReached,
-    durationMs: Math.round(performance.now() - started),
-    unusedActions,
-    violations,
-    notes,
-    format(options?: FormatViolationOptions) {
-      if (violations.length === 0) {
-        const scope =
-          status === 'exhaustive'
-            ? `exhaustive (${states} states, ${transitions} transitions)`
-            : `bounded at ${stopReason} (${states} states, ${transitions} transitions)`
-        return `Model passed: ${scope}`
+  const reachedTargets = new Set<string>()
+  const erroredReachables = new Set<string>()
+  const reachableEntries = Object.entries(spec.reachable ?? {})
+
+  const recordError = (violation: ModelViolation<State>) => {
+    bounds.stopReason = 'error'
+    violations.push(violation)
+  }
+
+  const populateSkipped = () => {
+    if (bounds.stopReason === undefined || skipped.length > 0) return
+
+    for (const [name] of reachableEntries) {
+      if (!reachedTargets.has(name) && !erroredReachables.has(name)) {
+        skipped.push({ section: 'reachable', property: name })
       }
+    }
 
-      return violations
-        .map((v) => formatViolation(v, { states, transitions, ...options }))
-        .join('\n\n')
-    },
-  })
+    for (const name of Object.keys(spec.canReach ?? {})) {
+      skipped.push({ section: 'can-reach', property: name })
+    }
+
+    for (const name of Object.keys(spec.eventually ?? {})) {
+      skipped.push({ section: 'eventually', property: name })
+    }
+
+    for (const name of Object.keys(spec.leadsTo ?? {})) {
+      skipped.push({ section: 'leads-to', property: name })
+    }
+  }
+
+  const finalize = (): ModelReport<State> => {
+    populateSkipped()
+    const status: ModelReport<State>['status'] =
+      bounds.stopReason === undefined
+        ? 'exhaustive'
+        : bounds.stopReason === 'error'
+          ? 'incomplete'
+          : 'bounded'
+    const states = nodes.length
+
+    return {
+      ok: violations.length === 0,
+      status,
+      ...(bounds.stopReason ? { stopReason: bounds.stopReason } : {}),
+      states,
+      expandedStates,
+      transitions,
+      maxDepthReached,
+      durationMs: Math.round(performance.now() - started),
+      unusedActions,
+      skipped,
+      violations,
+      notes,
+      format(options?: FormatViolationOptions) {
+        if (violations.length === 0) {
+          const scope =
+            status === 'exhaustive'
+              ? `exhaustive (${states} states, ${transitions} transitions)`
+              : `${status} at ${bounds.stopReason} (${states} states, ${transitions} transitions)`
+          return `Model passed: ${scope}`
+        }
+
+        return violations
+          .map((v) => formatViolation(v, { states, transitions, ...options }))
+          .join('\n\n')
+      },
+    }
+  }
+
+  if (!Number.isInteger(maxStates) || maxStates < 1) {
+    recordError({
+      kind: 'config-error',
+      message: `maxStates must be a positive integer, got ${String(maxStates)}`,
+      trace: [],
+    })
+  }
+
+  if (maxDepth !== Number.POSITIVE_INFINITY && (!Number.isInteger(maxDepth) || maxDepth < 0)) {
+    recordError({
+      kind: 'config-error',
+      message: `maxDepth must be Infinity or a non-negative integer, got ${String(maxDepth)}`,
+      trace: [],
+    })
+  }
 
   if (spec.key && spec.view) {
-    violations.push({
+    recordError({
       kind: 'config-error',
       message: 'specify either `key` or `view`, not both',
       trace: [],
     })
-    return finalize('exhaustive', undefined, 0, 0, 0, 0, [])
   }
-
-  const keyOf = spec.key
-    ? spec.key
-    : spec.view
-      ? (state: State) => canonicalKey(spec.view!(state))
-      : (state: State) => canonicalKey(state)
-
-  const mutationKeyOf = spec.key ? spec.key : (state: State) => canonicalKey(state)
 
   const resolveFairList = (
     optionName: 'fair' | 'strongFair',
@@ -1136,7 +1312,7 @@ export function checkModel<State>(spec: ModelSpec<State>): ModelReport<State> {
 
     for (const name of raw) {
       if (!Object.hasOwn(spec.actions, name)) {
-        violations.push({
+        recordError({
           kind: 'config-error',
           message: `${optionName} action "${name}" does not exist in actions`,
           trace: [],
@@ -1150,7 +1326,31 @@ export function checkModel<State>(spec: ModelSpec<State>): ModelReport<State> {
   const weakFair = resolveFairList('fair', spec.fair)
   const strongFair = resolveFairList('strongFair', spec.strongFair)
 
-  if (violations.length > 0) return finalize('exhaustive', undefined, 0, 0, 0, 0, [])
+  if (violations.length > 0) return finalize()
+
+  const keyOf = spec.key
+    ? spec.key
+    : spec.view
+      ? (state: State) => canonicalKey(spec.view!(state))
+      : (state: State) => canonicalKey(state)
+
+  const computeMutationBaseline = (
+    state: State,
+    fallbackKey: string,
+  ): MutationBaseline | undefined => {
+    if (!detectMutation) return undefined
+    if (spec.key) return { mode: 'key', key: fallbackKey }
+    if (!spec.view) return { mode: 'raw', key: fallbackKey }
+
+    try {
+      return { mode: 'raw', key: canonicalKey(state) }
+    } catch {
+      return { mode: 'key', key: fallbackKey }
+    }
+  }
+
+  const checkMutationMatches = (state: State, baseline: MutationBaseline): boolean =>
+    baseline.mode === 'raw' ? canonicalKey(state) === baseline.key : keyOf(state) === baseline.key
 
   let initialItems: readonly (State | LabeledStep<State>)[]
 
@@ -1158,62 +1358,75 @@ export function checkModel<State>(spec: ModelSpec<State>): ModelReport<State> {
     const rawInit = spec.init()
     initialItems = isBranch<State>(rawInit) ? rawInit.items : [rawInit]
   } catch (error) {
-    violations.push({
+    recordError({
       kind: 'init-error',
       message: `init() threw: ${errorMessage(error)}`,
       trace: [],
     })
-    return finalize('exhaustive', undefined, 0, 0, 0, 0, [])
+    return finalize()
   }
 
   if (initialItems.length === 0) {
-    violations.push({
+    recordError({
       kind: 'empty-init',
       message: 'init() returned no initial states',
       trace: [],
     })
-    return finalize('exhaustive', undefined, 0, 0, 0, 0, [])
+    return finalize()
   }
 
-  const nodes: Node<State>[] = []
   const outEdges: Edge[][] = []
   const seen = new Map<string, number>()
   const queue: number[] = []
   const brokenInvariants = new Set<string>()
   const brokenTransitions = new Set<string>()
-  const reachedTargets = new Set<string>()
-  const erroredReachables = new Set<string>()
   const firedActions = new Set<string>()
   const invariantEntries = Object.entries(spec.invariants ?? {})
   const transitionEntries = Object.entries(spec.transitions ?? {})
-  const reachableEntries = Object.entries(spec.reachable ?? {})
-  let transitions = 0
-  let expandedStates = 0
-  let maxDepthReached = 0
-  const bounds: { stopReason?: StopReason } = {}
+
+  const unwrapOutcome = (
+    item: State | LabeledStep<State>,
+    parentId: number,
+    property?: string,
+  ): { ok: true; state: State; stepLabel?: string } | { ok: false } => {
+    const stepLabel = isLabeledStep<State>(item) ? item.label : undefined
+    const state = isLabeledStep<State>(item) ? item.state : item
+
+    if (isBranch(state) || isLabeledStep(state)) {
+      recordError({
+        kind: 'action-error',
+        ...(property ? { property } : {}),
+        message: 'nested branch() or step() inside branch() is not allowed',
+        trace: parentId === -1 ? [] : traceTo(nodes, parentId),
+      })
+      return { ok: false }
+    }
+
+    return { ok: true, state, ...(stepLabel !== undefined ? { stepLabel } : {}) }
+  }
 
   const checkStateProperties = (node: Node<State>) => {
     for (const [name, pred] of invariantEntries) {
       if (brokenInvariants.has(name)) continue
+      let passed = false
+      let threw: unknown
 
       try {
-        if (!pred(node.state)) {
-          brokenInvariants.add(name)
-          violations.push({
-            kind: 'invariant',
-            section: 'invariant',
-            property: name,
-            message: `invariant "${name}" violated`,
-            trace: traceTo(nodes, node.id),
-          })
-        }
+        passed = pred(node.state)
       } catch (error) {
+        threw = error
+      }
+
+      if (threw !== undefined || !passed) {
         brokenInvariants.add(name)
         violations.push({
-          kind: 'invariant-error',
+          kind: threw !== undefined ? 'invariant-error' : 'invariant',
           section: 'invariant',
           property: name,
-          message: `invariant "${name}" threw: ${errorMessage(error)}`,
+          message:
+            threw !== undefined
+              ? `invariant "${name}" threw: ${errorMessage(threw)}`
+              : `invariant "${name}" violated`,
           trace: traceTo(nodes, node.id),
         })
       }
@@ -1245,30 +1458,32 @@ export function checkModel<State>(spec: ModelSpec<State>): ModelReport<State> {
   ) => {
     for (const [name, pred] of transitionEntries) {
       if (brokenTransitions.has(name)) continue
+      let passed = false
+      let threw: unknown
 
       try {
-        if (!pred(fromNode.state, toState, action, label)) {
-          brokenTransitions.add(name)
-          violations.push({
-            kind: 'transition',
-            section: 'transition',
-            property: name,
-            message: `transition "${name}" violated`,
-            trace: [...traceTo(nodes, fromNode.id), { action: label, state: toState }],
-          })
-        }
+        passed = pred(fromNode.state, toState, action, label)
       } catch (error) {
+        threw = error
+      }
+
+      if (threw !== undefined || !passed) {
         brokenTransitions.add(name)
         violations.push({
-          kind: 'transition-error',
+          kind: threw !== undefined ? 'transition-error' : 'transition',
           section: 'transition',
           property: name,
-          message: `transition "${name}" threw: ${errorMessage(error)}`,
+          message:
+            threw !== undefined
+              ? `transition "${name}" threw: ${errorMessage(threw)}`
+              : `transition "${name}" violated`,
           trace: [...traceTo(nodes, fromNode.id), { action: label, state: toState }],
         })
       }
     }
   }
+
+  let hitMaxStates = false
 
   const addState = (
     state: State,
@@ -1283,12 +1498,12 @@ export function checkModel<State>(spec: ModelSpec<State>): ModelReport<State> {
     if (spec.constraint) {
       try {
         if (!spec.constraint(state)) {
-          bounds.stopReason = bounds.stopReason ?? 'constraint'
+          bounds.stopReason ??= 'constraint'
           return { kind: 'pruned' }
         }
       } catch (error) {
-        violations.push({
-          kind: 'action-error',
+        recordError({
+          kind: 'constraint-error',
           ...(parentAction ? { property: parentAction } : {}),
           message: `constraint threw: ${errorMessage(error)}`,
           trace: parent === -1 ? [] : traceTo(nodes, parent),
@@ -1302,8 +1517,8 @@ export function checkModel<State>(spec: ModelSpec<State>): ModelReport<State> {
     try {
       key = keyOf(state)
     } catch (error) {
-      violations.push({
-        kind: 'action-error',
+      recordError({
+        kind: 'key-error',
         ...(parentAction ? { property: parentAction } : {}),
         message: `failed to hash state: ${errorMessage(error)}`,
         trace: parent === -1 ? [] : traceTo(nodes, parent),
@@ -1315,26 +1530,20 @@ export function checkModel<State>(spec: ModelSpec<State>): ModelReport<State> {
     if (existing !== undefined) return { kind: 'ok', id: existing }
 
     if (nodes.length >= maxStates) {
-      bounds.stopReason = 'maxStates'
+      hitMaxStates = true
+      bounds.stopReason ??= 'maxStates'
       return { kind: 'maxStates' }
     }
 
     const id = nodes.length
-    let mutationKey: string | undefined
-
-    if (detectMutation) {
-      mutationKey = spec.view ? mutationKeyOf(state) : key
-    }
-
+    const mutationBaseline = computeMutationBaseline(state, key)
     const node: Node<State> = {
       id,
       state,
-      key,
-      ...(mutationKey !== undefined ? { mutationKey } : {}),
+      ...(mutationBaseline !== undefined ? { mutationBaseline } : {}),
       depth,
       parent,
       ...(parentAction !== undefined ? { parentAction } : {}),
-      expanded: false,
     }
     nodes.push(node)
     outEdges.push([])
@@ -1345,38 +1554,43 @@ export function checkModel<State>(spec: ModelSpec<State>): ModelReport<State> {
     if (depth < maxDepth) {
       queue.push(id)
     } else {
-      bounds.stopReason = bounds.stopReason ?? 'maxDepth'
+      bounds.stopReason ??= 'maxDepth'
     }
 
     return { kind: 'ok', id }
   }
 
+  let initPruned = false
+
   for (const item of initialItems) {
-    const state = isLabeledStep<State>(item) ? item.state : item
-    const label = isLabeledStep<State>(item) ? `[init:${item.label}]` : undefined
-    const added = addState(state, 0, -1, label)
+    const unwrapped = unwrapOutcome(item, -1)
+    if (!unwrapped.ok) continue
+    const label = unwrapped.stepLabel !== undefined ? `[init:${unwrapped.stepLabel}]` : undefined
+    const added = addState(unwrapped.state, 0, -1, label)
+    if (added.kind === 'pruned') initPruned = true
     if (added.kind === 'maxStates') break
   }
 
-  if (nodes.length === 0 && violations.length === 0) {
-    violations.push({
+  if (nodes.length === 0 && violations.length === 0 && initPruned) {
+    recordError({
       kind: 'empty-init',
       message: 'init() produced no states satisfying constraint',
       trace: [],
     })
-    return finalize('bounded', bounds.stopReason, 0, 0, 0, 0, [])
+    return finalize()
   }
 
   let head = 0
   let foundDeadlock = false
+  let terminalErrored = false
   const erroredActions = new Set<string>()
   const mutatedActions = new Set<string>()
 
-  while (head < queue.length && bounds.stopReason !== 'maxStates') {
+  while (head < queue.length && !hitMaxStates) {
     const u = queue[head++]!
     const node = nodes[u]!
     let actionStopped = false
-    let hadPrunedEdge = false
+    let hadPrunedOrErroredEdge = false
 
     for (const actionName of actionNames) {
       const handler = spec.actions[actionName]!
@@ -1385,9 +1599,11 @@ export function checkModel<State>(spec: ModelSpec<State>): ModelReport<State> {
       try {
         result = handler(node.state)
       } catch (error) {
+        hadPrunedOrErroredEdge = true
+
         if (!erroredActions.has(actionName)) {
           erroredActions.add(actionName)
-          violations.push({
+          recordError({
             kind: 'action-error',
             property: actionName,
             message: `action "${actionName}" threw: ${errorMessage(error)}`,
@@ -1398,20 +1614,22 @@ export function checkModel<State>(spec: ModelSpec<State>): ModelReport<State> {
         continue
       }
 
-      if (detectMutation && !mutatedActions.has(actionName) && node.mutationKey !== undefined) {
+      if (
+        detectMutation &&
+        !mutatedActions.has(actionName) &&
+        node.mutationBaseline !== undefined
+      ) {
+        let mutated: boolean
+
         try {
-          if (mutationKeyOf(node.state) !== node.mutationKey) {
-            mutatedActions.add(actionName)
-            violations.push({
-              kind: 'state-mutated',
-              property: actionName,
-              message: `action "${actionName}" mutated its input state in place`,
-              trace: traceTo(nodes, u),
-            })
-          }
+          mutated = !checkMutationMatches(node.state, node.mutationBaseline)
         } catch {
+          mutated = true
+        }
+
+        if (mutated) {
           mutatedActions.add(actionName)
-          violations.push({
+          recordError({
             kind: 'state-mutated',
             property: actionName,
             message: `action "${actionName}" mutated its input state in place`,
@@ -1425,9 +1643,16 @@ export function checkModel<State>(spec: ModelSpec<State>): ModelReport<State> {
       const outputs = isBranch<State>(result) ? result.items : [result]
 
       for (const item of outputs) {
-        const nextState = isLabeledStep<State>(item) ? item.state : item
-        const label = isLabeledStep<State>(item) ? `${actionName}(${item.label})` : actionName
-        const added = addState(nextState, node.depth + 1, u, label)
+        const unwrapped = unwrapOutcome(item, u, actionName)
+
+        if (!unwrapped.ok) {
+          hadPrunedOrErroredEdge = true
+          continue
+        }
+
+        const label =
+          unwrapped.stepLabel !== undefined ? `${actionName}(${unwrapped.stepLabel})` : actionName
+        const added = addState(unwrapped.state, node.depth + 1, u, label)
 
         if (added.kind === 'maxStates') {
           actionStopped = true
@@ -1436,14 +1661,17 @@ export function checkModel<State>(spec: ModelSpec<State>): ModelReport<State> {
 
         if (added.kind === 'pruned') {
           firedActions.add(actionName)
-          hadPrunedEdge = true
+          hadPrunedOrErroredEdge = true
           continue
         }
 
-        if (added.kind !== 'ok') continue
+        if (added.kind !== 'ok') {
+          hadPrunedOrErroredEdge = true
+          continue
+        }
 
         firedActions.add(actionName)
-        checkTransitionProperties(node, nextState, actionName, label)
+        checkTransitionProperties(node, unwrapped.state, actionName, label)
         outEdges[u]!.push({ from: u, to: added.id, action: actionName, label })
         transitions++
       }
@@ -1452,11 +1680,30 @@ export function checkModel<State>(spec: ModelSpec<State>): ModelReport<State> {
     }
 
     if (!actionStopped) {
-      node.expanded = true
       expandedStates++
 
-      if (checkDeadlocks && !foundDeadlock && !hadPrunedEdge && outEdges[u]!.length === 0) {
-        const isAllowedTerminal = spec.terminal ? spec.terminal(node.state) : false
+      if (
+        checkDeadlocks &&
+        !foundDeadlock &&
+        !terminalErrored &&
+        !hadPrunedOrErroredEdge &&
+        outEdges[u]!.length === 0
+      ) {
+        let isAllowedTerminal = false
+
+        if (spec.terminal) {
+          try {
+            isAllowedTerminal = spec.terminal(node.state)
+          } catch (error) {
+            terminalErrored = true
+            recordError({
+              kind: 'terminal-error',
+              message: `terminal() threw: ${errorMessage(error)}`,
+              trace: traceTo(nodes, u),
+            })
+            continue
+          }
+        }
 
         if (!isAllowedTerminal) {
           foundDeadlock = true
@@ -1471,30 +1718,14 @@ export function checkModel<State>(spec: ModelSpec<State>): ModelReport<State> {
   }
 
   const exhaustive = bounds.stopReason === undefined
-  const unusedActions = exhaustive ? actionNames.filter((name) => !firedActions.has(name)) : []
-  const hasTemporalOrRecovery =
-    Object.keys(spec.eventually ?? {}).length > 0 ||
-    Object.keys(spec.leadsTo ?? {}).length > 0 ||
-    Object.keys(spec.canReach ?? {}).length > 0
-  const unreachedCount = reachableEntries.filter(
-    ([name]) => !reachedTargets.has(name) && !erroredReachables.has(name),
-  ).length
 
-  if (unusedActions.length > 0) {
-    notes.push(`unused actions (never enabled): ${unusedActions.join(', ')}`)
-  }
+  if (exhaustive) {
+    unusedActions = actionNames.filter((name) => !firedActions.has(name))
 
-  if (!exhaustive) {
-    notes.push(
-      `bounded: stopped at ${bounds.stopReason} (${nodes.length} states, ${expandedStates} expanded)`,
-    )
-
-    if (hasTemporalOrRecovery || unreachedCount > 0) {
-      notes.push(
-        'liveness and unreached reachability checks skipped because state space was not exhaustively explored',
-      )
+    if (unusedActions.length > 0) {
+      notes.push(`unused actions (never enabled): ${unusedActions.join(', ')}`)
     }
-  } else {
+
     for (const [name] of reachableEntries) {
       if (reachedTargets.has(name) || erroredReachables.has(name)) continue
       violations.push({
@@ -1538,17 +1769,22 @@ export function checkModel<State>(spec: ModelSpec<State>): ModelReport<State> {
       )
       if (violation) violations.push(violation)
     }
+  } else {
+    populateSkipped()
+    notes.push(
+      bounds.stopReason === 'error'
+        ? `incomplete: exploration stopped due to an error (${nodes.length} states, ${expandedStates} expanded)`
+        : `bounded: stopped at ${bounds.stopReason} (${nodes.length} states, ${expandedStates} expanded)`,
+    )
+
+    if (skipped.length > 0) {
+      notes.push(
+        `skipped ${skipped.length} property ${skipped.length === 1 ? 'check' : 'checks'} requiring exhaustive exploration`,
+      )
+    }
   }
 
-  return finalize(
-    exhaustive ? 'exhaustive' : 'bounded',
-    bounds.stopReason,
-    nodes.length,
-    expandedStates,
-    transitions,
-    maxDepthReached,
-    unusedActions,
-  )
+  return finalize()
 }
 
 export function assertModel<State>(
@@ -1561,20 +1797,18 @@ export function assertModel<State>(
     throw new ModelViolationError(report.format(), report, report.violations[0])
   }
 
-  if (options?.strict && report.status === 'bounded') {
-    throw new ModelViolationError(
-      `Model exploration was bounded (hit ${report.stopReason} at ${report.states} states); strict mode requires exhaustive exploration`,
-      report,
-    )
+  if (options?.strict && report.status !== 'exhaustive') {
+    throw new ModelViolationError(strictStatusMessage(report), report)
   }
 
   return report
 }
 
-const vitestMod =
-  typeof process !== 'undefined' && process.env['VITEST'] !== undefined
-    ? await import('vitest').catch(() => undefined)
-    : undefined
+const isVitest =
+  (typeof process !== 'undefined' && process.env['VITEST'] !== undefined) ||
+  '__vitest_worker__' in globalThis
+
+const vitestMod = isVitest ? await import('vitest').catch(() => undefined) : undefined
 
 type VitestModifier = 'run' | 'skip' | 'only'
 
@@ -1587,9 +1821,21 @@ export interface Model extends ModelFunction {
   only: ModelFunction
 }
 
-interface AnnotatableContext {
+interface VitestTaskContext {
   annotate?: (message: string) => Promise<unknown>
+  skip?: (note?: string) => void
 }
+
+const EXPLORATION_ERROR_KINDS = new Set<ViolationKind>([
+  'config-error',
+  'init-error',
+  'empty-init',
+  'key-error',
+  'constraint-error',
+  'terminal-error',
+  'action-error',
+  'state-mutated',
+])
 
 function registerVitestModel(modifier: VitestModifier): ModelFunction {
   return <State>(name: string, spec: ModelSpec<State>, options?: AssertModelOptions): void => {
@@ -1605,35 +1851,10 @@ function registerVitestModel(modifier: VitestModifier): ModelFunction {
 
     defineSuite(name, () => {
       let cached: ModelReport<State> | undefined
-      let warned = false
 
       const getReport = (): ModelReport<State> => {
         if (!cached) cached = checkModel(spec)
         return cached
-      }
-
-      const annotateSummary = async (context: AnnotatableContext, report: ModelReport<State>) => {
-        const summary =
-          report.status === 'exhaustive'
-            ? `exhaustive: ${report.states} states, ${report.transitions} transitions (${report.durationMs} ms)`
-            : `bounded at ${report.stopReason}: ${report.states} states, ${report.transitions} transitions (${report.durationMs} ms)`
-
-        if (context.annotate) {
-          await context.annotate(summary)
-          for (const note of report.notes) await context.annotate(note)
-        }
-
-        if (!warned) {
-          if (report.status === 'bounded') {
-            warned = true
-            console.warn(`[pudding/model] ~ ${name}: ${summary}`)
-          } else if (report.unusedActions.length > 0) {
-            warned = true
-            console.warn(
-              `[pudding/model] ~ ${name}: unused actions: ${report.unusedActions.join(', ')}`,
-            )
-          }
-        }
       }
 
       const failMessage = (message: string): never => {
@@ -1647,142 +1868,106 @@ function registerVitestModel(modifier: VitestModifier): ModelFunction {
           formatViolation(violation, { states: report.states, transitions: report.transitions }),
         )
 
-      test('transitions are valid', async (context) => {
+      test('explores without errors', async (context) => {
         const report = getReport()
-        await annotateSummary(context as unknown as AnnotatableContext, report)
+        const ctx = context as unknown as VitestTaskContext
+        const summary =
+          report.status === 'exhaustive'
+            ? `exhaustive: ${report.states} states, ${report.transitions} transitions (${report.durationMs} ms)`
+            : `${report.status} at ${report.stopReason}: ${report.states} states, ${report.transitions} transitions (${report.durationMs} ms)`
 
-        const runtimeViolation = report.violations.find(
-          (v) =>
-            v.kind === 'config-error' ||
-            v.kind === 'init-error' ||
-            v.kind === 'empty-init' ||
-            v.kind === 'action-error' ||
-            v.kind === 'state-mutated',
-        )
+        if (ctx.annotate) {
+          await ctx.annotate(summary)
+          for (const note of report.notes) await ctx.annotate(note)
+        }
 
+        if (report.status === 'bounded') {
+          console.warn(`[pudding/model] ~ ${name}: ${summary}`)
+        } else if (report.unusedActions.length > 0) {
+          console.warn(
+            `[pudding/model] ~ ${name}: unused actions: ${report.unusedActions.join(', ')}`,
+          )
+        }
+
+        const runtimeViolation = report.violations.find((v) => EXPLORATION_ERROR_KINDS.has(v.kind))
         if (runtimeViolation) failWith(report, runtimeViolation)
 
-        if (options?.strict && report.status === 'bounded') {
-          failMessage(
-            `Model exploration was bounded (hit ${report.stopReason} at ${report.states} states); strict mode requires exhaustive exploration`,
-          )
+        if (options?.strict && report.status !== 'exhaustive') {
+          failMessage(strictStatusMessage(report))
         }
       })
 
-      for (const invariantName of Object.keys(spec.invariants ?? {})) {
-        test(`invariant: ${invariantName}`, () => {
-          const report = getReport()
-          const violation = report.violations.find(
-            (v) => v.section === 'invariant' && v.property === invariantName,
-          )
-          if (violation) failWith(report, violation)
-        })
+      const sectionSpecs: readonly {
+        section: PropertySection
+        prefix: string
+        entries: Record<string, unknown> | undefined
+      }[] = [
+        { section: 'invariant', prefix: 'invariant', entries: spec.invariants },
+        { section: 'transition', prefix: 'transition', entries: spec.transitions },
+        { section: 'reachable', prefix: 'reachable', entries: spec.reachable },
+        { section: 'can-reach', prefix: 'can reach', entries: spec.canReach },
+        { section: 'eventually', prefix: 'eventually', entries: spec.eventually },
+        { section: 'leads-to', prefix: 'leads to', entries: spec.leadsTo },
+      ]
+
+      const handleIncompleteOrSkipped = async (
+        context: VitestTaskContext,
+        report: ModelReport<State>,
+        subject: string,
+        wasSkipped: boolean,
+      ): Promise<void> => {
+        if (options?.strict && report.status !== 'exhaustive') {
+          failMessage(strictStatusMessage(report, subject))
+        }
+
+        if (!wasSkipped && report.status !== 'incomplete') return
+
+        const reason =
+          report.status === 'incomplete'
+            ? 'skipped: exploration stopped due to an error'
+            : `skipped: state space was bounded (${report.stopReason})`
+
+        if (context.skip) {
+          context.skip(reason)
+          return
+        }
+
+        if (context.annotate) await context.annotate(reason)
       }
 
-      for (const transitionName of Object.keys(spec.transitions ?? {})) {
-        test(`transition: ${transitionName}`, () => {
-          const report = getReport()
-          const violation = report.violations.find(
-            (v) => v.section === 'transition' && v.property === transitionName,
-          )
-          if (violation) failWith(report, violation)
-        })
+      for (const { section, prefix, entries } of sectionSpecs) {
+        for (const propName of Object.keys(entries ?? {})) {
+          test(`${prefix}: ${propName}`, async (context) => {
+            const report = getReport()
+            const violation = report.violations.find(
+              (v) => v.section === section && v.property === propName,
+            )
+            if (violation) failWith(report, violation)
+
+            const wasSkipped = report.skipped.some(
+              (s) => s.section === section && s.property === propName,
+            )
+            await handleIncompleteOrSkipped(
+              context as unknown as VitestTaskContext,
+              report,
+              `${prefix} "${propName}"`,
+              wasSkipped,
+            )
+          })
+        }
       }
 
-      for (const reachableName of Object.keys(spec.reachable ?? {})) {
-        test(`reachable: ${reachableName}`, async (context) => {
-          const report = getReport()
-          const violation = report.violations.find(
-            (v) => v.section === 'reachable' && v.property === reachableName,
-          )
-          if (violation) failWith(report, violation)
-
-          if (report.status === 'bounded') {
-            const ctx = context as unknown as AnnotatableContext
-            if (ctx.annotate) await ctx.annotate('bounded exploration')
-          }
-        })
-      }
-
-      for (const propName of Object.keys(spec.canReach ?? {})) {
-        test(`can reach: ${propName}`, async (context) => {
-          const report = getReport()
-
-          if (report.status === 'bounded') {
-            const ctx = context as unknown as AnnotatableContext
-            if (ctx.annotate) await ctx.annotate('skipped: state space was bounded')
-
-            if (options?.strict) {
-              failMessage(
-                `canReach "${propName}" could not be verified because exploration hit ${report.stopReason}`,
-              )
-            }
-
-            return
-          }
-
-          const violation = report.violations.find(
-            (v) => v.section === 'can-reach' && v.property === propName,
-          )
-          if (violation) failWith(report, violation)
-        })
-      }
-
-      const checkDeadlocks = spec.deadlockFree ?? spec.terminal !== undefined
-
-      if (checkDeadlocks) {
-        test('no deadlocks', () => {
+      if (shouldCheckDeadlocks(spec)) {
+        test('no deadlocks', async (context) => {
           const report = getReport()
           const violation = report.violations.find((v) => v.kind === 'deadlock')
           if (violation) failWith(report, violation)
-        })
-      }
-
-      for (const propName of Object.keys(spec.eventually ?? {})) {
-        test(`eventually: ${propName}`, async (context) => {
-          const report = getReport()
-
-          if (report.status === 'bounded') {
-            const ctx = context as unknown as AnnotatableContext
-            if (ctx.annotate) await ctx.annotate('skipped: state space was bounded')
-
-            if (options?.strict) {
-              failMessage(
-                `eventually "${propName}" could not be verified because exploration hit ${report.stopReason}`,
-              )
-            }
-
-            return
-          }
-
-          const violation = report.violations.find(
-            (v) => v.section === 'eventually' && v.property === propName,
+          await handleIncompleteOrSkipped(
+            context as unknown as VitestTaskContext,
+            report,
+            'deadlock check',
+            false,
           )
-          if (violation) failWith(report, violation)
-        })
-      }
-
-      for (const propName of Object.keys(spec.leadsTo ?? {})) {
-        test(`leads to: ${propName}`, async (context) => {
-          const report = getReport()
-
-          if (report.status === 'bounded') {
-            const ctx = context as unknown as AnnotatableContext
-            if (ctx.annotate) await ctx.annotate('skipped: state space was bounded')
-
-            if (options?.strict) {
-              failMessage(
-                `leadsTo "${propName}" could not be verified because exploration hit ${report.stopReason}`,
-              )
-            }
-
-            return
-          }
-
-          const violation = report.violations.find(
-            (v) => v.section === 'leads-to' && v.property === propName,
-          )
-          if (violation) failWith(report, violation)
         })
       }
     })

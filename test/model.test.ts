@@ -494,7 +494,7 @@ test('handles array states unambiguously, multiple init states, bigint, Map, and
     meta: Record<string, number>
   }
 
-  const richReport = checkModel<RichState>({
+  const richOrdered = checkModel<RichState>({
     init: () =>
       branch([
         step('from-a', {
@@ -517,10 +517,48 @@ test('handles array states unambiguously, multiple init states, bigint, Map, and
         }),
       ]),
     actions: {},
+    invariants: {
+      'first tag is x': (s) => [...s.tags][0] === 'x',
+    },
   })
 
-  assert.equal(richReport.ok, true)
-  assert.equal(richReport.states, 1)
+  assert.equal(richOrdered.ok, false)
+  assert.equal(richOrdered.states, 2)
+  assert.equal(richOrdered.violations[0]?.kind, 'invariant')
+
+  const richUnorderedView = checkModel<RichState>({
+    init: () =>
+      branch([
+        step('from-a', {
+          id: 1n,
+          tags: new Set(['x', 'y']),
+          counts: new Map([
+            ['a', 1n],
+            ['b', 2n],
+          ]),
+          meta: { p: 1, q: 2 },
+        }),
+        step('from-b', {
+          id: 1n,
+          tags: new Set(['y', 'x']),
+          counts: new Map([
+            ['b', 2n],
+            ['a', 1n],
+          ]),
+          meta: { q: 2, p: 1 },
+        }),
+      ]),
+    actions: {},
+    view: (s) => ({
+      id: s.id,
+      tags: [...s.tags].sort(),
+      counts: [...s.counts.entries()].sort(([a], [b]) => a.localeCompare(b)),
+      meta: s.meta,
+    }),
+  })
+
+  assert.equal(richUnorderedView.ok, true)
+  assert.equal(richUnorderedView.states, 1)
 })
 
 test('detects accidental in-place mutation, action errors, and invalid fair names', () => {
@@ -577,7 +615,8 @@ test('bounded exploration reports honestly, skips liveness, and fails under stri
   assert.equal(report.status, 'bounded')
   assert.equal(report.stopReason, 'maxStates')
   assert.equal(report.states, 25)
-  assert.ok(report.notes.some((n) => n.includes('liveness')))
+  assert.ok(report.skipped.some((s) => s.section === 'eventually' && s.property === 'reaches 1000'))
+  assert.ok(report.notes.some((n) => n.includes('skipped')))
 
   assert.throws(
     () => assertModel(unboundedCounter, { strict: true }),
@@ -719,5 +758,604 @@ model('coexists with laws', {
     assert.match(run.stdout, /leads to: same name across sections/)
   } finally {
     rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('rejects non-plain objects, nested branches, invalid bounds, and marks errored runs incomplete', () => {
+  class Box {
+    #n: number
+    constructor(n: number) {
+      this.#n = n
+    }
+    get value(): number {
+      return this.#n
+    }
+  }
+
+  const privateFieldReport = checkModel({
+    init: () => ({ box: new Box(0) }),
+    actions: {
+      inc: (s) => (s.box.value < 3 ? { box: new Box(s.box.value + 1) } : undefined),
+    },
+    invariants: {
+      'never 3': (s) => s.box.value < 3,
+    },
+  })
+  assert.equal(privateFieldReport.ok, false)
+  assert.equal(privateFieldReport.status, 'incomplete')
+  assert.equal(privateFieldReport.stopReason, 'error')
+  assert.equal(privateFieldReport.violations[0]?.kind, 'key-error')
+
+  const urlReport = checkModel({
+    init: () => ({ url: new URL('https://example.com/a') }),
+    actions: {
+      nav: () => ({ url: new URL('https://example.com/b') }),
+    },
+  })
+  assert.equal(urlReport.ok, false)
+  assert.equal(urlReport.status, 'incomplete')
+  assert.equal(urlReport.violations[0]?.kind, 'key-error')
+
+  const nestedBranchReport = checkModel({
+    init: () => ({ n: 0 }),
+    actions: {
+      bad: () => branch([branch([{ n: 1 }]) as unknown as { n: number }]),
+    },
+  })
+  assert.equal(nestedBranchReport.ok, false)
+  assert.equal(nestedBranchReport.status, 'incomplete')
+  assert.equal(nestedBranchReport.violations[0]?.kind, 'action-error')
+
+  const throwingActionReport = checkModel({
+    init: () => ({ n: 0 }),
+    actions: {
+      boom: () => {
+        throw new Error('boom')
+      },
+    },
+    reachable: { 'reaches 1': (s) => s.n === 1 },
+  })
+  assert.equal(throwingActionReport.ok, false)
+  assert.equal(throwingActionReport.status, 'incomplete')
+  assert.deepEqual(throwingActionReport.unusedActions, [])
+  assert.equal(throwingActionReport.violations.length, 1)
+  assert.ok(
+    throwingActionReport.skipped.some(
+      (s) => s.section === 'reachable' && s.property === 'reaches 1',
+    ),
+  )
+
+  const sparse = [undefined] as (number | undefined)[]
+  const hole: (number | undefined)[] = []
+  hole.length = 1
+  const sparseReport = checkModel<(number | undefined)[]>({
+    init: () => branch([sparse, hole]),
+    actions: {},
+  })
+  assert.equal(sparseReport.ok, true)
+  assert.equal(sparseReport.states, 2)
+
+  for (const badMaxStates of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+    const r = checkModel({ init: () => ({ n: 0 }), actions: {}, maxStates: badMaxStates })
+    assert.equal(r.ok, false)
+    assert.equal(r.status, 'incomplete')
+    assert.equal(r.violations[0]?.kind, 'config-error')
+  }
+
+  for (const badMaxDepth of [-1, 1.5, Number.NaN]) {
+    const r = checkModel({ init: () => ({ n: 0 }), actions: {}, maxDepth: badMaxDepth })
+    assert.equal(r.ok, false)
+    assert.equal(r.status, 'incomplete')
+    assert.equal(r.violations[0]?.kind, 'config-error')
+  }
+
+  const initBounded = checkModel({
+    init: () => branch([{ n: 0 }, { n: 1 }, { n: 2 }]),
+    actions: {},
+    maxStates: 2,
+  })
+  assert.equal(initBounded.ok, true)
+  assert.equal(initBounded.status, 'bounded')
+  assert.equal(initBounded.stopReason, 'maxStates')
+  assert.equal(initBounded.states, 2)
+})
+
+test('handles invalid Date, circular state with key, function field with view, and throwing terminal', () => {
+  const invalidDateReport = checkModel({
+    init: () => ({ d: new Date(Number.NaN) }),
+    actions: {},
+    invariants: { alwaysFalse: () => false },
+  })
+  assert.equal(invalidDateReport.ok, false)
+  assert.match(invalidDateReport.format(), /Date\(Invalid Date\)/)
+
+  interface CyclicState {
+    n: number
+    self?: CyclicState
+  }
+
+  const makeCyclic = (n: number): CyclicState => {
+    const state: CyclicState = { n }
+    state.self = state
+    return state
+  }
+
+  const cyclicReport = checkModel<CyclicState>({
+    init: () => makeCyclic(0),
+    actions: { inc: (s) => (s.n < 2 ? makeCyclic(s.n + 1) : undefined) },
+    key: (s) => String(s.n),
+    invariants: { lt2: (s) => s.n < 2 },
+  })
+  assert.equal(cyclicReport.ok, false)
+  assert.match(cyclicReport.format(), /\[Circular\]/)
+
+  const viewWithFn = checkModel({
+    init: () => ({ n: 0, cb: () => 1 }),
+    actions: {
+      inc: (s) => (s.n < 2 ? { n: s.n + 1, cb: s.cb } : undefined),
+    },
+    view: (s) => s.n,
+    invariants: { ok: (s) => s.n <= 2 },
+  })
+  assert.equal(viewWithFn.ok, true)
+  assert.equal(viewWithFn.status, 'exhaustive')
+  assert.equal(viewWithFn.states, 3)
+
+  const throwingTerminal = checkModel({
+    init: () => ({ n: 0 }),
+    actions: {},
+    terminal: () => {
+      throw new Error('terminal exploded')
+    },
+  })
+  assert.equal(throwingTerminal.ok, false)
+  assert.equal(throwingTerminal.status, 'incomplete')
+  assert.equal(throwingTerminal.violations[0]?.kind, 'terminal-error')
+
+  const keyMutationReport = checkModel({
+    init: () => ({ n: 0 }),
+    actions: {
+      bumpInPlace: (s) => {
+        s.n += 1
+        return { n: s.n }
+      },
+    },
+    key: (s) => String(s.n),
+  })
+  assert.equal(keyMutationReport.ok, false)
+  assert.equal(keyMutationReport.violations[0]?.kind, 'state-mutated')
+})
+
+test('preserves -0 vs 0, rejects built-in subclasses and symbol keys, catches view raw-to-fn mutation, and safely formats null-proto errors and throwing getters', () => {
+  const signedZero = checkModel<number>({
+    init: () => branch([0, -0]),
+    actions: {},
+    invariants: { 'positive reciprocal': (x) => 1 / x > 0 },
+  })
+  assert.equal(signedZero.ok, false)
+  assert.equal(signedZero.states, 2)
+
+  class CustomSet<T> extends Set<T> {
+    #tag: number
+    constructor(items: readonly T[], tag: number) {
+      super(items)
+      this.#tag = tag
+    }
+    get tag(): number {
+      return this.#tag
+    }
+  }
+
+  const subclassReport = checkModel({
+    init: () => ({ s: new CustomSet(['a'], 1) }),
+    actions: { change: () => ({ s: new CustomSet(['a'], 2) }) },
+  })
+  assert.equal(subclassReport.ok, false)
+  assert.equal(subclassReport.status, 'incomplete')
+  assert.equal(subclassReport.violations[0]?.kind, 'key-error')
+
+  const sym = Symbol('hidden')
+  const symKeyReport = checkModel({
+    init: () => ({ [sym]: 1 }),
+    actions: {},
+  })
+  assert.equal(symKeyReport.ok, false)
+  assert.equal(symKeyReport.violations[0]?.kind, 'key-error')
+
+  interface MutableViewState {
+    n: number
+    extra?: () => void
+  }
+
+  const rawToFnMutation = checkModel<MutableViewState>({
+    init: () => ({ n: 0 }),
+    actions: {
+      attachFnInPlace: (s) => {
+        s.extra = () => undefined
+        return { n: 0 }
+      },
+    },
+    view: (s) => ({ n: s.n }),
+  })
+  assert.equal(rawToFnMutation.ok, false)
+  assert.equal(rawToFnMutation.violations[0]?.kind, 'state-mutated')
+
+  const nullProtoThrow = checkModel({
+    init: () => ({ n: 0 }),
+    actions: {
+      weirdThrow: () => {
+        throw Object.create(null) as unknown
+      },
+    },
+  })
+  assert.equal(nullProtoThrow.ok, false)
+  assert.equal(nullProtoThrow.status, 'incomplete')
+  assert.equal(nullProtoThrow.violations[0]?.kind, 'action-error')
+
+  const throwingGetterState = {
+    n: 0,
+    get boom(): number {
+      throw new Error('getter exploded')
+    },
+  }
+  const throwingGetterReport = checkModel({
+    init: () => throwingGetterState,
+    actions: {},
+    view: (s) => s.n,
+    invariants: { fail: () => false },
+  })
+  assert.equal(throwingGetterReport.ok, false)
+  assert.match(throwingGetterReport.format(), /boom: \[unreadable\]/)
+
+  const earlyInitErr = checkModel({
+    init: () => {
+      throw new Error('init boom')
+    },
+    actions: {},
+    reachable: { r: () => true },
+    eventually: { e: () => true },
+  })
+  assert.equal(earlyInitErr.ok, false)
+  assert.equal(earlyInitErr.status, 'incomplete')
+  assert.equal(earlyInitErr.skipped.length, 2)
+
+  const holeArr: (number | undefined)[] = []
+  holeArr.length = 1
+  const diff = formatStateDiff({ a: 1, arr: [undefined] }, { a: 2, arr: holeArr })
+  assert.match(diff, /arr\[0\]: undefined -> <empty>/)
+})
+
+test('stuttering self-loops and combined fair + strongFair follow TLA+ semantics', () => {
+  const stutter = checkModel({
+    init: () => ({ done: false }),
+    actions: {
+      noop: (s) => (!s.done ? { ...s } : undefined),
+      finish: (s) => (!s.done ? { done: true } : undefined),
+    },
+    eventually: { finishes: (s) => s.done },
+  })
+  assert.equal(stutter.ok, false)
+  assert.equal(stutter.violations[0]?.cycle?.length, 1)
+
+  const stutterWithFair = checkModel({
+    init: () => ({ done: false }),
+    actions: {
+      noop: (s) => (!s.done ? { ...s } : undefined),
+      finish: (s) => (!s.done ? { done: true } : undefined),
+    },
+    fair: ['finish'],
+    eventually: { finishes: (s) => s.done },
+  })
+  assert.equal(stutterWithFair.ok, true)
+
+  const combined = checkModel<{ phase: 'a' | 'b' | 'c' | 'done' }>({
+    init: () => ({ phase: 'a' }),
+    actions: {
+      tick: (s) =>
+        s.phase === 'a' ? { phase: 'b' } : s.phase === 'b' ? { phase: 'a' } : undefined,
+      toC: (s) => (s.phase === 'a' ? { phase: 'c' } : undefined),
+      finish: (s) => (s.phase === 'c' ? { phase: 'done' } : undefined),
+    },
+    fair: ['finish'],
+    strongFair: ['toC'],
+    eventually: { 'reaches done': (s) => s.phase === 'done' },
+  })
+  assert.equal(combined.ok, true)
+})
+
+test('Vitest strict mode fails filtered unchecked reachable and non-strict skips bounded liveness', () => {
+  const dir = mkdtempSync(join(FIXTURES, '.tmp-model-strict-'))
+
+  try {
+    const specFile = join(dir, 'bounded.spec.ts')
+    const modelImport = join(ROOT, 'src', 'model.ts')
+    writeFileSync(
+      specFile,
+      `import { model } from ${JSON.stringify(modelImport)}
+
+model(
+  'strict bounded',
+  {
+    init: () => ({ n: 0 }),
+    actions: { inc: (s) => ({ n: s.n + 1 }) },
+    reachable: {
+      'reaches 5': (s) => s.n === 5,
+      'reaches 1000': (s) => s.n === 1000,
+    },
+    eventually: { 'hits 1000': (s) => s.n === 1000 },
+    maxStates: 10,
+  },
+  { strict: true },
+)
+
+model('lax bounded', {
+  init: () => ({ n: 0 }),
+  actions: { inc: (s) => ({ n: s.n + 1 }) },
+  reachable: {
+    'reaches 5': (s) => s.n === 5,
+    'reaches 1000': (s) => s.n === 1000,
+  },
+  eventually: { 'hits 1000': (s) => s.n === 1000 },
+  maxStates: 10,
+})
+
+model.skip('skipped model', {
+  init: () => ({ n: 0 }),
+  actions: {},
+  invariants: { impossible: () => false },
+})
+`,
+    )
+
+    const filteredStrict = spawnSync(
+      'npx',
+      ['vitest', 'run', specFile, '-t', 'strict bounded.*reaches 1000$'],
+      { cwd: ROOT, encoding: 'utf8' },
+    )
+    assert.notEqual(filteredStrict.status, 0, `${filteredStrict.stdout}\n${filteredStrict.stderr}`)
+    assert.match(filteredStrict.stdout + filteredStrict.stderr, /strict mode/)
+
+    const filteredWitnessedStrict = spawnSync(
+      'npx',
+      ['vitest', 'run', specFile, '-t', 'strict bounded.*reaches 5$'],
+      { cwd: ROOT, encoding: 'utf8' },
+    )
+    assert.notEqual(
+      filteredWitnessedStrict.status,
+      0,
+      `${filteredWitnessedStrict.stdout}\n${filteredWitnessedStrict.stderr}`,
+    )
+    assert.match(filteredWitnessedStrict.stdout + filteredWitnessedStrict.stderr, /strict mode/)
+
+    const laxRun = spawnSync(
+      'npx',
+      ['vitest', 'run', specFile, '-t', 'lax bounded', '--reporter=verbose'],
+      { cwd: ROOT, encoding: 'utf8' },
+    )
+    assert.equal(laxRun.status, 0, `${laxRun.stdout}\n${laxRun.stderr}`)
+    assert.match(laxRun.stdout, /reachable: reaches 5/)
+    assert.match(
+      laxRun.stdout,
+      /reachable: reaches 1000.*\[skipped: state space was bounded \(maxStates\)\]/,
+    )
+    assert.match(
+      laxRun.stdout,
+      /eventually: hits 1000.*\[skipped: state space was bounded \(maxStates\)\]/,
+    )
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('differential fuzz: weak + strong fairness liveness matches brute force across random graphs', () => {
+  let seed = 0x5eed1234
+
+  const nextRand = () => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0
+    return seed / 0x100000000
+  }
+
+  const randInt = (n: number) => Math.floor(nextRand() * n)
+
+  const actionNames = ['a', 'b', 'c'] as const
+
+  const bruteForceViolated = (
+    numStates: number,
+    edges: readonly { from: number; to: number; action: string }[],
+    initMask: number,
+    fromMask: number,
+    toMask: number,
+    wf: readonly string[],
+    sf: readonly string[],
+    isEventually: boolean,
+  ): boolean => {
+    const out: { from: number; to: number; action: string }[][] = Array.from(
+      { length: numStates },
+      () => [],
+    )
+    for (const e of edges) out[e.from]!.push(e)
+
+    const reachable = new Set<number>()
+    const q: number[] = []
+
+    for (let s = 0; s < numStates; s++) {
+      if ((initMask & (1 << s)) !== 0) {
+        reachable.add(s)
+        q.push(s)
+      }
+    }
+
+    for (let i = 0; i < q.length; i++) {
+      for (const e of out[q[i]!]!) {
+        if (!reachable.has(e.to)) {
+          reachable.add(e.to)
+          q.push(e.to)
+        }
+      }
+    }
+
+    const triggers: number[] = []
+    let sawFrom = false
+
+    for (const s of reachable) {
+      if ((fromMask & (1 << s)) !== 0) sawFrom = true
+      const isStart = isEventually ? (initMask & (1 << s)) !== 0 : (fromMask & (1 << s)) !== 0
+      if (isStart && (toMask & (1 << s)) === 0) triggers.push(s)
+    }
+
+    if (!isEventually && !sawFrom) return true
+
+    const avoidReachable = new Set<number>(triggers)
+    const aq = [...triggers]
+
+    for (let i = 0; i < aq.length; i++) {
+      const u = aq[i]!
+      if (out[u]!.length === 0) return true
+
+      for (const e of out[u]!) {
+        if ((toMask & (1 << e.to)) === 0 && !avoidReachable.has(e.to)) {
+          avoidReachable.add(e.to)
+          aq.push(e.to)
+        }
+      }
+    }
+
+    const avoidList = [...avoidReachable]
+    const n = avoidList.length
+
+    for (let mask = 1; mask < 1 << n; mask++) {
+      const subset: number[] = []
+      const inSubset = new Set<number>()
+
+      for (let i = 0; i < n; i++) {
+        if ((mask & (1 << i)) !== 0) {
+          subset.push(avoidList[i]!)
+          inSubset.add(avoidList[i]!)
+        }
+      }
+
+      let hasEdge = false
+      let stronglyConnected = true
+
+      for (const u of subset) {
+        const visited = new Set<number>()
+        const bfs = [u]
+
+        for (let i = 0; i < bfs.length; i++) {
+          for (const e of out[bfs[i]!]!) {
+            if (!inSubset.has(e.to)) continue
+            hasEdge = true
+
+            if (!visited.has(e.to)) {
+              visited.add(e.to)
+              bfs.push(e.to)
+            }
+          }
+        }
+
+        if (subset.some((v) => !visited.has(v))) {
+          stronglyConnected = false
+          break
+        }
+      }
+
+      if (!hasEdge || !stronglyConnected) continue
+
+      const enabledAt = (u: number, action: string) =>
+        out[u]!.some((e) => e.action === action && e.to !== u)
+
+      const takenIn = (action: string) =>
+        subset.some((u) =>
+          out[u]!.some((e) => inSubset.has(e.to) && e.action === action && e.to !== u),
+        )
+
+      const wfHolds = wf.every((a) => subset.some((u) => !enabledAt(u, a)) || takenIn(a))
+      const sfHolds = sf.every((a) => subset.every((u) => !enabledAt(u, a)) || takenIn(a))
+      if (wfHolds && sfHolds) return true
+    }
+
+    return false
+  }
+
+  for (let trial = 0; trial < 600; trial++) {
+    const numStates = 2 + randInt(4)
+    const edges: { from: number; to: number; action: string }[] = []
+
+    for (let u = 0; u < numStates; u++) {
+      for (const action of actionNames) {
+        for (let v = 0; v < numStates; v++) {
+          if (nextRand() < 0.28) edges.push({ from: u, to: v, action })
+        }
+      }
+    }
+
+    const initMask = 1 + randInt((1 << numStates) - 1)
+    const fromMask = randInt(1 << numStates)
+    const toMask = randInt(1 << numStates)
+    const wf = actionNames.filter(() => nextRand() < 0.4)
+    const sf = actionNames.filter(() => nextRand() < 0.4)
+    const isEventually = nextRand() < 0.5
+
+    const actions: Record<string, (s: number) => ReturnType<typeof branch<number>>> = {}
+
+    for (const action of actionNames) {
+      actions[action] = (s: number) =>
+        branch(edges.filter((e) => e.from === s && e.action === action).map((e) => e.to))
+    }
+
+    const inits: number[] = []
+
+    for (let s = 0; s < numStates; s++) {
+      if ((initMask & (1 << s)) !== 0) inits.push(s)
+    }
+
+    const report = checkModel<number>({
+      init: () => branch(inits),
+      actions,
+      fair: wf,
+      strongFair: sf,
+      ...(isEventually
+        ? { eventually: { prop: (s) => (toMask & (1 << s)) !== 0 } }
+        : {
+            leadsTo: {
+              prop: {
+                from: (s) => (fromMask & (1 << s)) !== 0,
+                to: (s) => (toMask & (1 << s)) !== 0,
+              },
+            },
+          }),
+    })
+
+    const expectedViolated = bruteForceViolated(
+      numStates,
+      edges,
+      initMask,
+      fromMask,
+      toMask,
+      wf,
+      sf,
+      isEventually,
+    )
+
+    assert.equal(!report.ok, expectedViolated, `mismatch on trial ${trial}`)
+
+    if (!report.ok) {
+      const violation = report.violations[0]!
+
+      if (violation.cycle && violation.cycleStartIndex !== undefined) {
+        const entryState = violation.trace[violation.cycleStartIndex]!.state
+        assert.equal(
+          violation.cycle.at(-1)!.state,
+          entryState,
+          `cycle did not close on trial ${trial}`,
+        )
+
+        const cycleStates = [entryState, ...violation.cycle.map((stepItem) => stepItem.state)]
+
+        for (const st of cycleStates) {
+          assert.equal((toMask & (1 << st)) === 0, true, `cycle hit target on trial ${trial}`)
+        }
+      }
+    }
   }
 })

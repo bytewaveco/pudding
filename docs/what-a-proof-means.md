@@ -12,3 +12,5 @@ between the theorem and the code that runs.
 7. **Strings.** `string` inputs range over well-formed Unicode text. JavaScript strings with unpaired surrogates are not covered.
 8. **Lean.** Finite laws are checked by Lean's kernel. Other proofs are found by tactics and checked by the kernel. A theorem counts only when Lean reports no error for it and confirms that it rests on nothing but Lean's standard axioms, so an unfinished proof (`sorry`) is rejected.
 9. **Resource limits.** Proofs are about mathematical values and terminating evaluations. They do not rule out runtime resource exhaustion in JavaScript — such as running out of heap memory, exceeding maximum string or array lengths, or overflowing the JavaScript call stack on deeply recursive inputs (even when Lean proves the recursive function terminates).
+
+Note: `@bytewaveco/pudding/model` is separate from Lean proofs. It explores finite or bounded transition graphs by executing your TypeScript code at runtime and reports `exhaustive`, `bounded`, or `incomplete` rather than `proved`.

@@ -114,6 +114,7 @@ law("FALSE: quantity is ignored", domain<Item>(), item => {
       writeFileSync(
         join(project, 'src', 'types-check.ts'),
         `import type { Config, Integer } from "@bytewaveco/pudding"
+import { assertModel, branch, checkModel, model, step, type ModelReport, type ModelSpec } from "@bytewaveco/pudding/model"
 import { createWatchSession, run, type WatchSession } from "@bytewaveco/pudding/runner"
 import { pudding, type PuddingPluginOptions } from "@bytewaveco/pudding/vitest"
 export const session: WatchSession = createWatchSession()
@@ -122,6 +123,16 @@ export const pluginOpts: PuddingPluginOptions = { strict: true, lawInclude: ["**
 export const plugin = pudding(pluginOpts)
 export type Small = Integer<0, 10>
 export const runFn: typeof run = run
+export const modelSpec: ModelSpec<{ n: number }> = {
+  init: () => ({ n: 0 }),
+  actions: { inc: (s) => (s.n < 2 ? branch([step("up", { n: s.n + 1 })]) : undefined) },
+  invariants: { nonNeg: (s) => s.n >= 0 },
+  fair: undefined,
+  strongFair: undefined,
+}
+export const modelReport: ModelReport<{ n: number }> = checkModel(modelSpec)
+export const assertModelFn: typeof assertModel = assertModel
+export const modelFn: typeof model = model
 `,
       )
       const check = spawnSync(
@@ -130,6 +141,8 @@ export const runFn: typeof run = run
           'tsc',
           '--noEmit',
           '--strict',
+          '--exactOptionalPropertyTypes',
+          '--noUncheckedIndexedAccess',
           '--module',
           'nodenext',
           '--moduleResolution',

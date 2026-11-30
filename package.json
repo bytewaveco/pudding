@@ -24,6 +24,7 @@
   "files": [
     "dist/*.js",
     "dist/index.d.ts",
+    "dist/model.d.ts",
     "dist/runner.d.ts",
     "dist/vitest-plugin.d.ts",
     "README.md",
@@ -34,6 +35,10 @@
     ".": {
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
+    },
+    "./model": {
+      "types": "./dist/model.d.ts",
+      "default": "./dist/model.js"
     },
     "./runner": {
       "types": "./dist/runner.d.ts",

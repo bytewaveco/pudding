@@ -9,7 +9,8 @@
   <a href="#writing-laws">Writing laws</a> ·
   <a href="#what-it-can-prove">What it can prove</a> ·
   <a href="#how-it-works">How it works</a> ·
-  <a href="#what-a-proof-means">What a proof means</a>
+  <a href="#what-a-proof-means">What a proof means</a> ·
+  <a href="#state-machine-model-checking-bytewavecopuddingmodel">Model checking</a>
 </p>
 
 A test checks the inputs you thought of. A law leaves the inputs open. You
@@ -430,6 +431,40 @@ things that stand between that theorem and the code that runs.
 
 [What a proof means](docs/what-a-proof-means.md) lists everything that stands
 between a theorem and the code that runs.
+
+## State-machine model checking (`@bytewaveco/pudding/model`)
+
+Laws prove input–output properties of single function calls with Lean 4. For multi-step workflows, retries, out-of-order webhooks, or actor interleavings, `@bytewaveco/pudding/model` provides an explicit-state model checker (BFS + Tarjan SCC) that executes your pure TypeScript transitions directly—via `model()` inside Vitest, or `checkModel()` / `assertModel()` in `node:test` and scripts.
+
+```ts
+import { model } from '@bytewaveco/pudding/model'
+
+model('order lifecycle', {
+  init: () => ({ status: 'draft' as 'draft' | 'placed' | 'shipped' | 'cancelled', paid: false }),
+  actions: {
+    pay: (s) => (s.status === 'draft' && !s.paid ? { ...s, paid: true } : undefined),
+    place: (s) => (s.status === 'draft' ? { ...s, status: 'placed' } : undefined),
+    ship: (s) => (s.status === 'placed' && s.paid ? { ...s, status: 'shipped' } : undefined),
+    cancel: (s) =>
+      s.status === 'draft' || s.status === 'placed' ? { ...s, status: 'cancelled' } : undefined,
+  },
+  invariants: {
+    'shipped orders are always paid': (s) => s.status !== 'shipped' || s.paid,
+  },
+  transitions: {
+    'terminal orders never change': (prev) =>
+      prev.status !== 'shipped' && prev.status !== 'cancelled',
+  },
+  terminal: (s) => s.status === 'shipped' || s.status === 'cancelled',
+  eventually: {
+    'every order finishes': (s) => s.status === 'shipped' || s.status === 'cancelled',
+  },
+})
+```
+
+`model()` registers a Vitest `describe` block with one test per property (`invariants`, `transitions`, `reachable`, `canReach`, `terminal`/`deadlockFree`, `eventually`, and `leadsTo`), reporting shortest diff traces on safety violations and lasso traces on liveness cycles (with optional `fair` weak fairness and `strongFair` strong fairness). `eventually` checks `<>Q` starting from initial states; use `leadsTo` with `from: () => true` for recurrence (`[]<>Q`). Use `branch([...])` and `step(label, state)` for nondeterministic branching, `view` for symmetry projection (must preserve equivalence for all checked properties and transitions), `constraint` to bound which states enter exploration (pruned states and transitions into them are not checked), and `maxStates` / `maxDepth` for exploration limits. Plain data (`boolean`, `number`, `bigint`, `string`, `null`, `undefined`, plain objects, arrays, `Date`, `Map`, `Set`) is hashed automatically; class instances and functions require a custom `key` or `view` (note that with a custom `key`, in-place mutation detection covers only the fields reflected in the key).
+
+Unlike `law()`, `@bytewaveco/pudding/model` is runtime explicit-state exploration rather than a Lean proof. It reports whether exploration was `exhaustive`, `bounded`, or `incomplete`, skips properties requiring exhaustive exploration when a run is bounded or incomplete (so they never show as passing in Vitest), and fails them under `{ strict: true }`. See [examples/orders.model.test.ts](examples/orders.model.test.ts) and [examples/jobs.model.test.ts](examples/jobs.model.test.ts) for runnable examples alongside their `*.law.ts` counterparts.
 
 ## Contributing
 
