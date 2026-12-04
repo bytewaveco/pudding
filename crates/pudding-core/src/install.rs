@@ -81,9 +81,16 @@ fn header_imports(text: &str) -> Vec<String> {
             continue;
         }
         let mut rest = no_comment;
-        for kw in ["public ", "private ", "meta "] {
-            if let Some(r) = rest.strip_prefix(kw) {
-                rest = r.trim_start();
+        loop {
+            let mut stripped = false;
+            for kw in ["public ", "private ", "meta "] {
+                if let Some(r) = rest.strip_prefix(kw) {
+                    rest = r.trim_start();
+                    stripped = true;
+                }
+            }
+            if !stripped {
+                break;
             }
         }
         let Some(after_import) = rest.strip_prefix("import ") else {
@@ -150,10 +157,7 @@ fn prune_toolchain(target: &Path) -> Result<(), String> {
                 }
             } else {
                 let is_shared = dir == root_lib
-                    && entry.file_name().to_str().is_some_and(|n| {
-                        (n.starts_with("libleanshared") || n.starts_with("libInit_shared"))
-                            && (n.ends_with(".dylib") || n.ends_with(".so"))
-                    });
+                    && entry.file_name().to_str().is_some_and(is_shared_lib_name);
                 if !keep.contains(&p) && !is_shared {
                     let _ = fs::remove_file(&p);
                 }
@@ -181,7 +185,9 @@ fn prune_toolchain(target: &Path) -> Result<(), String> {
     }
     if let Ok(entries) = fs::read_dir(target.join("lib")) {
         for entry in entries.flatten() {
-            if entry.file_name() != "lean" {
+            let keep_lib = entry.file_name() == "lean"
+                || entry.file_name().to_str().is_some_and(is_shared_lib_name);
+            if !keep_lib {
                 let _ = fs::remove_dir_all(entry.path());
                 let _ = fs::remove_file(entry.path());
             }
@@ -189,6 +195,10 @@ fn prune_toolchain(target: &Path) -> Result<(), String> {
     }
     visit(&library, &keep, &library);
     Ok(())
+}
+
+fn is_shared_lib_name(name: &str) -> bool {
+    name.ends_with(".dylib") || name.ends_with(".so") || name.contains(".so.")
 }
 
 /// Downloads, SHA-256 verifies, unpacks, and optionally prunes Lean 4.36.0 into
@@ -246,16 +256,34 @@ pub fn install_lean(cwd: &Path, full: bool, local: bool) -> Result<PathBuf, Stri
         }
 
         eprintln!("Unpacking");
-        let unpack = Command::new("tar")
+        let tar_ok = Command::new("tar")
             .arg("--zstd")
             .arg("-xf")
             .arg(&archive)
             .arg("-C")
             .arg(&staging)
             .status()
-            .map_err(|e| format!("failed to run tar --zstd: {e}"))?;
-        if !unpack.success() {
-            return Err("could not unpack archive (ensure `tar` with zstd support is installed)".into());
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !tar_ok {
+            // Fallback for platforms where `tar` does not support `--zstd` directly
+            let zstd_out = Command::new("zstd")
+                .args(["-dc"])
+                .arg(&archive)
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .map_err(|e| format!("could not unpack archive (`tar --zstd` and `zstd` both failed): {e}"))?;
+            let tar_fb = Command::new("tar")
+                .arg("-xf")
+                .arg("-")
+                .arg("-C")
+                .arg(&staging)
+                .stdin(zstd_out.stdout.unwrap())
+                .status()
+                .map_err(|e| format!("failed to run tar fallback: {e}"))?;
+            if !tar_fb.success() {
+                return Err("could not unpack archive (ensure `tar` with zstd support or `zstd` is installed)".into());
+            }
         }
 
         let unpacked = staging.join(&name);

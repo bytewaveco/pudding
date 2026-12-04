@@ -71,7 +71,13 @@ impl ProofCache {
             if all.len() > CACHE_LIMIT {
                 all = all[all.len() - CACHE_LIMIT..].to_vec();
             }
-            let tmp = self.path.with_extension(format!("{}.tmp", std::process::id()));
+            static CACHE_TMP_SEQ: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(0);
+            let tmp = self.path.with_extension(format!(
+                "{}.{}.tmp",
+                std::process::id(),
+                CACHE_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
             if fs::write(&tmp, format!("{}\n", all.join("\n"))).is_ok() {
                 let _ = fs::rename(&tmp, &self.path);
             }

@@ -3,6 +3,7 @@ name = "pudding"
 description = "Laws for Rust, written like #[test] functions and proved by Lean 4 for every input"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 readme = "../../docs/rust.md"

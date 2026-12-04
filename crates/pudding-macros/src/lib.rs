@@ -58,6 +58,31 @@ pub fn law(attr: TokenStream, item: TokenStream) -> TokenStream {
     let args = parse_macro_input!(attr as LawArgs);
     let func = parse_macro_input!(item as ItemFn);
 
+    if let Some(asyncness) = &func.sig.asyncness {
+        return syn::Error::new_spanned(asyncness, "#[pudding::law] functions cannot be `async`")
+            .to_compile_error()
+            .into();
+    }
+    if !func.sig.generics.params.is_empty() {
+        return syn::Error::new_spanned(
+            &func.sig.generics,
+            "#[pudding::law] functions cannot be generic",
+        )
+        .to_compile_error()
+        .into();
+    }
+    if let syn::ReturnType::Type(_, ret_ty) = &func.sig.output {
+        let is_unit = matches!(ret_ty.as_ref(), syn::Type::Tuple(t) if t.elems.is_empty());
+        if !is_unit {
+            return syn::Error::new_spanned(
+                &func.sig.output,
+                "#[pudding::law] functions must return `()`",
+            )
+            .to_compile_error()
+            .into();
+        }
+    }
+
     let fn_ident = &func.sig.ident;
     let vis = &func.vis;
     let attrs = &func.attrs;
@@ -70,18 +95,18 @@ pub fn law(attr: TokenStream, item: TokenStream) -> TokenStream {
     };
 
     let mut param_names: Vec<String> = Vec::new();
-    let mut param_idents: Vec<Ident> = Vec::new();
+    let mut param_pats: Vec<&syn::Pat> = Vec::new();
     let mut param_tys: Vec<Box<syn::Type>> = Vec::new();
 
     for (idx, input) in func.sig.inputs.iter().enumerate() {
         match input {
             FnArg::Typed(pat_ty) => {
-                let ident = match pat_ty.pat.as_ref() {
-                    Pat::Ident(pi) => pi.ident.clone(),
-                    _ => format_ident!("__arg{idx}"),
+                let name = match pat_ty.pat.as_ref() {
+                    Pat::Ident(pi) => pi.ident.to_string(),
+                    _ => format!("arg{idx}"),
                 };
-                param_names.push(ident.to_string());
-                param_idents.push(ident);
+                param_names.push(name);
+                param_pats.push(pat_ty.pat.as_ref());
                 param_tys.push(pat_ty.ty.clone());
             }
             FnArg::Receiver(r) => {
@@ -92,7 +117,16 @@ pub fn law(attr: TokenStream, item: TokenStream) -> TokenStream {
         }
     }
 
-    let runner_body = if param_idents.is_empty() {
+    if param_pats.len() > 8 {
+        return syn::Error::new_spanned(
+            &func.sig.inputs,
+            "#[pudding::law] supports at most 8 parameters",
+        )
+        .to_compile_error()
+        .into();
+    }
+
+    let runner_body = if param_pats.is_empty() {
         quote! {
             ::pudding::runtime::run_unit_law(
                 #law_name,
@@ -103,8 +137,8 @@ pub fn law(attr: TokenStream, item: TokenStream) -> TokenStream {
                 || { #block },
             );
         }
-    } else if param_idents.len() == 1 {
-        let p0 = &param_idents[0];
+    } else if param_pats.len() == 1 {
+        let p0 = param_pats[0];
         let t0 = &param_tys[0];
         let n0 = &param_names[0];
         quote! {
@@ -120,7 +154,7 @@ pub fn law(attr: TokenStream, item: TokenStream) -> TokenStream {
         }
     } else {
         let tuple_ty = quote! { ( #(#param_tys,)* ) };
-        let tuple_pat = quote! { ( #(#param_idents,)* ) };
+        let tuple_pat = quote! { ( #(#param_pats,)* ) };
         quote! {
             ::pudding::runtime::run_law::<#tuple_ty, _>(
                 #law_name,
@@ -150,7 +184,18 @@ pub fn law(attr: TokenStream, item: TokenStream) -> TokenStream {
 pub fn derive_domain(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     let name = &input.ident;
-    let generics = &input.generics;
+    let mut generics = input.generics.clone();
+    {
+        let where_clause = generics.make_where_clause();
+        for param in &input.generics.params {
+            if let syn::GenericParam::Type(tp) = param {
+                let ident = &tp.ident;
+                where_clause
+                    .predicates
+                    .push(syn::parse_quote!(#ident: ::pudding::Domain));
+            }
+        }
+    }
     let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
 
     let body = match &input.data {
@@ -162,40 +207,95 @@ pub fn derive_domain(input: TokenStream) -> TokenStream {
                     .into();
             }
             let num_variants = variants.len();
+            let first_unit_variant = variants.iter().find_map(|v| {
+                matches!(v.fields, Fields::Unit).then_some(&v.ident)
+            });
             let mut finite_arms = Vec::new();
             let mut sample_arms = Vec::new();
+            let mut shrink_arms = Vec::new();
 
             for (idx, v) in variants.iter().enumerate() {
                 let v_ident = &v.ident;
+                let fallback_unit = first_unit_variant
+                    .filter(|u| *u != v_ident)
+                    .map(|u| quote! { __pudding_out.push(#name::#u); });
                 match &v.fields {
                     Fields::Unit => {
                         finite_arms.push(quote! {
-                            out.push(#name::#v_ident);
+                            __pudding_total = __pudding_total.checked_add(1)?;
+                            if __pudding_total > ::pudding::MAX_FINITE_ENUM {
+                                return None;
+                            }
+                            __pudding_out.push(#name::#v_ident);
                         });
                         sample_arms.push(quote! {
                             #idx => #name::#v_ident,
                         });
+                        shrink_arms.push(quote! {
+                            #name::#v_ident => {
+                                #fallback_unit
+                            }
+                        });
                     }
                     Fields::Unnamed(fields) => {
                         let tys: Vec<_> = fields.unnamed.iter().map(|f| &f.ty).collect();
-                        let vars: Vec<_> = (0..tys.len()).map(|i| format_ident!("__f{i}")).collect();
+                        let vars: Vec<_> = (0..tys.len())
+                            .map(|i| format_ident!("__pudding_f_{i}"))
+                            .collect();
+                        let vec_idents: Vec<_> = (0..tys.len())
+                            .map(|i| format_ident!("__pudding_vals_{i}"))
+                            .collect();
                         let mut loop_body = quote! {
-                            out.push(#name::#v_ident( #(#vars.clone()),* ));
+                            __pudding_out.push(#name::#v_ident( #(#vars.clone()),* ));
                         };
-                        for (var, ty) in vars.iter().zip(tys.iter()).rev() {
-                            let vec_ident = format_ident!("__vals_{var}");
+                        for (var, vec_ident) in vars.iter().zip(vec_idents.iter()).rev() {
                             loop_body = quote! {
-                                let #vec_ident = <#ty as ::pudding::Domain>::finite_values()?;
                                 for #var in &#vec_ident {
                                     #loop_body
                                 }
                             };
                         }
-                        finite_arms.push(quote! { { #loop_body } });
+                        finite_arms.push(quote! { {
+                            #( let #vec_idents = <#tys as ::pudding::Domain>::finite_values()?; )*
+                            let mut __pudding_vtotal: usize = 1;
+                            #(
+                                __pudding_vtotal = __pudding_vtotal.checked_mul(#vec_idents.len())?;
+                                if __pudding_vtotal > ::pudding::MAX_FINITE_ENUM {
+                                    return None;
+                                }
+                            )*
+                            __pudding_total = __pudding_total.checked_add(__pudding_vtotal)?;
+                            if __pudding_total > ::pudding::MAX_FINITE_ENUM {
+                                return None;
+                            }
+                            #loop_body
+                        } });
                         sample_arms.push(quote! {
                             #idx => #name::#v_ident(
-                                #( <#tys as ::pudding::Domain>::sample(rng, index) ),*
+                                #( <#tys as ::pudding::Domain>::sample(__pudding_rng, __pudding_index) ),*
                             ),
+                        });
+                        let mut field_shrinks = Vec::new();
+                        for i in 0..vars.len() {
+                            let target = &vars[i];
+                            let args = vars.iter().enumerate().map(|(j, var)| {
+                                if j == i {
+                                    quote! { __pudding_cand }
+                                } else {
+                                    quote! { #var.clone() }
+                                }
+                            });
+                            field_shrinks.push(quote! {
+                                for __pudding_cand in ::pudding::Domain::shrink(#target) {
+                                    __pudding_out.push(#name::#v_ident( #(#args),* ));
+                                }
+                            });
+                        }
+                        shrink_arms.push(quote! {
+                            #name::#v_ident( #(#vars),* ) => {
+                                #fallback_unit
+                                #(#field_shrinks)*
+                            }
                         });
                     }
                     Fields::Named(fields) => {
@@ -205,23 +305,65 @@ pub fn derive_domain(input: TokenStream) -> TokenStream {
                             .map(|f| f.ident.as_ref().unwrap())
                             .collect();
                         let tys: Vec<_> = fields.named.iter().map(|f| &f.ty).collect();
+                        let vars: Vec<_> = (0..tys.len())
+                            .map(|i| format_ident!("__pudding_f_{i}"))
+                            .collect();
+                        let vec_idents: Vec<_> = (0..tys.len())
+                            .map(|i| format_ident!("__pudding_vals_{i}"))
+                            .collect();
                         let mut loop_body = quote! {
-                            out.push(#name::#v_ident { #(#f_idents: #f_idents.clone()),* });
+                            __pudding_out.push(#name::#v_ident { #(#f_idents: #vars.clone()),* });
                         };
-                        for (fi, ty) in f_idents.iter().zip(tys.iter()).rev() {
-                            let vec_ident = format_ident!("__vals_{fi}");
+                        for (var, vec_ident) in vars.iter().zip(vec_idents.iter()).rev() {
                             loop_body = quote! {
-                                let #vec_ident = <#ty as ::pudding::Domain>::finite_values()?;
-                                for #fi in &#vec_ident {
+                                for #var in &#vec_ident {
                                     #loop_body
                                 }
                             };
                         }
-                        finite_arms.push(quote! { { #loop_body } });
+                        finite_arms.push(quote! { {
+                            #( let #vec_idents = <#tys as ::pudding::Domain>::finite_values()?; )*
+                            let mut __pudding_vtotal: usize = 1;
+                            #(
+                                __pudding_vtotal = __pudding_vtotal.checked_mul(#vec_idents.len())?;
+                                if __pudding_vtotal > ::pudding::MAX_FINITE_ENUM {
+                                    return None;
+                                }
+                            )*
+                            __pudding_total = __pudding_total.checked_add(__pudding_vtotal)?;
+                            if __pudding_total > ::pudding::MAX_FINITE_ENUM {
+                                return None;
+                            }
+                            #loop_body
+                        } });
                         sample_arms.push(quote! {
                             #idx => #name::#v_ident {
-                                #( #f_idents: <#tys as ::pudding::Domain>::sample(rng, index) ),*
+                                #( #f_idents: <#tys as ::pudding::Domain>::sample(__pudding_rng, __pudding_index) ),*
                             },
+                        });
+                        let mut field_shrinks = Vec::new();
+                        for i in 0..vars.len() {
+                            let target = &vars[i];
+                            let assigns = f_idents.iter().zip(vars.iter()).enumerate().map(
+                                |(j, (fi, var))| {
+                                    if j == i {
+                                        quote! { #fi: __pudding_cand }
+                                    } else {
+                                        quote! { #fi: #var.clone() }
+                                    }
+                                },
+                            );
+                            field_shrinks.push(quote! {
+                                for __pudding_cand in ::pudding::Domain::shrink(#target) {
+                                    __pudding_out.push(#name::#v_ident { #(#assigns),* });
+                                }
+                            });
+                        }
+                        shrink_arms.push(quote! {
+                            #name::#v_ident { #(#f_idents: #vars),* } => {
+                                #fallback_unit
+                                #(#field_shrinks)*
+                            }
                         });
                     }
                 }
@@ -229,24 +371,30 @@ pub fn derive_domain(input: TokenStream) -> TokenStream {
 
             quote! {
                 fn finite_values() -> Option<Vec<Self>> {
-                    let mut out = Vec::new();
+                    let mut __pudding_out = Vec::new();
+                    let mut __pudding_total: usize = 0;
                     #(#finite_arms)*
-                    if out.len() > ::pudding::MAX_FINITE_ENUM {
-                        return None;
-                    }
-                    Some(out)
+                    Some(__pudding_out)
                 }
 
-                fn sample(rng: &mut ::pudding::Rng, index: usize) -> Self {
-                    let pick = if index < #num_variants {
-                        index
+                fn sample(__pudding_rng: &mut ::pudding::Rng, __pudding_index: usize) -> Self {
+                    let __pudding_pick = if __pudding_index < #num_variants {
+                        __pudding_index
                     } else {
-                        rng.next_index(#num_variants)
+                        __pudding_rng.next_index(#num_variants)
                     };
-                    match pick {
+                    match __pudding_pick {
                         #(#sample_arms)*
                         _ => unreachable!(),
                     }
+                }
+
+                fn shrink(&self) -> Vec<Self> {
+                    let mut __pudding_out = Vec::new();
+                    match self {
+                        #(#shrink_arms)*
+                    }
+                    __pudding_out
                 }
             }
         }
@@ -262,17 +410,18 @@ pub fn derive_domain(input: TokenStream) -> TokenStream {
                     .map(|f| f.ident.as_ref().unwrap())
                     .collect();
                 let tys: Vec<_> = fields.named.iter().map(|f| &f.ty).collect();
+                let vars: Vec<_> = (0..tys.len())
+                    .map(|i| format_ident!("__pudding_f_{i}"))
+                    .collect();
+                let vec_idents: Vec<_> = (0..tys.len())
+                    .map(|i| format_ident!("__pudding_vals_{i}"))
+                    .collect();
                 let mut loop_body = quote! {
-                    if out.len() >= ::pudding::MAX_FINITE_ENUM {
-                        return None;
-                    }
-                    out.push(#name { #(#f_idents: #f_idents.clone()),* });
+                    __pudding_out.push(#name { #(#f_idents: #vars.clone()),* });
                 };
-                for (fi, ty) in f_idents.iter().zip(tys.iter()).rev() {
-                    let vec_ident = format_ident!("__vals_{fi}");
+                for (var, vec_ident) in vars.iter().zip(vec_idents.iter()).rev() {
                     loop_body = quote! {
-                        let #vec_ident = <#ty as ::pudding::Domain>::finite_values()?;
-                        for #fi in &#vec_ident {
+                        for #var in &#vec_ident {
                             #loop_body
                         }
                     };
@@ -281,61 +430,95 @@ pub fn derive_domain(input: TokenStream) -> TokenStream {
                     .iter()
                     .map(|fi| {
                         quote! {
-                            for cand in ::pudding::Domain::shrink(&self.#fi) {
-                                let mut next = self.clone();
-                                next.#fi = cand;
-                                out.push(next);
+                            for __pudding_cand in ::pudding::Domain::shrink(&self.#fi) {
+                                let mut __pudding_next = self.clone();
+                                __pudding_next.#fi = __pudding_cand;
+                                __pudding_out.push(__pudding_next);
                             }
                         }
                     })
                     .collect();
                 quote! {
                     fn finite_values() -> Option<Vec<Self>> {
-                        let mut out = Vec::new();
+                        #( let #vec_idents = <#tys as ::pudding::Domain>::finite_values()?; )*
+                        let mut __pudding_total: usize = 1;
+                        #(
+                            __pudding_total = __pudding_total.checked_mul(#vec_idents.len())?;
+                            if __pudding_total > ::pudding::MAX_FINITE_ENUM {
+                                return None;
+                            }
+                        )*
+                        let mut __pudding_out = Vec::with_capacity(__pudding_total);
                         #loop_body
-                        Some(out)
+                        Some(__pudding_out)
                     }
 
-                    fn sample(rng: &mut ::pudding::Rng, index: usize) -> Self {
+                    fn sample(__pudding_rng: &mut ::pudding::Rng, __pudding_index: usize) -> Self {
                         #name {
-                            #( #f_idents: <#tys as ::pudding::Domain>::sample(rng, index) ),*
+                            #( #f_idents: <#tys as ::pudding::Domain>::sample(__pudding_rng, __pudding_index) ),*
                         }
                     }
 
                     fn shrink(&self) -> Vec<Self> {
-                        let mut out = Vec::new();
+                        let mut __pudding_out = Vec::new();
                         #(#shrink_arms)*
-                        out
+                        __pudding_out
                     }
                 }
             }
             Fields::Unnamed(fields) => {
                 let tys: Vec<_> = fields.unnamed.iter().map(|f| &f.ty).collect();
-                let vars: Vec<_> = (0..tys.len()).map(|i| format_ident!("__f{i}")).collect();
+                let vars: Vec<_> = (0..tys.len())
+                    .map(|i| format_ident!("__pudding_f_{i}"))
+                    .collect();
+                let vec_idents: Vec<_> = (0..tys.len())
+                    .map(|i| format_ident!("__pudding_vals_{i}"))
+                    .collect();
                 let mut loop_body = quote! {
-                    if out.len() >= ::pudding::MAX_FINITE_ENUM {
-                        return None;
-                    }
-                    out.push(#name( #(#vars.clone()),* ));
+                    __pudding_out.push(#name( #(#vars.clone()),* ));
                 };
-                for (var, ty) in vars.iter().zip(tys.iter()).rev() {
-                    let vec_ident = format_ident!("__vals_{var}");
+                for (var, vec_ident) in vars.iter().zip(vec_idents.iter()).rev() {
                     loop_body = quote! {
-                        let #vec_ident = <#ty as ::pudding::Domain>::finite_values()?;
                         for #var in &#vec_ident {
                             #loop_body
                         }
                     };
                 }
+                let shrink_arms: Vec<_> = (0..tys.len())
+                    .map(|i| {
+                        let idx = syn::Index::from(i);
+                        quote! {
+                            for __pudding_cand in ::pudding::Domain::shrink(&self.#idx) {
+                                let mut __pudding_next = self.clone();
+                                __pudding_next.#idx = __pudding_cand;
+                                __pudding_out.push(__pudding_next);
+                            }
+                        }
+                    })
+                    .collect();
                 quote! {
                     fn finite_values() -> Option<Vec<Self>> {
-                        let mut out = Vec::new();
+                        #( let #vec_idents = <#tys as ::pudding::Domain>::finite_values()?; )*
+                        let mut __pudding_total: usize = 1;
+                        #(
+                            __pudding_total = __pudding_total.checked_mul(#vec_idents.len())?;
+                            if __pudding_total > ::pudding::MAX_FINITE_ENUM {
+                                return None;
+                            }
+                        )*
+                        let mut __pudding_out = Vec::with_capacity(__pudding_total);
                         #loop_body
-                        Some(out)
+                        Some(__pudding_out)
                     }
 
-                    fn sample(rng: &mut ::pudding::Rng, index: usize) -> Self {
-                        #name( #( <#tys as ::pudding::Domain>::sample(rng, index) ),* )
+                    fn sample(__pudding_rng: &mut ::pudding::Rng, __pudding_index: usize) -> Self {
+                        #name( #( <#tys as ::pudding::Domain>::sample(__pudding_rng, __pudding_index) ),* )
+                    }
+
+                    fn shrink(&self) -> Vec<Self> {
+                        let mut __pudding_out = Vec::new();
+                        #(#shrink_arms)*
+                        __pudding_out
                     }
                 }
             }

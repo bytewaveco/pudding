@@ -390,3 +390,120 @@ fn swap_pair_involution(a: Int<-50, 50>, b: bool) {
     assert_eq!(report["proved"].as_u64(), Some(2), "report: {stdout}");
     assert_eq!(report["failed"].as_u64(), Some(0), "report: {stdout}");
 }
+
+#[test]
+fn soundness_regressions_refused_or_caught() {
+    if pudding_core::lean::find_lean(Some(&workspace_root())).is_none() {
+        eprintln!("skipping soundness regression test: Lean not installed");
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let src_dir = dir.path().join("src");
+    fs::create_dir_all(&src_dir).unwrap();
+
+    fs::write(
+        src_dir.join("lib.rs"),
+        r#"
+#[derive(Debug, Clone, Copy)]
+pub struct CustomEq(pub i64);
+
+impl PartialEq for CustomEq {
+    fn eq(&self, _other: &Self) -> bool {
+        false
+    }
+}
+
+pub fn mutate_if_true(flag: bool, x: &mut i64) -> bool {
+    *x = 99;
+    flag
+}
+
+pub fn shadow_param(mut x: i64) -> i64 {
+    {
+        let x = x + 1;
+        let _ = x;
+    }
+    x
+}
+
+#[pudding::law(name = "VACUOUS: empty law body")]
+fn vacuous_empty(x: i64) {
+    let _ = x;
+}
+
+#[pudding::law(name = "VACUOUS: dead branch assert")]
+fn vacuous_dead_branch() {
+    if false {
+        assert!(1 == 2);
+    }
+}
+
+#[pudding::law(name = "FALSE: short-circuit && does not execute RHS when LHS is false")]
+fn false_short_circuit_mutation(flag: bool) {
+    let mut x: i64 = 0;
+    let _ = flag && mutate_if_true(true, &mut x);
+    assert_eq!(x, 99);
+}
+
+#[pudding::law(name = "PROVED: lexical shadowing does not overwrite outer binding")]
+fn proved_lexical_shadowing(x: pudding::Int<-100, 100>) {
+    assert_eq!(shadow_param(x.value()), x.value());
+}
+
+#[pudding::law(name = "SAMPLED: custom PartialEq refused")]
+fn sampled_custom_eq(a: pudding::Int<-10, 10>) {
+    let v = CustomEq(a.value());
+    assert!(v == v);
+}
+
+#[pudding::law(name = "FALSE: fold does not inherit narrowed bounds from accumulator init")]
+fn false_fold_unwrapped_acc(xs: Vec<i64>) {
+    let sum = xs.iter().fold(0i64, |acc, x| acc.saturating_add(*x));
+    assert!(sum == 0);
+}
+"#,
+    )
+    .unwrap();
+
+    let out = Command::new(bin())
+        .arg("--no-cross-check")
+        .arg("--no-cache")
+        .arg("--reporter")
+        .arg("json")
+        .arg(dir.path())
+        .output()
+        .expect("run cargo-pudding on soundness regressions");
+
+    assert!(!out.status.success(), "fixtures contain failing laws");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let report: serde_json::Value = serde_json::from_str(&stdout).expect("valid JSON");
+    let laws = report["laws"].as_array().unwrap();
+
+    let find = |name: &str| {
+        laws.iter()
+            .find(|l| l["name"].as_str().unwrap() == name)
+            .unwrap_or_else(|| panic!("missing law {name} in {stdout}"))
+    };
+
+    let empty = find("VACUOUS: empty law body");
+    assert_eq!(empty["status"], "failed");
+    assert_eq!(empty["findings"][0]["kind"], "vacuous");
+
+    let dead = find("VACUOUS: dead branch assert");
+    assert_eq!(dead["status"], "failed");
+    assert_eq!(dead["findings"][0]["kind"], "vacuous");
+
+    let sc = find("FALSE: short-circuit && does not execute RHS when LHS is false");
+    assert_eq!(sc["status"], "failed");
+    assert_eq!(sc["findings"][0]["kind"], "counterexample");
+
+    let shadow = find("PROVED: lexical shadowing does not overwrite outer binding");
+    assert_eq!(shadow["status"], "proved", "shadow law: {shadow}");
+
+    let custom_eq = find("SAMPLED: custom PartialEq refused");
+    assert_eq!(custom_eq["status"], "sampled", "custom_eq law: {custom_eq}");
+
+    let fold_acc = find("FALSE: fold does not inherit narrowed bounds from accumulator init");
+    assert_eq!(fold_acc["status"], "failed", "fold_acc law: {fold_acc}");
+}

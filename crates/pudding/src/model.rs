@@ -280,6 +280,7 @@ impl<S: Clone + Eq + Hash + Debug> Model<S> {
 
     pub fn check(&self) -> ModelReport {
         let mut states: Vec<S> = Vec::new();
+        let mut init_ids: Vec<usize> = Vec::new();
         let mut id_of: HashMap<StateKey<S>, usize> = HashMap::new();
         let mut parent: Vec<Option<(usize, String)>> = Vec::new();
         let mut depth_of: Vec<usize> = Vec::new();
@@ -295,9 +296,18 @@ impl<S: Clone + Eq + Hash + Debug> Model<S> {
                 continue;
             }
             let key = self.key_of(init_state);
-            if !id_of.contains_key(&key) {
+            if let Some(&existing) = id_of.get(&key) {
+                if !init_ids.contains(&existing) {
+                    init_ids.push(existing);
+                }
+            } else {
+                if states.len() >= self.max_states {
+                    bounded = true;
+                    break;
+                }
                 let id = states.len();
                 states.push(init_state.clone());
+                init_ids.push(id);
                 id_of.insert(key, id);
                 parent.push(None);
                 depth_of.push(0);
@@ -307,6 +317,28 @@ impl<S: Clone + Eq + Hash + Debug> Model<S> {
         }
 
         let mut violations = Vec::new();
+        let registered_actions: HashSet<&str> =
+            self.actions.iter().map(|(n, _)| n.as_str()).collect();
+        for name in &self.weak_fair {
+            if !registered_actions.contains(name.as_str()) {
+                violations.push(ModelViolation {
+                    property: name.clone(),
+                    kind: "config-error",
+                    trace: Vec::new(),
+                    detail: format!("weak_fair references unknown action `{name}`"),
+                });
+            }
+        }
+        for name in &self.strong_fair {
+            if !registered_actions.contains(name.as_str()) {
+                violations.push(ModelViolation {
+                    property: name.clone(),
+                    kind: "config-error",
+                    trace: Vec::new(),
+                    detail: format!("strong_fair references unknown action `{name}`"),
+                });
+            }
+        }
         let mut seen_inv_fail: HashSet<String> = HashSet::new();
         let mut seen_trans_fail: HashSet<String> = HashSet::new();
         let mut used_actions: HashSet<String> = HashSet::new();
@@ -346,6 +378,7 @@ impl<S: Clone + Eq + Hash + Debug> Model<S> {
             }
 
             let mut outgoing = Vec::new();
+            let mut pruned_here = false;
             for (act_name, act_fn) in &self.actions {
                 for (label, next) in act_fn(&cur) {
                     used_actions.insert(act_name.clone());
@@ -353,6 +386,7 @@ impl<S: Clone + Eq + Hash + Debug> Model<S> {
                         && !c(&next)
                     {
                         bounded = true;
+                        pruned_here = true;
                         continue;
                     }
                     transitions_explored += 1;
@@ -375,6 +409,7 @@ impl<S: Clone + Eq + Hash + Debug> Model<S> {
                         existing
                     } else if states.len() >= self.max_states {
                         bounded = true;
+                        pruned_here = true;
                         continue;
                     } else {
                         let id = states.len();
@@ -395,7 +430,7 @@ impl<S: Clone + Eq + Hash + Debug> Model<S> {
             }
 
             if outgoing.is_empty()
-                && !bounded
+                && !pruned_here
                 && let Some(term) = &self.terminal
                 && !term(&cur)
             {
@@ -466,35 +501,76 @@ impl<S: Clone + Eq + Hash + Debug> Model<S> {
                             }
                         }
                     }
+                    let mut matched_from = false;
                     for (u, s) in states.iter().enumerate() {
-                        if from_pred(s) && !good[u] {
-                            violations.push(ModelViolation {
-                                property: cname.clone(),
-                                kind: "can-reach",
-                                trace: trace_to(u, &parent, &states),
-                                detail: format!(
-                                    "state matched `from` of `{cname}` but cannot reach `to`: {s:?}"
-                                ),
-                            });
-                            break;
+                        if from_pred(s) {
+                            matched_from = true;
+                            if !good[u] {
+                                violations.push(ModelViolation {
+                                    property: cname.clone(),
+                                    kind: "can-reach",
+                                    trace: trace_to(u, &parent, &states),
+                                    detail: format!(
+                                        "state matched `from` of `{cname}` but cannot reach `to`: {s:?}"
+                                    ),
+                                });
+                                break;
+                            }
                         }
+                    }
+                    if !matched_from {
+                        violations.push(ModelViolation {
+                            property: cname.clone(),
+                            kind: "vacuous",
+                            trace: Vec::new(),
+                            detail: format!(
+                                "can_reach `{cname}` is vacuous: no reachable state matched `from`"
+                            ),
+                        });
                     }
                 }
             }
 
-            // Liveness (`eventually`) via Tarjan SCC + weak/strong fairness decomposition
+            // Liveness (`eventually`): forward BFS from `init` staying inside `!pred`,
+            // so states only reachable after satisfying `pred` cannot cause false counterexamples.
             for (ename, pred) in &self.eventually {
                 let not_q: Vec<bool> = states.iter().map(|s| !pred(s)).collect();
+                let mut active = vec![false; states.len()];
+                let mut avoid_parent: Vec<Option<(usize, String)>> = vec![None; states.len()];
+                let mut eq = VecDeque::new();
+                for &init_id in &init_ids {
+                    if not_q[init_id] && !active[init_id] {
+                        active[init_id] = true;
+                        eq.push_back(init_id);
+                    }
+                }
+                while let Some(u) = eq.pop_front() {
+                    for e in &edges[u] {
+                        if not_q[e.to] && !active[e.to] {
+                            active[e.to] = true;
+                            avoid_parent[e.to] = Some((u, e.label.clone()));
+                            eq.push_back(e.to);
+                        }
+                    }
+                }
                 if let Some(cex) = find_liveness_counterexample(
                     states.len(),
                     &edges,
-                    &not_q,
+                    &active,
                     &weak_fair_actions,
                     &strong_fair_actions,
                 ) {
-                    let mut tr = trace_to(cex.witness, &parent, &states);
+                    let mut tr = trace_to(cex.witness, &avoid_parent, &states);
                     if let Some(cycle_scc) = cex.cycle_scc {
-                        append_lasso_cycle(&mut tr, cex.witness, &cycle_scc, &edges, &states);
+                        append_lasso_cycle(
+                            &mut tr,
+                            cex.witness,
+                            &cycle_scc,
+                            &edges,
+                            &states,
+                            &weak_fair_actions,
+                            &strong_fair_actions,
+                        );
                     } else {
                         tr.push(format!("(halts without satisfying `{ename}`)"));
                     }
@@ -509,6 +585,7 @@ impl<S: Clone + Eq + Hash + Debug> Model<S> {
 
             // Liveness (`leads_to`: P ~> Q) via forward BFS from `P && !Q` inside `!Q`, then SCCs
             for (lname, from_pred, to_pred) in &self.leads_to {
+                let mut matched_from = false;
                 let not_q: Vec<bool> = states.iter().map(|s| !to_pred(s)).collect();
                 let mut active = vec![false; states.len()];
                 let mut lq = VecDeque::new();
@@ -516,11 +593,25 @@ impl<S: Clone + Eq + Hash + Debug> Model<S> {
                 let mut trigger_root: Vec<Option<usize>> = vec![None; states.len()];
 
                 for (i, s) in states.iter().enumerate() {
-                    if not_q[i] && from_pred(s) {
-                        active[i] = true;
-                        trigger_root[i] = Some(i);
-                        lq.push_back(i);
+                    if from_pred(s) {
+                        matched_from = true;
+                        if not_q[i] {
+                            active[i] = true;
+                            trigger_root[i] = Some(i);
+                            lq.push_back(i);
+                        }
                     }
+                }
+                if !matched_from {
+                    violations.push(ModelViolation {
+                        property: lname.clone(),
+                        kind: "vacuous",
+                        trace: Vec::new(),
+                        detail: format!(
+                            "leads_to `{lname}` is vacuous: no reachable state matched `from`"
+                        ),
+                    });
+                    continue;
                 }
                 while let Some(u) = lq.pop_front() {
                     for e in &edges[u] {
@@ -555,7 +646,15 @@ impl<S: Clone + Eq + Hash + Debug> Model<S> {
                     suffix.reverse();
                     tr.extend(suffix);
                     if let Some(cycle_scc) = cex.cycle_scc {
-                        append_lasso_cycle(&mut tr, cex.witness, &cycle_scc, &edges, &states);
+                        append_lasso_cycle(
+                            &mut tr,
+                            cex.witness,
+                            &cycle_scc,
+                            &edges,
+                            &states,
+                            &weak_fair_actions,
+                            &strong_fair_actions,
+                        );
                     } else {
                         tr.push(format!("(halts after trigger without satisfying `{lname}`)"));
                     }
@@ -616,6 +715,10 @@ struct LivenessCex {
     cycle_scc: Option<Vec<usize>>,
 }
 
+fn action_enabled_non_stuttering(u: usize, action: &str, edges: &[Vec<Edge>]) -> bool {
+    edges[u].iter().any(|e| e.action == action && e.to != u)
+}
+
 fn find_liveness_counterexample(
     n: usize,
     edges: &[Vec<Edge>],
@@ -642,22 +745,24 @@ fn find_liveness_counterexample(
             continue;
         }
 
-        // Strong fairness decomposition: if any strong-fair action is enabled at some
-        // state in `scc` but never taken inside `scc`, no fair cycle may visit states
-        // where that action is enabled. Remove those states and recompute sub-SCCs.
+        // Strong fairness decomposition: if any strong-fair action is non-stuttering
+        // enabled at some state in `scc` but never taken as a non-stuttering step
+        // inside `scc`, no fair cycle may visit states where that action is enabled.
         if !strong_fair.is_empty() {
             let in_scc: HashSet<usize> = scc.iter().copied().collect();
             let mut violated_sf: Vec<&String> = Vec::new();
             for action in strong_fair {
                 let enabled_somewhere = scc
                     .iter()
-                    .any(|&u| edges[u].iter().any(|e| &e.action == action));
+                    .any(|&u| action_enabled_non_stuttering(u, action, edges));
                 if !enabled_somewhere {
                     continue;
                 }
-                let taken_inside = scc
-                    .iter()
-                    .any(|&u| edges[u].iter().any(|e| &e.action == action && in_scc.contains(&e.to)));
+                let taken_inside = scc.iter().any(|&u| {
+                    edges[u]
+                        .iter()
+                        .any(|e| &e.action == action && e.to != u && in_scc.contains(&e.to))
+                });
                 if !taken_inside {
                     violated_sf.push(action);
                 }
@@ -665,9 +770,9 @@ fn find_liveness_counterexample(
             if !violated_sf.is_empty() {
                 let mut sub_active = vec![false; n];
                 for &u in &scc {
-                    let blocked = edges[u]
+                    let blocked = violated_sf
                         .iter()
-                        .any(|e| violated_sf.iter().any(|a| *a == &e.action));
+                        .any(|a| action_enabled_non_stuttering(u, a, edges));
                     if !blocked {
                         sub_active[u] = true;
                     }
@@ -688,53 +793,179 @@ fn find_liveness_counterexample(
     None
 }
 
+fn shortest_path_in_scc(
+    from: usize,
+    target: usize,
+    require_non_empty: bool,
+    in_scc: &HashSet<usize>,
+    edges: &[Vec<Edge>],
+) -> Option<Vec<(String, String, usize)>> {
+    if !require_non_empty && from == target {
+        return Some(Vec::new());
+    }
+    let mut prev: HashMap<usize, (usize, String, String)> = HashMap::new();
+    let mut q = VecDeque::new();
+    for e in &edges[from] {
+        if in_scc.contains(&e.to) && !prev.contains_key(&e.to) {
+            prev.insert(e.to, (from, e.action.clone(), e.label.clone()));
+            q.push_back(e.to);
+        }
+    }
+    while let Some(u) = q.pop_front() {
+        if u == target {
+            break;
+        }
+        for e in &edges[u] {
+            if in_scc.contains(&e.to) && !prev.contains_key(&e.to) {
+                prev.insert(e.to, (u, e.action.clone(), e.label.clone()));
+                q.push_back(e.to);
+            }
+        }
+    }
+    if !prev.contains_key(&target) {
+        return None;
+    }
+    let mut steps = Vec::new();
+    let mut cur = target;
+    loop {
+        let (p, act, lbl) = prev.get(&cur)?.clone();
+        steps.push((act, lbl, cur));
+        cur = p;
+        if cur == from {
+            break;
+        }
+    }
+    steps.reverse();
+    Some(steps)
+}
+
 fn append_lasso_cycle<S: Debug>(
     trace: &mut Vec<String>,
     start: usize,
     scc: &[usize],
     edges: &[Vec<Edge>],
     states: &[S],
+    weak_fair: &[String],
+    strong_fair: &[String],
 ) {
     let in_scc: HashSet<usize> = scc.iter().copied().collect();
-    // Self-loop directly on `start`
-    if let Some(e) = edges[start].iter().find(|e| e.to == start) {
-        trace.push(format!("[cycle] {} -> {:?} (loops)", e.label, states[start]));
-        return;
-    }
-    // Shortest non-empty cycle from `start` back to `start` inside `scc`
-    let mut prev: HashMap<usize, (usize, String)> = HashMap::new();
-    let mut q = VecDeque::new();
-    for e in &edges[start] {
-        if in_scc.contains(&e.to) && !prev.contains_key(&e.to) {
-            prev.insert(e.to, (start, e.label.clone()));
-            q.push_back(e.to);
-        }
-    }
-    while let Some(u) = q.pop_front() {
-        if u == start {
-            break;
-        }
-        for e in &edges[u] {
-            if in_scc.contains(&e.to) && !prev.contains_key(&e.to) {
-                prev.insert(e.to, (u, e.label.clone()));
-                q.push_back(e.to);
+    let mut cur = start;
+    let mut walk: Vec<(String, usize)> = Vec::new();
+    let mut visited: HashSet<usize> = HashSet::new();
+    visited.insert(start);
+    let mut taken_non_stuttering: HashSet<String> = HashSet::new();
+
+    let push_path = |path: Vec<(String, String, usize)>,
+                     cur: &mut usize,
+                     walk: &mut Vec<(String, usize)>,
+                     visited: &mut HashSet<usize>,
+                     taken: &mut HashSet<String>| {
+        for (act, lbl, to) in path {
+            if to != *cur {
+                taken.insert(act);
             }
+            walk.push((lbl, to));
+            visited.insert(to);
+            *cur = to;
+        }
+    };
+
+    // Ensure every strong-fair action enabled anywhere in `scc` is taken on a non-stuttering
+    // internal edge of the closed walk.
+    for action in strong_fair {
+        if taken_non_stuttering.contains(action) {
+            continue;
+        }
+        let enabled_anywhere = scc
+            .iter()
+            .any(|&u| action_enabled_non_stuttering(u, action, edges));
+        if !enabled_anywhere {
+            continue;
+        }
+        if let Some((src, edge)) = scc.iter().find_map(|&u| {
+            edges[u]
+                .iter()
+                .find(|e| &e.action == action && e.to != u && in_scc.contains(&e.to))
+                .map(|e| (u, e))
+        }) && let Some(path) = shortest_path_in_scc(cur, src, false, &in_scc, edges)
+        {
+            push_path(
+                path,
+                &mut cur,
+                &mut walk,
+                &mut visited,
+                &mut taken_non_stuttering,
+            );
+            taken_non_stuttering.insert(edge.action.clone());
+            walk.push((edge.label.clone(), edge.to));
+            visited.insert(edge.to);
+            cur = edge.to;
         }
     }
-    if prev.contains_key(&start) {
-        let mut steps = Vec::new();
-        let mut cur = start;
-        loop {
-            let Some((p, lbl)) = prev.get(&cur) else {
-                break;
-            };
-            steps.push(format!("[cycle] {lbl} -> {:?}", states[cur]));
-            cur = *p;
-            if cur == start {
-                break;
-            }
+
+    // Ensure every weak-fair action is either disabled at some visited state on the walk
+    // or taken on a non-stuttering internal edge of the walk.
+    for action in weak_fair {
+        if taken_non_stuttering.contains(action) {
+            continue;
         }
-        steps.reverse();
+        let disabled_on_walk = visited
+            .iter()
+            .any(|&u| !action_enabled_non_stuttering(u, action, edges));
+        if disabled_on_walk {
+            continue;
+        }
+        if let Some(&disabling_node) = scc
+            .iter()
+            .find(|&&u| !action_enabled_non_stuttering(u, action, edges))
+        {
+            if let Some(path) = shortest_path_in_scc(cur, disabling_node, false, &in_scc, edges) {
+                push_path(
+                    path,
+                    &mut cur,
+                    &mut walk,
+                    &mut visited,
+                    &mut taken_non_stuttering,
+                );
+            }
+        } else if let Some((src, edge)) = scc.iter().find_map(|&u| {
+            edges[u]
+                .iter()
+                .find(|e| &e.action == action && e.to != u && in_scc.contains(&e.to))
+                .map(|e| (u, e))
+        }) && let Some(path) = shortest_path_in_scc(cur, src, false, &in_scc, edges)
+        {
+            push_path(
+                path,
+                &mut cur,
+                &mut walk,
+                &mut visited,
+                &mut taken_non_stuttering,
+            );
+            taken_non_stuttering.insert(edge.action.clone());
+            walk.push((edge.label.clone(), edge.to));
+            visited.insert(edge.to);
+            cur = edge.to;
+        }
+    }
+
+    // Close the walk back to `start` (ensuring at least one step).
+    let need_non_empty = walk.is_empty();
+    if let Some(back) = shortest_path_in_scc(cur, start, need_non_empty, &in_scc, edges) {
+        push_path(
+            back,
+            &mut cur,
+            &mut walk,
+            &mut visited,
+            &mut taken_non_stuttering,
+        );
+    }
+
+    if !walk.is_empty() {
+        let mut steps: Vec<String> = walk
+            .into_iter()
+            .map(|(lbl, to)| format!("[cycle] {lbl} -> {:?}", states[to]))
+            .collect();
         if let Some(last) = steps.last_mut() {
             last.push_str(" (loops)");
         }
@@ -752,13 +983,15 @@ fn is_weakly_fair_scc(scc: &[usize], edges: &[Vec<Edge>], fair_actions: &[String
     for action in fair_actions {
         let enabled_everywhere = scc
             .iter()
-            .all(|&u| edges[u].iter().any(|e| &e.action == action));
+            .all(|&u| action_enabled_non_stuttering(u, action, edges));
         if !enabled_everywhere {
             continue;
         }
-        let taken_inside = scc
-            .iter()
-            .any(|&u| edges[u].iter().any(|e| &e.action == action && in_scc.contains(&e.to)));
+        let taken_inside = scc.iter().any(|&u| {
+            edges[u]
+                .iter()
+                .any(|e| &e.action == action && e.to != u && in_scc.contains(&e.to))
+        });
         if !taken_inside {
             return false;
         }
@@ -767,66 +1000,63 @@ fn is_weakly_fair_scc(scc: &[usize], edges: &[Vec<Edge>], fair_actions: &[String
 }
 
 fn tarjan_sccs(n: usize, edges: &[Vec<Edge>], active: &[bool]) -> Vec<Vec<usize>> {
-    struct State<'a> {
-        edges: &'a [Vec<Edge>],
-        active: &'a [bool],
-        index: usize,
-        indices: Vec<Option<usize>>,
-        lowlink: Vec<usize>,
-        on_stack: Vec<bool>,
-        stack: Vec<usize>,
-        sccs: Vec<Vec<usize>>,
-    }
+    let mut index = 0usize;
+    let mut indices: Vec<Option<usize>> = vec![None; n];
+    let mut lowlink = vec![0usize; n];
+    let mut on_stack = vec![false; n];
+    let mut tarjan_stack: Vec<usize> = Vec::new();
+    let mut sccs: Vec<Vec<usize>> = Vec::new();
+    let mut call_stack: Vec<(usize, usize)> = Vec::new();
 
-    fn strongconnect(v: usize, st: &mut State<'_>) {
-        st.indices[v] = Some(st.index);
-        st.lowlink[v] = st.index;
-        st.index += 1;
-        st.stack.push(v);
-        st.on_stack[v] = true;
-
-        for e in &st.edges[v] {
-            let w = e.to;
-            if !st.active[w] {
-                continue;
-            }
-            if st.indices[w].is_none() {
-                strongconnect(w, st);
-                st.lowlink[v] = st.lowlink[v].min(st.lowlink[w]);
-            } else if st.on_stack[w] {
-                st.lowlink[v] = st.lowlink[v].min(st.indices[w].unwrap());
-            }
+    for start in 0..n {
+        if !active[start] || indices[start].is_some() {
+            continue;
         }
+        indices[start] = Some(index);
+        lowlink[start] = index;
+        index += 1;
+        tarjan_stack.push(start);
+        on_stack[start] = true;
+        call_stack.push((start, 0));
 
-        if st.lowlink[v] == st.indices[v].unwrap() {
-            let mut scc = Vec::new();
-            while let Some(w) = st.stack.pop() {
-                st.on_stack[w] = false;
-                scc.push(w);
-                if w == v {
-                    break;
+        while let Some((v, ei)) = call_stack.last_mut() {
+            let v = *v;
+            if *ei < edges[v].len() {
+                let w = edges[v][*ei].to;
+                *ei += 1;
+                if !active[w] {
+                    continue;
+                }
+                if indices[w].is_none() {
+                    indices[w] = Some(index);
+                    lowlink[w] = index;
+                    index += 1;
+                    tarjan_stack.push(w);
+                    on_stack[w] = true;
+                    call_stack.push((w, 0));
+                } else if on_stack[w] {
+                    lowlink[v] = lowlink[v].min(indices[w].unwrap());
+                }
+            } else {
+                call_stack.pop();
+                if let Some(&(parent, _)) = call_stack.last() {
+                    lowlink[parent] = lowlink[parent].min(lowlink[v]);
+                }
+                if lowlink[v] == indices[v].unwrap() {
+                    let mut scc = Vec::new();
+                    while let Some(w) = tarjan_stack.pop() {
+                        on_stack[w] = false;
+                        scc.push(w);
+                        if w == v {
+                            break;
+                        }
+                    }
+                    sccs.push(scc);
                 }
             }
-            st.sccs.push(scc);
         }
     }
-
-    let mut st = State {
-        edges,
-        active,
-        index: 0,
-        indices: vec![None; n],
-        lowlink: vec![0; n],
-        on_stack: vec![false; n],
-        stack: Vec::new(),
-        sccs: Vec::new(),
-    };
-    for v in 0..n {
-        if active[v] && st.indices[v].is_none() {
-            strongconnect(v, &mut st);
-        }
-    }
-    st.sccs
+    sccs
 }
 
 #[cfg(test)]
@@ -937,5 +1167,65 @@ mod tests {
         assert!(constrained.ok());
         assert_eq!(constrained.coverage, Coverage::Bounded);
         assert_eq!(constrained.states_explored, 6);
+    }
+
+    #[test]
+    fn eventually_passes_for_milestone_state_and_catches_unknown_fairness_and_deadlock_under_constraint() {
+        // 0 -> 1 (milestone) -> 2 <-> 2: every execution visits 1, so eventually(s == 1) holds!
+        let milestone = Model::new("milestone", 0u8)
+            .action("hit", |&s| (s == 0).then_some(1))
+            .action("leave", |&s| (s == 1).then_some(2))
+            .action("loop_after", |&s| (s == 2).then_some(2))
+            .eventually("hits milestone", |&s| s == 1)
+            .strict(true)
+            .check();
+        assert!(milestone.ok(), "milestone eventually should hold: {:?}", milestone.violations);
+
+        // Unknown action name in weak_fair / strong_fair must report config-error.
+        let bad_fair = Model::new("bad-fair", 0u8)
+            .action("tick", |&s| Some(s))
+            .weak_fair(["typo_action"])
+            .check();
+        assert!(!bad_fair.ok());
+        assert_eq!(bad_fair.violations[0].kind, "config-error");
+
+        // Deadlock on a state with zero pruned transitions must still be caught even when
+        // another state was pruned by `constraint`.
+        let dl_with_constraint = Model::new("dl-pruned", 0u8)
+            .action("go_big", |&s| (s == 0).then_some(10))
+            .action("go_dead", |&s| (s == 0).then_some(1))
+            .constraint(|&s| s <= 5)
+            .terminal(|&s| s == 2)
+            .check();
+        assert!(!dl_with_constraint.ok());
+        assert!(
+            dl_with_constraint.violations.iter().any(|v| v.kind == "deadlock"),
+            "expected deadlock at state 1 despite constraint pruning at state 0: {:?}",
+            dl_with_constraint.violations
+        );
+
+        // Fair lasso cycle must witness weak fairness (visit disabling node 0, not just self-loop 1->1).
+        let fair_walk = Model::new("fair-walk", 0u8)
+            .action("to_1", |&s| (s == 0).then_some(1))
+            .action("spin_1", |&s| (s == 1).then_some(1))
+            .action("to_0", |&s| (s == 1).then_some(0))
+            .action("finish", |&s| (s == 1).then_some(2))
+            .eventually("reaches 2", |&s| s == 2)
+            .weak_fair(["finish"])
+            .check();
+        assert!(!fair_walk.ok());
+        let trace = &fair_walk.violations[0].trace;
+        assert!(
+            trace.iter().any(|l| l.contains("[cycle] to_0") || l.contains("[cycle] to_1")),
+            "expected fair lasso walk to leave state 1 where finish is enabled: {trace:?}"
+        );
+
+        // Vacuous leads_to (no state matches `from`) must be flagged.
+        let vacuous = Model::new("vacuous-lt", 0u8)
+            .action("stay", |&s| Some(s))
+            .leads_to("impossible trigger", |&s| s == 9, |&s| s == 10)
+            .check();
+        assert!(!vacuous.ok());
+        assert_eq!(vacuous.violations[0].kind, "vacuous");
     }
 }

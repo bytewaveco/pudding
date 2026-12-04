@@ -1289,7 +1289,22 @@ pub fn with_non_linear(statement: &str, guard: &Expr, claim: &Expr) -> Option<St
         return None;
     }
     let mut bound = HashSet::new();
-    for part in statement.split(" : ").next().unwrap_or("").split('(').skip(1) {
+    // Extract parameter prefix before the first top-level `:` (depth 0 outside `(...)`).
+    let mut depth = 0usize;
+    let mut colon_idx = None;
+    for (idx, ch) in statement.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ':' if depth == 0 => {
+                colon_idx = Some(idx);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let param_prefix = colon_idx.map(|i| &statement[..i]).unwrap_or("");
+    for part in param_prefix.split('(').skip(1) {
         if let Some(inner) = part.split(')').next()
             && let Some((name, ty)) = inner.split_once(" : ")
             && ty.trim() == "Int"
@@ -1615,7 +1630,7 @@ pub fn checks_for(
         if index < finite.len() {
             let b = &finite[index];
             for v in b.domain.as_ref().unwrap() {
-                values.insert(b.name.clone(), ir::lit_scalar(v.clone()));
+                values.insert(b.name.clone(), ir::lit_scalar_typed(v.clone(), b.ty));
                 visit(
                     index + 1,
                     finite,
@@ -1916,27 +1931,33 @@ fn ensure_header_snapshot(lean: &Path, header: &str, tmpdir: &Path) -> Option<Pa
         return None;
     }
 
-    let staging = target_dir.with_extension(format!("tmp.{}", std::process::id()));
+    static SNAP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let uniq = format!(
+        "{}.{}",
+        std::process::id(),
+        SNAP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    );
+    let staging = target_dir.with_extension(format!("tmp.{uniq}"));
     let _ = fs::remove_dir_all(&staging);
     if fs::create_dir_all(&staging).is_err() {
         return None;
     }
-    let probe = tmpdir.join(format!(".snap-{}.lean", std::process::id()));
+    let probe = tmpdir.join(format!(".snap-{uniq}.lean"));
     let staged_snap = staging.join("header.snap");
     if fs::write(&probe, format!("{header}\n#check Nat\n")).is_err() {
         let _ = fs::remove_dir_all(&staging);
         return None;
     }
 
-    let status = Command::new(lean)
-        .arg(format!("--incr-header-save={}", staged_snap.display()))
+    let mut cmd = Command::new(lean);
+    cmd.arg(format!("--incr-header-save={}", staged_snap.display()))
         .arg("-DmaxErrors=0")
         .arg("--json")
-        .arg(&probe)
-        .output();
+        .arg(&probe);
+    let status = spawn_with_timeout(cmd, Duration::from_millis(FILE_TIMEOUT_MS), lean);
 
-    if let Ok(out) = status
-        && out.status.success()
+    if let Ok((exit_status, _, _)) = status
+        && exit_status.success()
         && staged_snap.is_file()
         && staging.join("header.snap.deps").is_file()
     {
@@ -1981,10 +2002,7 @@ impl Drop for SlotGuard {
 }
 
 fn slot_directory() -> PathBuf {
-    let tag = env::var("USER")
-        .or_else(|_| env::var("USERNAME"))
-        .unwrap_or_else(|_| "user".to_string());
-    env::temp_dir().join(format!("pudding-slots-{tag}"))
+    cache_directory().join("slots")
 }
 
 fn acquire_slot(timeout_ms: u64) -> Option<SlotGuard> {
@@ -2500,9 +2518,12 @@ pub fn render(
 ) -> String {
     let mut unique_defs: Vec<String> = Vec::new();
     let mut seen_defs: HashSet<String> = HashSet::new();
-    for d in defs.iter().flatten() {
-        if seen_defs.insert(d.clone()) {
-            unique_defs.push(d.clone());
+    for block in defs.iter().flatten() {
+        for chunk in block.split("\n\n") {
+            let trimmed = chunk.trim();
+            if !trimmed.is_empty() && seen_defs.insert(trimmed.to_string()) {
+                unique_defs.push(trimmed.to_string());
+            }
         }
     }
     let all_defs = unique_defs.join("\n\n");

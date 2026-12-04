@@ -50,10 +50,15 @@ jobs:
           PUDDING_COMPILER: tsrs
       # Rust workspace (pudding-core, pudding, cargo-pudding, examples-rs) and TS<->Rust N-API bridge.
       - run: cargo test --workspace
+      - if: matrix.os == 'ubuntu-24.04'
+        run: cargo publish --workspace --dry-run
       - run: cargo build --release -p pudding-napi -p cargo-pudding
+      - run: node scripts/pack-napi.mjs .lab/core-pkg --force
       - run: npm test
         env:
           PUDDING_BACKEND: rust
+          PUDDING_NAPI_ADDON: ${{ github.workspace }}/.lab/core-pkg/pudding_napi.node
       - run: npm run fuzz -- --seed ${{ github.run_number }} --programs 300
         env:
           PUDDING_BACKEND: rust
+          PUDDING_NAPI_ADDON: ${{ github.workspace }}/.lab/core-pkg/pudding_napi.node
