@@ -37,7 +37,11 @@ Commit messages follow `type(scope): summary`, as in
 - [src/crosscheck.ts](src/crosscheck.ts): executing laws against the real code.
 - [src/vitest.ts](src/vitest.ts): the bridge that turns each law into a Vitest test.
 - [src/model.ts](src/model.ts): explicit-state transition-system model checker (`@bytewaveco/pudding/model`).
+- [src/rust-bridge.ts](src/rust-bridge.ts): optional `PUDDING_BACKEND=rust` bridge loading `pudding-napi` in-process (falling back to `cargo-pudding --rpc`).
+- [crates/](crates): Rust workspace sharing `pudding-core` (IR, Lean 4 backend, cache, search), `pudding-napi` (Node-API addon), `pudding` + `pudding-macros` (`#[law]`, `#[derive(Domain)]`, `Model`), and `cargo-pudding` (`cargo pudding` CLI and `syn` translator). See [docs/rust.md](docs/rust.md).
+- [examples-rs/](examples-rs): unannotated Rust examples (`pages`, `money`, `orders`, `stock`, `lists`) with laws and state-machine models.
 - [scripts/pack-runtime.mjs](scripts/pack-runtime.mjs): builds the trimmed Lean runtime for a platform.
+- [scripts/pack-napi.mjs](scripts/pack-napi.mjs): packages the compiled `pudding-napi` Node-API addon as `@bytewaveco/pudding-core-<os>-<arch>`.
 - [scripts/fuzz.mjs](scripts/fuzz.mjs): the differential fuzzer.
 - [examples/](examples): laws (`*.law.ts`) and state-machine models (`*.model.test.ts`) that pass, over small modules of the kind business code is made of: money, orders, stock, ballots, job queues and leave requests.
 - [test/fixtures/](test/fixtures): laws that are meant to fail, be vacuous, or fall back, with the tests that pin each outcome.

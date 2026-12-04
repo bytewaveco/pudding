@@ -1,0 +1,8 @@
+[package]
+name = "examples-rs"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dev-dependencies]
+pudding.workspace = true

@@ -1,0 +1,13 @@
+[package]
+name = "pudding"
+description = "Laws for Rust, written like #[test] functions and proved by Lean 4 for every input"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "../../docs/rust.md"
+keywords = ["verification", "lean4", "testing", "property-testing", "model-checking"]
+categories = ["development-tools::testing"]
+
+[dependencies]
+pudding-macros.workspace = true

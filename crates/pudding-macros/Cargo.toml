@@ -1,0 +1,18 @@
+[package]
+name = "pudding-macros"
+description = "Procedural macros (#[law], #[derive(Domain)]) for Pudding"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "../../docs/rust.md"
+keywords = ["verification", "lean4", "testing", "macros"]
+categories = ["development-tools::testing", "development-tools::procedural-macro-helpers"]
+
+[lib]
+proc-macro = true
+
+[dependencies]
+proc-macro2.workspace = true
+quote.workspace = true
+syn.workspace = true

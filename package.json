@@ -63,6 +63,7 @@
     "test:package": "npm run build --silent && node scripts/smoke-package.mjs",
     "fuzz": "npm run build --silent && node scripts/fuzz.mjs",
     "pack:runtime": "npm run build --silent && node scripts/pack-runtime.mjs",
+    "pack:napi": "node scripts/pack-napi.mjs",
     "lint": "oxfmt --write . && oxlint --fix .",
     "check": "oxlint --deny-warnings . && oxfmt --check ."
   },
