@@ -130,6 +130,7 @@ pub fn law(attr: TokenStream, item: TokenStream) -> TokenStream {
         quote! {
             ::pudding::runtime::run_unit_law(
                 #law_name,
+                concat!(module_path!(), "::", stringify!(#fn_ident)),
                 file!(),
                 line!(),
                 #strict,
@@ -144,6 +145,7 @@ pub fn law(attr: TokenStream, item: TokenStream) -> TokenStream {
         quote! {
             ::pudding::runtime::run_law::<#t0, _>(
                 #law_name,
+                concat!(module_path!(), "::", stringify!(#fn_ident)),
                 file!(),
                 line!(),
                 #strict,
@@ -158,6 +160,7 @@ pub fn law(attr: TokenStream, item: TokenStream) -> TokenStream {
         quote! {
             ::pudding::runtime::run_law::<#tuple_ty, _>(
                 #law_name,
+                concat!(module_path!(), "::", stringify!(#fn_ident)),
                 file!(),
                 line!(),
                 #strict,

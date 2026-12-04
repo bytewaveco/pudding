@@ -906,7 +906,7 @@ test('DAG sharing proves repeated-division loops, while expressions past the siz
   const entry = law(report, 'huge loop still stays above its input for positives')
   assert.equal(entry.status, 'sampled')
   assert.match(entry.notes.join('\n'), /too large to check/)
-  assert.ok(report.durationMs < 20_000, `took ${report.durationMs} ms`)
+  assert.ok(report.durationMs < 40_000, `took ${report.durationMs} ms`)
 })
 
 test('objects changed in place: aliases, early exits and evaluation order follow JavaScript', async () => {

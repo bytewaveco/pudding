@@ -500,6 +500,10 @@ impl Domain for String {
     }
 }
 
+fn is_empty_domain<T: Domain>() -> bool {
+    T::finite_values().is_some_and(|v| v.is_empty())
+}
+
 impl<T: Domain> Domain for Option<T> {
     fn finite_values() -> Option<Vec<Self>> {
         let vals = T::finite_values()?;
@@ -513,7 +517,7 @@ impl<T: Domain> Domain for Option<T> {
     }
 
     fn sample(rng: &mut Rng, index: usize) -> Self {
-        if index == 0 || (index > 1 && rng.next_f64() < 0.25) {
+        if is_empty_domain::<T>() || index == 0 || (index > 1 && rng.next_f64() < 0.25) {
             None
         } else {
             Some(T::sample(rng, index.saturating_sub(1)))
@@ -546,6 +550,14 @@ impl<T: Domain, E: Domain> Domain for Result<T, E> {
     }
 
     fn sample(rng: &mut Rng, index: usize) -> Self {
+        let t_empty = is_empty_domain::<T>();
+        let e_empty = is_empty_domain::<E>();
+        if t_empty && !e_empty {
+            return Err(E::sample(rng, index));
+        }
+        if e_empty && !t_empty {
+            return Ok(T::sample(rng, index));
+        }
         if index % 2 == 0 {
             Ok(T::sample(rng, index / 2))
         } else {
@@ -562,8 +574,16 @@ impl<T: Domain, E: Domain> Domain for Result<T, E> {
 }
 
 impl<T: Domain> Domain for Vec<T> {
+    fn finite_values() -> Option<Vec<Self>> {
+        if is_empty_domain::<T>() {
+            Some(vec![Vec::new()])
+        } else {
+            None
+        }
+    }
+
     fn sample(rng: &mut Rng, index: usize) -> Self {
-        if index == 0 {
+        if index == 0 || is_empty_domain::<T>() {
             return Vec::new();
         }
         let len = if index <= 3 {

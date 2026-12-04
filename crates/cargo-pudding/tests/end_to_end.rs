@@ -158,7 +158,7 @@ fn non_terminating_rejected(n: i64) {
     assert_eq!(vacuous_law["findings"][0]["kind"], "vacuous");
 
     let sampled_law = find("SAMPLED:");
-    assert_eq!(sampled_law["status"], "sampled");
+    assert_eq!(sampled_law["status"], "skipped");
 
     let non_term = find("UNPROVED:");
     assert_eq!(non_term["status"], "failed");
@@ -502,7 +502,7 @@ fn false_fold_unwrapped_acc(xs: Vec<i64>) {
     assert_eq!(shadow["status"], "proved", "shadow law: {shadow}");
 
     let custom_eq = find("SAMPLED: custom PartialEq refused");
-    assert_eq!(custom_eq["status"], "sampled", "custom_eq law: {custom_eq}");
+    assert_eq!(custom_eq["status"], "skipped", "custom_eq law: {custom_eq}");
 
     let fold_acc = find("FALSE: fold does not inherit narrowed bounds from accumulator init");
     assert_eq!(fold_acc["status"], "failed", "fold_acc law: {fold_acc}");

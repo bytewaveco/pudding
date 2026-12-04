@@ -2047,10 +2047,13 @@ impl<'a> Translator<'a> {
                         "compound assignment is only supported on local variables, `*mut_ref`, or struct fields",
                     )
                 })?;
+            let cur_hint = self.read_assign_target(&target, frame, b.left.span())?;
+            let (_, spec_hint) = cur_hint.as_int(self, b.left.span())?;
+            let rv = self.eval_expr(&b.right, frame, guard, Some(&RType::Int(spec_hint.unwrapped())))?;
+            let (re, rspec) = rv.as_int(self, b.right.span())?;
+            // Re-read the target place AFTER evaluating the RHS (Rust evaluates RHS before reading place).
             let cur = self.read_assign_target(&target, frame, b.left.span())?;
             let (le, spec) = cur.as_int(self, b.left.span())?;
-            let rv = self.eval_expr(&b.right, frame, guard, Some(&RType::Int(spec.unwrapped())))?;
-            let (re, rspec) = rv.as_int(self, b.right.span())?;
             if spec.name != rspec.name {
                 return Err(self.unsup(
                     b.span(),
@@ -2613,7 +2616,7 @@ impl<'a> Translator<'a> {
                     && pi.mutability.is_none()
                     && let Some(c) = self
                         .index
-                        .resolve_const(&frame.file, &frame.mod_path, std::slice::from_ref(&name))
+                        .resolve_const_in_scope(&frame.file, &frame.mod_path, &name)
                         .cloned()
                 {
                     let rty = resolve_type(self.index, &c.file, &c.module_path, &c.ty)
@@ -3096,8 +3099,12 @@ impl<'a> Translator<'a> {
             }
         }
 
-        // `Dst::from(x)` via indexed `impl From<Src> for Dst`
-        if segs.len() >= 2 && segs.last().map(String::as_str) == Some("from") && ec.args.len() == 1 {
+        // `Dst::from(x)` via indexed `impl From<Src> for Dst`, unless an inherent `Dst::from` exists.
+        if segs.len() >= 2
+            && segs.last().map(String::as_str) == Some("from")
+            && ec.args.len() == 1
+            && self.index.resolve_fn(&frame.file, &frame.mod_path, &segs).is_none()
+        {
             let ty_segs = &segs[..segs.len() - 1];
             let dst_ty = if let Ok(Some(st_key)) =
                 self.index.resolve_struct(&frame.file, &frame.mod_path, ty_segs)
@@ -4018,17 +4025,45 @@ impl<'a> Translator<'a> {
                 Ok(SVal::Bool(ir::includes(s.clone(), se)))
             }
             (_, "clone") if emc.args.is_empty() => {
-                if let SVal::Struct { name, .. } | SVal::Enum { name, .. } = &recv
-                    && !self.index.has_derived_clone(name)
-                {
+                if !self.sval_has_identity_clone(&recv) {
                     return Err(self.unsup(
                         emc.span(),
-                        format!("`.clone()` on `{name}` requires `#[derive(Clone)]`"),
+                        "`.clone()` requires every nested struct/enum payload to use `#[derive(Clone)]`",
                     ));
                 }
                 Ok(recv)
             }
             _ => Err(self.unsup(emc.span(), format!("method `.{method}()` is not supported"))),
+        }
+    }
+
+    fn sval_has_identity_clone(&self, val: &SVal) -> bool {
+        match val {
+            SVal::Unit | SVal::Bool(_) | SVal::Int { .. } | SVal::Str(_) | SVal::List { .. } => {
+                true
+            }
+            SVal::Iter { .. } => false,
+            SVal::Option { inner, .. } => self.sval_has_identity_clone(inner),
+            SVal::Result {
+                ok_val, err_val, ..
+            } => self.sval_has_identity_clone(ok_val) && self.sval_has_identity_clone(err_val),
+            SVal::Tuple(items) => items.iter().all(|v| self.sval_has_identity_clone(v)),
+            SVal::Struct { name, fields } => {
+                self.index.has_derived_clone(name)
+                    && fields.values().all(|v| self.sval_has_identity_clone(v))
+            }
+            SVal::Enum { name, payloads, .. } => {
+                self.index.has_derived_clone(name)
+                    && payloads.iter().all(|p| match p {
+                        EnumPayload::Unit => true,
+                        EnumPayload::Tuple(vs) => {
+                            vs.iter().all(|v| self.sval_has_identity_clone(v))
+                        }
+                        EnumPayload::Struct(fs) => {
+                            fs.values().all(|v| self.sval_has_identity_clone(v))
+                        }
+                    })
+            }
         }
     }
 
@@ -4372,14 +4407,17 @@ impl<'a> Translator<'a> {
             }
         }
 
-        let cl_guard = ir::and(guard.clone(), cond.clone());
+        let cl_guard = ir::and(
+            ir::and(guard.clone(), ir::not(frame.returned.clone())),
+            cond.clone(),
+        );
         let tail_val = self.eval_expr(&cl.body, &mut cl_frame, &cl_guard, expected)?;
 
         for id in outer_ids {
             if let (Some(old_v), Some(new_v)) = (frame.vars.get(&id), cl_frame.vars.get(&id))
                 && !same_sval(old_v, new_v)
             {
-                let merged = merge_sval(cond, new_v, old_v).ok_or_else(|| {
+                let merged = merge_sval(&cl_guard, new_v, old_v).ok_or_else(|| {
                     self.unsup(cl.span(), "cannot merge captured variable from closure")
                 })?;
                 frame.vars.insert(id, merged);
@@ -4487,9 +4525,10 @@ impl<'a> Translator<'a> {
         }
 
         let fn_key = format!(
-            "{}::{}::{}",
+            "{}::{}::{}::{}",
             entry.file.display(),
             entry.module_path.join("::"),
+            entry.owner_type.as_deref().unwrap_or(""),
             sig.ident
         );
 
