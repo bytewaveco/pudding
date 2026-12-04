@@ -1,0 +1,20 @@
+[package]
+name = "pudding-napi"
+description = "In-process Node-API binding over pudding-core for @bytewaveco/pudding"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+napi = { version = "2", default-features = false, features = ["napi8", "async"] }
+napi-derive = "2"
+pudding-core.workspace = true
+serde_json.workspace = true
+
+[build-dependencies]
+napi-build = "2"

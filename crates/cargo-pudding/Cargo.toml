@@ -1,0 +1,25 @@
+[package]
+name = "cargo-pudding"
+description = "Cargo subcommand and Rust-to-Lean 4 law prover powered by pudding-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "../../docs/rust.md"
+keywords = ["cargo", "verification", "lean4", "testing", "formal-methods"]
+categories = ["development-tools::cargo-plugins", "development-tools::testing"]
+
+[[bin]]
+name = "cargo-pudding"
+path = "src/main.rs"
+
+[dependencies]
+num-bigint.workspace = true
+num-traits.workspace = true
+proc-macro2.workspace = true
+pudding-core.workspace = true
+quote.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+syn.workspace = true
+tempfile.workspace = true

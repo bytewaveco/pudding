@@ -466,6 +466,10 @@ model('order lifecycle', {
 
 Unlike `law()`, `@bytewaveco/pudding/model` is runtime explicit-state exploration rather than a Lean proof. It reports whether exploration was `exhaustive`, `bounded`, or `incomplete`, skips properties requiring exhaustive exploration when a run is bounded or incomplete (so they never show as passing in Vitest), and fails them under `{ strict: true }`. See [examples/orders.model.test.ts](examples/orders.model.test.ts) and [examples/jobs.model.test.ts](examples/jobs.model.test.ts) for runnable examples alongside their `*.law.ts` counterparts.
 
+## Rust
+
+Pudding also ships a stable-Rust workspace (`pudding`, `cargo-pudding`, and the shared `pudding-core` Lean/IR engine, plus an optional in-process `pudding-napi` bridge under `PUDDING_BACKEND=rust`). See [docs/rust.md](docs/rust.md) and [examples-rs/](examples-rs/).
+
 ## Contributing
 
 Pudding is in beta. [CONTRIBUTING.md](CONTRIBUTING.md) covers building,

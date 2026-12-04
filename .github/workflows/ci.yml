@@ -26,6 +26,8 @@ jobs:
         with:
           node-version: 24
           cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
       - run: npm ci
       # The law files import the package by name, which resolves to the build.
       - run: npm run build
@@ -46,3 +48,12 @@ jobs:
       - run: npm run fuzz -- --seed ${{ github.run_number }} --programs 300
         env:
           PUDDING_COMPILER: tsrs
+      # Rust workspace (pudding-core, pudding, cargo-pudding, examples-rs) and TS<->Rust N-API bridge.
+      - run: cargo test --workspace
+      - run: cargo build --release -p pudding-napi -p cargo-pudding
+      - run: npm test
+        env:
+          PUDDING_BACKEND: rust
+      - run: npm run fuzz -- --seed ${{ github.run_number }} --programs 300
+        env:
+          PUDDING_BACKEND: rust

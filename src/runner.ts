@@ -45,6 +45,13 @@ import {
   withNonLinear,
   type Check,
 } from './lean.ts'
+import {
+  rustChecksFor,
+  rustFindInput,
+  rustProve,
+  rustScriptProblem,
+  useRustBackend,
+} from './rust-bridge.ts'
 import { findInput, showInputs, showValue } from './search.ts'
 import { Translator, type Law, type LawInstance } from './translate.ts'
 
@@ -857,6 +864,7 @@ export async function run(options: RunOptions = {}): Promise<Report> {
     report.timings.typescript = Math.round(performance.now() - reading)
   }
 
+  const rustBackend = useRustBackend()
   const lawReports = new Map<Law, LawReport>()
   const pending: Pending[] = []
 
@@ -874,7 +882,12 @@ export async function run(options: RunOptions = {}): Promise<Report> {
     }
     lawReports.set(law, entry)
     if (law.problem || law.mode !== 'run') continue
-    const unusable = law.proof === undefined ? undefined : scriptProblem(law.proof)
+    const unusable =
+      law.proof === undefined
+        ? undefined
+        : rustBackend
+          ? await rustScriptProblem(law.proof)
+          : scriptProblem(law.proof)
 
     if (unusable) {
       law.problem = {
@@ -896,11 +909,14 @@ export async function run(options: RunOptions = {}): Promise<Report> {
             ? [...obligation.extraBinders, ...instance.binders]
             : instance.binders
           const proof = obligation.extraBinders ? undefined : law.proof
+          const checks = rustBackend
+            ? await rustChecksFor(binders, obligation.guard, obligation.claim, proof, instance.defs)
+            : checksFor(binders, obligation.guard, obligation.claim, proof, instance.defs)
           batch.push({
             law,
             instance,
             obligation,
-            checks: checksFor(binders, obligation.guard, obligation.claim, proof, instance.defs),
+            checks,
           })
         }
       }
@@ -1038,14 +1054,10 @@ export async function run(options: RunOptions = {}): Promise<Report> {
 
     await Promise.all(
       [...groups].map(async ([defs, groupIds]) => {
-        const res = await prove(
-          lean,
-          header,
-          groupIds.map((id) => transform(uniqueChecks.get(id)!.statement)),
-          undefined,
-          alone,
-          defs || undefined,
-        )
+        const statements = groupIds.map((id) => transform(uniqueChecks.get(id)!.statement))
+        const res = rustBackend
+          ? await rustProve(lean, header, statements, alone, defs || undefined)
+          : await prove(lean, header, statements, undefined, alone, defs || undefined)
         groupIds.forEach((id, i) => outcomes.set(id, res[i]!))
       }),
     )
@@ -1093,11 +1105,9 @@ export async function run(options: RunOptions = {}): Promise<Report> {
     const defsMap = instance.defs?.length
       ? new Map(instance.defs.map((d) => [d.name, d]))
       : undefined
-    const { found } = findInput(
-      binders,
-      ir.and(obligation.guard, ir.not(obligation.claim)),
-      defsMap,
-    )
+    const { found } = rustBackend
+      ? await rustFindInput(binders, ir.and(obligation.guard, ir.not(obligation.claim)), defsMap)
+      : findInput(binders, ir.and(obligation.guard, ir.not(obligation.claim)), defsMap)
     counterexamples.set(obligation, found)
     if (!found) for (const check of rejected) unexplained.add(checkKey(check.statement, check.defs))
   }
@@ -1148,14 +1158,10 @@ export async function run(options: RunOptions = {}): Promise<Report> {
 
     await Promise.all(
       [...groups].map(async ([defs, group]) => {
-        const third = await prove(
-          lean,
-          FALLBACK_HEADER,
-          group.map((entry) => entry.attempt),
-          undefined,
-          false,
-          defs || undefined,
-        )
+        const attempts = group.map((entry) => entry.attempt)
+        const third = rustBackend
+          ? await rustProve(lean, FALLBACK_HEADER, attempts, false, defs || undefined)
+          : await prove(lean, FALLBACK_HEADER, attempts, undefined, false, defs || undefined)
         group.forEach(({ id }, i) => {
           if (third[i]!.ok) outcomes.set(id, third[i]!)
         })
@@ -1349,20 +1355,42 @@ export async function run(options: RunOptions = {}): Promise<Report> {
         continue
       }
 
-      const searches = reaching.map(({ instance, obligation }) => {
-        const defsMap = instance.defs?.length
-          ? new Map(instance.defs.map((d) => [d.name, d]))
-          : undefined
-        return findInput(instance.binders, obligation.guard, defsMap)
-      })
+      const searches = await Promise.all(
+        reaching.map(async ({ instance, obligation }) => {
+          const defsMap = instance.defs?.length
+            ? new Map(instance.defs.map((d) => [d.name, d]))
+            : undefined
+          return rustBackend
+            ? await rustFindInput(instance.binders, obligation.guard, defsMap)
+            : findInput(instance.binders, obligation.guard, defsMap)
+        }),
+      )
       if (searches.some((s) => s.found)) continue
 
       if (searches.every((s) => s.exhaustive)) vacuous()
       else {
         try {
-          const checks = reaching.flatMap(({ instance, obligation }) =>
-            checksFor(instance.binders, obligation.guard, ir.FALSE, undefined, instance.defs),
-          )
+          const checks = (
+            await Promise.all(
+              reaching.map(async ({ instance, obligation }) =>
+                rustBackend
+                  ? await rustChecksFor(
+                      instance.binders,
+                      obligation.guard,
+                      ir.FALSE,
+                      undefined,
+                      instance.defs,
+                    )
+                  : checksFor(
+                      instance.binders,
+                      obligation.guard,
+                      ir.FALSE,
+                      undefined,
+                      instance.defs,
+                    ),
+              ),
+            )
+          ).flat()
           vacuityChecks.push({ entry, site, law, checks })
         } catch (error) {
           if (!(error instanceof TooLarge)) throw error
@@ -1407,14 +1435,10 @@ export async function run(options: RunOptions = {}): Promise<Report> {
 
       await Promise.all(
         [...groups].map(async ([defs, group]) => {
-          const results = await prove(
-            lean,
-            FAST_HEADER,
-            group.map((item) => item.statement),
-            undefined,
-            false,
-            defs || undefined,
-          )
+          const stmts = group.map((item) => item.statement)
+          const results = rustBackend
+            ? await rustProve(lean, FAST_HEADER, stmts, false, defs || undefined)
+            : await prove(lean, FAST_HEADER, stmts, undefined, false, defs || undefined)
           group.forEach(({ id }, i) => {
             if (results[i]!.ok) {
               neverTrue.add(id)

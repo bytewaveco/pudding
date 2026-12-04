@@ -1,0 +1,115 @@
+# Pudding for Rust
+
+Pudding brings the same law-proving strategy to Rust crates as it provides to TypeScript: ordinary unannotated production functions in `src/`, laws written like `#[test]` functions next to unit tests, proved for every input by Lean 4, with automatic cross-checking and runtime fallback (`checked` / `sampled`) for constructs outside the supported subset.
+
+Everything compiles on **stable Rust**—no nightly toolchain or `rustc_private` dependency is required.
+
+## Workspace crates
+
+| Crate                                      | Purpose                                                                                                                                                                                                                                                                        |
+| ------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `crates/pudding-core`                      | Shared language-agnostic engine: DAG IR, simplifier, evaluator, Lean 4 backend (with process timeouts, cross-process slot throttling, chunk-split retries, and `install-lean`), header snapshot + prelude-versioned global theorem cache, and counterexample search/shrinking. |
+| `crates/pudding-napi`                      | Thin Node-API (`cdylib`) binding over `pudding-core` so `@bytewaveco/pudding` (TypeScript) can run the Rust engine in-process under `PUDDING_BACKEND=rust`.                                                                                                                    |
+| `crates/pudding` + `crates/pudding-macros` | Zero-dependency dev-dependency crate providing `#[pudding::law]`, `#[derive(pudding::Domain)]`, bounded integer wrappers (`Int`, `UInt`, `USize`), runtime fallback/cross-checking, and the `Model` explicit-state model checker.                                              |
+| `crates/cargo-pudding`                     | `cargo pudding` CLI (including `install-lean`, pre-proof `cargo check` gate, batched `cargo test` cross-checking, and `--reporter github`), `syn`-based Rust-to-IR symbolic translator, and `--bridge` / `--rpc` JSON bridge.                                                  |
+| `examples-rs`                              | Unannotated Rust examples (`pages`, `money`, `orders`, `stock`, `lists`) with laws and state-machine models.                                                                                                                                                                   |
+
+## Writing laws
+
+Production code stays untouched:
+
+```rust
+// src/pages.rs
+pub fn page_count(items: u64, per_page: u64) -> u64 {
+    items.div_ceil(per_page)
+}
+```
+
+Laws live in `tests/` (or `#[cfg(test)] mod laws`) and expand into normal `#[test]` functions:
+
+```rust
+// tests/pages_law.rs
+use my_crate::pages::page_count;
+use pudding::{UInt, law};
+
+type Items = UInt<1, 1_000_000>;
+type PerPage = UInt<1, 100>;
+
+#[law(name = "every item is on a page")]
+fn every_item_is_on_a_page(items: Items, per_page: PerPage) {
+    assert!(page_count(*items, *per_page) * *per_page >= *items);
+}
+
+#[law(name = "the last page is never empty")]
+fn last_page_is_never_empty(items: Items, per_page: PerPage) {
+    assert!((page_count(*items, *per_page) - 1) * *per_page < *items);
+}
+```
+
+Supply a Lean tactic script when built-in automation is not enough (for example, inductive proofs over recursive functions or nonlinear arithmetic):
+
+```rust
+#[law(
+    name = "a product of positives is positive",
+    proof = "intro h; simp_all; exact Int.mul_pos (by omega) (by omega)"
+)]
+fn product_of_positives(a: i64, b: i64) {
+    if a > 0 && b > 0 {
+        match a.checked_mul(b) {
+            Some(p) => assert!(p > 0),
+            None => {}
+        }
+    }
+}
+```
+
+## Running
+
+```sh
+cargo pudding install-lean                         # install trimmed Lean 4.36.0 (or --full / --local)
+cargo test                                         # executes all laws natively (checked/sampled)
+cargo run -p cargo-pudding -- --reporter verbose -p examples-rs examples-rs
+cargo run -p cargo-pudding -- --strict examples-rs # fail if any law was only executed, not proved
+cargo run -p cargo-pudding -- --emit laws.lean examples-rs
+cargo run -p cargo-pudding -- --reporter github examples-rs
+```
+
+Before proving, `cargo-pudding` runs `cargo check --tests` so type errors are caught by `rustc` before symbolic translation (pass `--no-check` to skip). Cross-checking and fallback execution run in a single batched `cargo test --no-fail-fast` pass instead of spawning `cargo test` per law. On GitHub Actions (`GITHUB_ACTIONS=true`), `--reporter github` is selected automatically and emits `::error` annotations.
+
+`cargo-pudding` discovers Lean 4 automatically from `PUDDING_LEAN`, the shared cache (`PUDDING_CACHE_DIR`), `@bytewaveco/pudding-lean-*` in `node_modules/`, `.toolchain/`, `elan`, or `PATH`, and shares the exact same global `proved` theorem cache and Lean header snapshots with the TypeScript CLI.
+
+## Supported Rust subset
+
+Pudding reads only the code a law reaches. Any construct outside the exact subset is refused with its source location and falls back to native `cargo test` execution (`checked` or `sampled`), never a false proof.
+
+- **Types:** `bool`, `i8..i128`, `u8..u128`, `isize`, `usize`, bounded `Int<MIN, MAX>`, `UInt<MIN, MAX>`, `USize<MIN, MAX>`, `String`/`&str`, `Option<T>`, `Result<T, E>`, unit and data-carrying `enum`s (tuple and struct variants), plain named `struct`s (resolved by module/crate path or unambiguous bare name), tuples, and scalar `Vec<T>` / `&[T]`.
+- **Arithmetic & overflow safety:** `+`, `-`, `*`, `/`, `%`, unary `-`, and `.abs()` emit exact Rust overflow, division-by-zero, and signed `MIN / -1` obligations (proving debug and release builds agree without panicking). Also models `.checked_add/sub/mul/div`, `.saturating_add/sub`, `.wrapping_add/sub/neg`, `.min`, `.max`, `.clamp` (with `lo <= hi` panic check), and unsigned `.div_ceil`.
+- **Control flow, workspaces & generics:** `let` / `let mut`, reassignment and `+=`/`-=`/`*=` (locals, `*mut_ref`, and struct fields), `if`/`else`, `if let` (`Option`, `Result`, enums), `match` (literals, ranges, tuples, unit/tuple/struct enums, structs, `Option`, `Result`, wildcards), early `return`, `?` on `Option` and `Result` (including workspace `impl From<E1> for E2` error conversion, `Dst::from(x)`, and `.into()`), `Option`/`Result` combinators (`.map`, `.map_err`, `.and_then`, `.filter`, `.ok_or`, `.ok_or_else`, `.unwrap_or`, `.unwrap_or_else`, `.ok`, `.err`), fixed constant-range `for` loops (up to 64 iterations), multi-crate workspace dependencies via `cargo metadata`, helper functions (including simple monomorphized generic helpers), inherent `&self`/`self`/`&mut self` methods, non-aliased `&mut` local/field parameters across calls, and pure self-recursive scalar functions checked by Lean's termination checker.
+- **Strings & collections:** UTF-8 byte `.len()`, `.is_empty()`, `.starts_with`, `.ends_with`, `.contains`, `+`, `.push_str`, `String::from`/`new`; `vec![]`, array literals `[...]`, fixed-array indexing `arr[i]` (with bounds obligation) and `.get(i)`, `Vec` `.len()`, `.is_empty()`, `.contains()`, `.first()`, `.push()`, `.reverse()`, and `.iter()` chains (`.copied`, `.cloned`, `.rev`, `.any`, `.all`, `.map`, `.filter`, `.fold`, `.collect`, `.count`).
+- **Assertions & panics:** `assert!`, `assert_eq!`, `assert_ne!`, and `panic!` / `unreachable!` / `todo!` / `unimplemented!` (must be proved unreachable).
+- **Refused (falls back to execution):** `unsafe`, floating-point (`f32`/`f64`), narrowing/sign-changing `as` casts, `?` error conversions without a workspace `impl From`, aliased `&mut` borrows or `&mut` of arbitrary expressions, dynamic `while`/`loop`, recursive data-carrying enums, const-generic or recursive generic functions, trait dispatch beyond `From`, external (non-workspace) crate calls, and unknown macros (such as `format!`).
+
+## State-machine model checking (`pudding::Model`)
+
+For multi-step workflows, `pudding::Model` provides an explicit-state BFS + Tarjan SCC checker mirroring `@bytewaveco/pudding/model` (`new`, `new_many`, `action`, `branch_action`, `constraint`, `view`, `invariant`, `transition`, `reachable`, `can_reach`, `terminal`, `eventually`, `leads_to`, `weak_fair`, `weak_fair_all`, `strong_fair`, `strong_fair_all`, `max_states`, `max_depth`, `strict`, with concrete lasso cycle traces on liveness failures). See [examples-rs/tests/orders_model.rs](../examples-rs/tests/orders_model.rs).
+
+## Sharing `pudding-core` with TypeScript
+
+Build the native Node-API addon and run the TypeScript package on the Rust core:
+
+```sh
+cargo build --release -p pudding-napi
+PUDDING_BACKEND=rust npm test
+PUDDING_BACKEND=rust PUDDING_COMPILER=tsrs npm run proof
+PUDDING_BACKEND=rust npm run fuzz -- --seed 3 --programs 300
+```
+
+When `PUDDING_BACKEND=rust` is set, [src/rust-bridge.ts](../src/rust-bridge.ts) loads `pudding-napi` in-process via `process.dlopen` (`PUDDING_NAPI_ADDON`, installed `@bytewaveco/pudding-core-<platform>-<arch>`, or local `target/{release,debug}/`), falling back to `cargo-pudding --rpc` if no native addon is found. To package the addon for npm distribution, run `npm run pack:napi -- <out-dir>` (automated across all 4 platforms by the `core` target in `.github/workflows/release.yml`, alongside the `crates` target for crates.io).
+
+## Differential fuzzing
+
+```sh
+cargo test -p cargo-pudding --test fuzz -- --nocapture
+```
+
+Generates random Rust functions over `i8` and `u8`, compiles and runs them with `rustc -C overflow-checks=on` for ground truth, and verifies that true laws are proved and mutated/panicking laws are never reported as proved.

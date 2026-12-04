@@ -1,18 +1,22 @@
 name: Release
 
-# Publishing is two separate steps, because the runtime packages change only
-# when Lean or the set of modules Pudding imports does.
+# Publishing is split into targeted steps:
 #
 #   runtime  builds the trimmed Lean for each platform on that platform, runs
 #            the tests against it, and publishes the four runtime packages.
-#   package  publishes Pudding itself, at the version in package.json.
+#   core     builds the native Rust pudding-napi Node-API addon on each
+#            platform, tests PUDDING_BACKEND=rust against it, and publishes
+#            the four @bytewaveco/pudding-core-<os>-<arch> packages.
+#   package  publishes @bytewaveco/pudding to npm at the version in package.json.
+#   crates   tests the Rust workspace and publishes pudding-core, pudding-macros,
+#            pudding, and cargo-pudding to crates.io in dependency order.
 on:
   workflow_dispatch:
     inputs:
       target:
         description: What to publish
         type: choice
-        options: [package, runtime]
+        options: [package, runtime, core, crates]
         default: package
       build:
         description: 'runtime only: rebuild number for the same Lean (0 for the first)'
@@ -56,6 +60,36 @@ jobs:
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
 
+  core:
+    if: inputs.target == 'core'
+    name: core ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, macos-15-intel]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+          registry-url: https://registry.npmjs.org
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: npm ci
+      - run: npm run build
+      - run: cargo build --release -p pudding-napi
+      - run: node scripts/pack-napi.mjs core-pkg --force
+      - run: node dist/cli.js install-lean --local
+      - name: Run TS tests and proofs against packed pudding-napi
+        run: |
+          PUDDING_BACKEND=rust PUDDING_NAPI_ADDON="$PWD/core-pkg/pudding_napi.node" npm test
+          PUDDING_BACKEND=rust PUDDING_NAPI_ADDON="$PWD/core-pkg/pudding_napi.node" npm run proof
+      - run: npm publish ./core-pkg --access public --provenance ${{ inputs.dry-run && '--dry-run' || '' }}
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+
   package:
     if: inputs.target == 'package'
     runs-on: ubuntu-24.04
@@ -83,3 +117,23 @@ jobs:
         run: npm dist-tag add "@bytewaveco/pudding@$(node -p "require('./package.json').version")" latest
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+
+  crates:
+    if: inputs.target == 'crates'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: npm ci
+      - run: npm run build
+      - run: node dist/cli.js install-lean --local
+      - run: cargo test --workspace
+      - name: Publish Rust crates in workspace order
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: cargo publish --workspace ${{ inputs.dry-run && '--dry-run' || '' }}

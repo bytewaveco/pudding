@@ -6,8 +6,10 @@ has Lean 4 check them. Laws also run as Vitest tests.
 
 [README.md](README.md) is the user-facing overview.
 [docs/supported-subset.md](docs/supported-subset.md) lists what can be proved,
-and [docs/what-a-proof-means.md](docs/what-a-proof-means.md) what a proof
-rests on. [CONTRIBUTING.md](CONTRIBUTING.md) has the file map, the fuzzer, the
+[docs/what-a-proof-means.md](docs/what-a-proof-means.md) what a proof rests on,
+and [docs/rust.md](docs/rust.md) covers the Rust workspace (`pudding-core`,
+`pudding`, `cargo-pudding`, `pudding-napi`) and `PUDDING_BACKEND=rust`.
+[CONTRIBUTING.md](CONTRIBUTING.md) has the file map, the fuzzer, the
 Lean runtime packages and releasing. Read it before touching any of those.
 
 ## Checks
@@ -17,6 +19,8 @@ npm test                                # builds, then node --test test/*.test.t
 npm run proof                           # builds, then proves examples/
 npm run typecheck
 npm run fuzz -- --seed 3 --programs 300 # after any change to src/translate.ts or src/ir.ts
+cargo test --workspace                  # Rust crates, end-to-end Lean proofs, and Rust fuzzer
+PUDDING_BACKEND=rust npm test           # TS suite powered by in-process pudding-napi
 ```
 
 Tests and examples import `dist/`, so use these scripts, which build first.

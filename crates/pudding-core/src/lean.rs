@@ -1,0 +1,2562 @@
+use crate::ir::{self, Binder, Expr, ExprNode, FnDef, Op, Scalar, Ty};
+use num_bigint::BigInt;
+use num_traits::{Signed, Zero};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::env;
+use std::fmt;
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+pub const LEAN_VERSION: &str = "4.36.0";
+
+pub const KERNEL_IMPORTS: &[&str] = &[
+    "Init.Core",
+    "Init.Data.List.Basic",
+    "Init.Data.String.Basic",
+    "Init.Data.Int.DivMod",
+    "Init.Data.Int.OfNat",
+];
+
+pub const FAST_IMPORTS: &[&str] = &[
+    "Init.Core",
+    "Init.Omega",
+    "Init.Grind",
+    "Init.Data.List.Basic",
+    "Init.Data.String.Basic",
+    "Init.Data.Int.DivMod",
+    "Init.Data.Int.OfNat",
+];
+
+pub const FALLBACK_IMPORTS: &[&str] = &[
+    "Init.Core",
+    "Init.Omega",
+    "Init.Grind",
+    "Init.Data.List.Basic",
+    "Init.Data.String.Basic",
+    "Init.Data.Int.DivMod",
+    "Init.Data.Int.OfNat",
+    "Init.Data.String.Lemmas.Basic",
+    "Init.Data.String.Length",
+];
+
+pub fn header_for(imports: &[&str]) -> String {
+    let mut lines = Vec::with_capacity(imports.len() + 1);
+    lines.push("prelude".to_string());
+    for name in imports {
+        lines.push(format!("import {name}"));
+    }
+    lines.join("\n")
+}
+
+pub fn kernel_header() -> String {
+    header_for(KERNEL_IMPORTS)
+}
+
+pub fn fast_header() -> String {
+    header_for(FAST_IMPORTS)
+}
+
+pub fn fallback_header() -> String {
+    header_for(FALLBACK_IMPORTS)
+}
+
+pub const FULL_HEADER: &str = "import Init";
+
+pub const DEFAULT_TACTIC: &str = "grind";
+pub const FINITE_TACTIC: &str = "decide +kernel";
+pub const FALLBACK_TACTIC: &str =
+    "first | grind | (intros; simp_all; done) | (intros; simp_all <;> omega)";
+
+const MAX_TERM_SIZE: usize = 200_000;
+const MAX_TERM_TEXT: usize = 120_000;
+const MAX_STRING_LENGTH: usize = 500;
+const INTEGER_TEXT: usize = 24;
+const CSE_MIN_LENGTH: usize = 24;
+const FINITE_QUANTIFY_THRESHOLD: usize = 256;
+const MAX_SPECIALIZATIONS: usize = 512;
+const FILE_TIMEOUT_MS: u64 = 30_000;
+const THEOREM_TIMEOUT_MS: u64 = 10_000;
+const SLOT_WAIT_MS: u64 = 120_000;
+
+/// Stable digest of Pudding's Lean imports and prelude lemmas, used to invalidate
+/// cached theorem proofs automatically whenever the Lean encoding changes.
+pub fn prelude_digest() -> &'static str {
+    static DIGEST: OnceLock<String> = OnceLock::new();
+    DIGEST.get_or_init(|| {
+        let mut h = Sha256::new();
+        h.update(KERNEL_IMPORTS.join(",").as_bytes());
+        h.update(b"\0");
+        h.update(FAST_IMPORTS.join(",").as_bytes());
+        h.update(b"\0");
+        h.update(FALLBACK_IMPORTS.join(",").as_bytes());
+        h.update(b"\0");
+        h.update(KERNEL_STRING_DEFS.as_bytes());
+        h.update(b"\0");
+        h.update(STRING_PRELUDE_EXTRA.as_bytes());
+        h.update(b"\0");
+        h.update(KERNEL_LIST_DEFS.as_bytes());
+        h.update(b"\0");
+        h.update(LIST_PRELUDE_EXTRA.as_bytes());
+        format!("{:x}", h.finalize())[..16].to_string()
+    })
+}
+
+const KERNEL_STRING_DEFS: &str = "\
+def _p_utf16Units : List Char → Nat
+  | [] => 0
+  | c :: cs => (if c.val.toNat < 0x10000 then 1 else 2) + _p_utf16Units cs
+
+noncomputable def _p_strLen (s : String) : Int := (_p_utf16Units s.toList : Int)
+
+def _p_utf8Units : List Char → Nat
+  | [] => 0
+  | c :: cs => (if c.val.toNat < 0x80 then 1 else if c.val.toNat < 0x800 then 2 else if c.val.toNat < 0x10000 then 3 else 4) + _p_utf8Units cs
+
+noncomputable def _p_utf8Len (s : String) : Int := (_p_utf8Units s.toList : Int)
+
+def _p_isPrefixOf : List Char → List Char → Bool
+  | [], _ => true
+  | _ :: _, [] => false
+  | x :: xs, y :: ys => x == y && _p_isPrefixOf xs ys
+
+noncomputable def _p_startsWith (s pre : String) : Bool := _p_isPrefixOf pre.toList s.toList
+noncomputable def _p_endsWith (s suf : String) : Bool := _p_isPrefixOf suf.toList.reverse s.toList.reverse
+
+def _p_containsList : List Char → List Char → Bool
+  | [], _ => true
+  | _ :: _, [] => false
+  | pat@(_ :: _), c :: cs => _p_isPrefixOf pat (c :: cs) || _p_containsList pat cs
+
+noncomputable def _p_includes (s sub : String) : Bool := _p_containsList sub.toList s.toList";
+
+const STRING_PRELUDE_EXTRA: &str = "\
+theorem _p_utf16Units_append (a b : List Char) : _p_utf16Units (a ++ b) = _p_utf16Units a + _p_utf16Units b := by
+  induction a with
+  | nil => simp [_p_utf16Units]
+  | cons c cs ih => simp [_p_utf16Units, ih, Nat.add_assoc]
+
+@[grind =, simp] theorem _p_strLen_append (a b : String) : _p_strLen (a ++ b) = _p_strLen a + _p_strLen b := by
+  simp [_p_strLen, String.toList_append, _p_utf16Units_append]
+
+theorem _p_strLen_nonneg (s : String) : 0 ≤ _p_strLen s := Int.natCast_nonneg _
+grind_pattern _p_strLen_nonneg => _p_strLen s
+
+theorem _p_utf16Units_eq_zero (cs : List Char) : _p_utf16Units cs = 0 ↔ cs = [] := by
+  cases cs with
+  | nil => simp [_p_utf16Units]
+  | cons c cs =>
+    constructor
+    · intro h; unfold _p_utf16Units at h; split at h <;> omega
+    · intro h; cases h
+
+theorem _p_strLen_zero_iff (s : String) : _p_strLen s = 0 ↔ s = \"\" := by
+  unfold _p_strLen
+  constructor
+  · intro h
+    have h0 : _p_utf16Units s.toList = 0 := by omega
+    have hl : s.toList = [] := (_p_utf16Units_eq_zero _).mp h0
+    exact String.toList_inj.mp (by simpa using hl)
+  · intro h; subst h; decide +kernel
+grind_pattern _p_strLen_zero_iff => _p_strLen s
+
+theorem _p_utf8Units_append (a b : List Char) : _p_utf8Units (a ++ b) = _p_utf8Units a + _p_utf8Units b := by
+  induction a with
+  | nil => simp [_p_utf8Units]
+  | cons c cs ih => simp [_p_utf8Units, ih, Nat.add_assoc]
+
+@[grind =, simp] theorem _p_utf8Len_append (a b : String) : _p_utf8Len (a ++ b) = _p_utf8Len a + _p_utf8Len b := by
+  simp [_p_utf8Len, String.toList_append, _p_utf8Units_append]
+
+theorem _p_utf8Len_nonneg (s : String) : 0 ≤ _p_utf8Len s := Int.natCast_nonneg _
+grind_pattern _p_utf8Len_nonneg => _p_utf8Len s
+
+theorem _p_utf8Units_eq_zero (cs : List Char) : _p_utf8Units cs = 0 ↔ cs = [] := by
+  cases cs with
+  | nil => simp [_p_utf8Units]
+  | cons c cs =>
+    constructor
+    · intro h; unfold _p_utf8Units at h; split at h <;> first | omega | (split at h <;> first | omega | (split at h <;> omega))
+    · intro h; cases h
+
+theorem _p_utf8Len_zero_iff (s : String) : _p_utf8Len s = 0 ↔ s = \"\" := by
+  unfold _p_utf8Len
+  constructor
+  · intro h
+    have h0 : _p_utf8Units s.toList = 0 := by omega
+    have hl : s.toList = [] := (_p_utf8Units_eq_zero _).mp h0
+    exact String.toList_inj.mp (by simpa using hl)
+  · intro h; subst h; decide +kernel
+grind_pattern _p_utf8Len_zero_iff => _p_utf8Len s
+
+theorem _p_isPrefixOf_append (a b : List Char) : _p_isPrefixOf a (a ++ b) = true := by
+  induction a with
+  | nil => rfl
+  | cons c cs ih => simp [_p_isPrefixOf, ih]
+
+@[grind =, simp] theorem _p_startsWith_append (a b : String) : _p_startsWith (a ++ b) a = true := by
+  simp [_p_startsWith, String.toList_append, _p_isPrefixOf_append]
+
+@[grind =, simp] theorem _p_startsWith_self (a : String) : _p_startsWith a a = true := by
+  have := _p_startsWith_append a \"\"; simpa using this
+
+@[grind =, simp] theorem _p_startsWith_empty (a : String) : _p_startsWith a \"\" = true := by
+  simp [_p_startsWith, _p_isPrefixOf]
+
+@[grind =, simp] theorem _p_endsWith_append (a b : String) : _p_endsWith (a ++ b) b = true := by
+  simp [_p_endsWith, String.toList_append, List.reverse_append, _p_isPrefixOf_append]
+
+@[grind =, simp] theorem _p_endsWith_self (a : String) : _p_endsWith a a = true := by
+  have := _p_endsWith_append \"\" a; simpa using this
+
+@[grind =, simp] theorem _p_endsWith_empty (a : String) : _p_endsWith a \"\" = true := by
+  simp [_p_endsWith, _p_isPrefixOf]
+
+theorem _p_containsList_of_prefix (p s : List Char) : _p_isPrefixOf p s = true → _p_containsList p s = true := by
+  cases p with
+  | nil => intro _; cases s <;> rfl
+  | cons x xs =>
+    cases s with
+    | nil => intro h; cases h
+    | cons y ys => intro h; simp [_p_containsList, h]
+
+theorem _p_containsList_append_left (p a b : List Char) : _p_containsList p b = true → _p_containsList p (a ++ b) = true := by
+  induction a with
+  | nil => intro h; exact h
+  | cons c cs ih =>
+    cases p with
+    | nil => intro _; cases cs <;> rfl
+    | cons x xs => intro h; simp only [_p_containsList, Bool.or_eq_true, List.cons_append]; right; exact ih h
+
+@[grind =, simp] theorem _p_includes_self (a : String) : _p_includes a a = true :=
+  _p_containsList_of_prefix _ _ (by simpa [_p_startsWith] using _p_startsWith_self a)
+
+@[grind =, simp] theorem _p_includes_empty (a : String) : _p_includes a \"\" = true := by
+  unfold _p_includes; cases a.toList <;> rfl
+
+@[grind =, simp] theorem _p_includes_append_left (a b : String) : _p_includes (a ++ b) a = true :=
+  _p_containsList_of_prefix _ _ (by simpa [_p_startsWith] using _p_startsWith_append a b)
+
+@[grind =, simp] theorem _p_includes_append_right (a b : String) : _p_includes (a ++ b) b = true := by
+  unfold _p_includes; rw [String.toList_append]
+  exact _p_containsList_append_left _ _ _ (by simpa [_p_includes] using _p_includes_self b)
+
+theorem _p_includes_of_startsWith (s p : String) : _p_startsWith s p = true → _p_includes s p = true :=
+  _p_containsList_of_prefix _ _
+grind_pattern _p_includes_of_startsWith => _p_startsWith s p
+
+theorem _p_isPrefixOf_len (a b : List Char) : _p_isPrefixOf a b = true → _p_utf16Units a ≤ _p_utf16Units b := by
+  induction a generalizing b with
+  | nil => intro _; simp [_p_utf16Units]
+  | cons x xs ih =>
+    cases b with
+    | nil => intro h; cases h
+    | cons y ys =>
+      simp only [_p_isPrefixOf, Bool.and_eq_true, beq_iff_eq]
+      rintro ⟨rfl, h⟩; have := ih ys h; simp only [_p_utf16Units]; omega
+
+theorem _p_startsWith_len (s pre : String) : _p_startsWith s pre = true → _p_strLen pre ≤ _p_strLen s := by
+  intro h; have := _p_isPrefixOf_len pre.toList s.toList h; unfold _p_strLen; omega
+grind_pattern _p_startsWith_len => _p_startsWith s pre
+
+theorem _p_utf16Units_reverse (a : List Char) : _p_utf16Units a.reverse = _p_utf16Units a := by
+  induction a with
+  | nil => rfl
+  | cons c cs ih => simp [_p_utf16Units, _p_utf16Units_append, ih, Nat.add_comm]
+
+theorem _p_endsWith_len (s suf : String) : _p_endsWith s suf = true → _p_strLen suf ≤ _p_strLen s := by
+  intro h
+  have := _p_isPrefixOf_len suf.toList.reverse s.toList.reverse h
+  rw [_p_utf16Units_reverse, _p_utf16Units_reverse] at this
+  unfold _p_strLen; omega
+grind_pattern _p_endsWith_len => _p_endsWith s suf
+
+theorem _p_isPrefixOf_utf8Len (a b : List Char) : _p_isPrefixOf a b = true → _p_utf8Units a ≤ _p_utf8Units b := by
+  induction a generalizing b with
+  | nil => intro _; simp [_p_utf8Units]
+  | cons x xs ih =>
+    cases b with
+    | nil => intro h; cases h
+    | cons y ys =>
+      simp only [_p_isPrefixOf, Bool.and_eq_true, beq_iff_eq]
+      rintro ⟨rfl, h⟩; have := ih ys h; simp only [_p_utf8Units]; omega
+
+theorem _p_startsWith_utf8Len (s pre : String) : _p_startsWith s pre = true → _p_utf8Len pre ≤ _p_utf8Len s := by
+  intro h; have := _p_isPrefixOf_utf8Len pre.toList s.toList h; unfold _p_utf8Len; omega
+grind_pattern _p_startsWith_utf8Len => _p_startsWith s pre
+
+theorem _p_utf8Units_reverse (a : List Char) : _p_utf8Units a.reverse = _p_utf8Units a := by
+  induction a with
+  | nil => rfl
+  | cons c cs ih => simp [_p_utf8Units, _p_utf8Units_append, ih, Nat.add_comm]
+
+theorem _p_endsWith_utf8Len (s suf : String) : _p_endsWith s suf = true → _p_utf8Len suf ≤ _p_utf8Len s := by
+  intro h
+  have := _p_isPrefixOf_utf8Len suf.toList.reverse s.toList.reverse h
+  rw [_p_utf8Units_reverse, _p_utf8Units_reverse] at this
+  unfold _p_utf8Len; omega
+grind_pattern _p_endsWith_utf8Len => _p_endsWith s suf
+
+theorem _p_startsWith_concat (s t pre : String) : _p_startsWith s pre = true → _p_startsWith (s ++ t) pre = true := by
+  unfold _p_startsWith; rw [String.toList_append]
+  generalize pre.toList = p; generalize s.toList = a; generalize t.toList = b
+  induction p generalizing a with
+  | nil => intro _; rfl
+  | cons x xs ih =>
+    cases a with
+    | nil => intro h; cases h
+    | cons y ys =>
+      simp only [_p_isPrefixOf, Bool.and_eq_true, beq_iff_eq, List.cons_append]
+      rintro ⟨rfl, h⟩; exact ⟨rfl, ih ys h⟩
+grind_pattern _p_startsWith_concat => _p_startsWith (s ++ t) pre
+
+theorem _p_endsWith_concat (s t suf : String) : _p_endsWith t suf = true → _p_endsWith (s ++ t) suf = true := by
+  unfold _p_endsWith; rw [String.toList_append, List.reverse_append]
+  generalize suf.toList.reverse = p; generalize t.toList.reverse = a; generalize s.toList.reverse = b
+  induction p generalizing a with
+  | nil => intro _; rfl
+  | cons x xs ih =>
+    cases a with
+    | nil => intro h; cases h
+    | cons y ys =>
+      simp only [_p_isPrefixOf, Bool.and_eq_true, beq_iff_eq, List.cons_append]
+      rintro ⟨rfl, h⟩; exact ⟨rfl, ih ys h⟩
+grind_pattern _p_endsWith_concat => _p_endsWith (s ++ t) suf";
+
+const KERNEL_LIST_DEFS: &str = "def _p_listLen {α : Type} (xs : List α) : Int := (xs.length : Int)";
+
+const LIST_PRELUDE_EXTRA: &str = "\
+theorem _p_listLen_nonneg {α : Type} (xs : List α) : 0 ≤ _p_listLen xs := Int.natCast_nonneg _
+grind_pattern _p_listLen_nonneg => _p_listLen xs
+
+@[grind =, simp] theorem _p_listLen_nil {α : Type} : _p_listLen ([] : List α) = 0 := rfl
+@[grind =, simp] theorem _p_listLen_cons {α : Type} (x : α) (xs : List α) : _p_listLen (x :: xs) = 1 + _p_listLen xs := by
+  simp [_p_listLen]; omega
+@[grind =, simp] theorem _p_listLen_append {α : Type} (xs ys : List α) : _p_listLen (xs ++ ys) = _p_listLen xs + _p_listLen ys := by
+  simp [_p_listLen]
+@[grind =, simp] theorem _p_listLen_map {α β : Type} (f : α → β) (xs : List α) : _p_listLen (xs.map f) = _p_listLen xs := by
+  simp [_p_listLen]
+@[grind =, simp] theorem _p_listLen_reverse {α : Type} (xs : List α) : _p_listLen xs.reverse = _p_listLen xs := by
+  simp [_p_listLen]
+
+theorem _p_listLen_filter_le {α : Type} (p : α → Bool) (xs : List α) : _p_listLen (xs.filter p) ≤ _p_listLen xs := by
+  unfold _p_listLen
+  induction xs with
+  | nil => simp
+  | cons h t ih =>
+    simp only [List.filter_cons]
+    split <;> simp <;> omega
+grind_pattern _p_listLen_filter_le => _p_listLen (xs.filter p)
+
+theorem _p_listLen_zero_iff {α : Type} (xs : List α) : _p_listLen xs = 0 ↔ xs = [] := by
+  cases xs with
+  | nil => simp [_p_listLen]
+  | cons h t => simp [_p_listLen]; omega
+grind_pattern _p_listLen_zero_iff => _p_listLen xs
+
+theorem _p_listLen_tail {α : Type} (xs : List α) : _p_listLen xs ≠ 0 → _p_listLen xs.tail = _p_listLen xs - 1 := by
+  cases xs with
+  | nil => intro h; exact absurd rfl h
+  | cons h t => intro _; simp [_p_listLen]
+grind_pattern _p_listLen_tail => _p_listLen xs.tail";
+
+fn uses_string_prelude(s: &str) -> bool {
+    s.contains("_p_strLen")
+        || s.contains("_p_utf8Len")
+        || s.contains("_p_startsWith")
+        || s.contains("_p_endsWith")
+        || s.contains("_p_includes")
+}
+
+fn uses_list_prelude(s: &str) -> bool {
+    s.contains("_p_listLen")
+}
+
+const FORBIDDEN_SCRIPT_KEYWORDS: &[&str] = &[
+    "axiom",
+    "theorem",
+    "lemma",
+    "example",
+    "def",
+    "abbrev",
+    "opaque",
+    "constant",
+    "inductive",
+    "coinductive",
+    "structure",
+    "class",
+    "instance",
+    "import",
+    "namespace",
+    "section",
+    "universe",
+    "variable",
+    "attribute",
+    "macro",
+    "macro_rules",
+    "syntax",
+    "elab",
+    "elab_rules",
+    "notation",
+    "infix",
+    "infixl",
+    "infixr",
+    "prefix",
+    "postfix",
+    "declare_syntax_cat",
+    "initialize",
+    "builtin_initialize",
+];
+
+fn is_ident_start(c: char) -> bool {
+    c.is_alphabetic() || c == '_'
+}
+
+fn is_ident_cont(c: char) -> bool {
+    c.is_alphanumeric()
+        || matches!(c, '_' | '\'' | '?' | '!')
+        || ('\u{2070}'..='\u{209f}').contains(&c)
+}
+
+/// Validates a user-authored Lean tactic script so it cannot escape the theorem's tactic block.
+pub fn script_problem(script: &str) -> Option<String> {
+    let chars: Vec<char> = script.chars().collect();
+    let n = chars.len();
+    let mut stack: Vec<char> = Vec::new();
+    let mut tokens = 0usize;
+    let mut after_dot = false;
+    let mut i = 0;
+
+    while i < n {
+        let ch = chars[i];
+        if ch.is_ascii_whitespace() {
+            after_dot = false;
+            i += 1;
+            continue;
+        }
+        if ch == '-' && i + 1 < n && chars[i + 1] == '-' {
+            after_dot = false;
+            i += 2;
+            while i < n && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if ch == '/' && i + 1 < n && chars[i + 1] == '-' {
+            after_dot = false;
+            let mut depth = 1usize;
+            i += 2;
+            while i < n && depth > 0 {
+                if chars[i] == '/' && i + 1 < n && chars[i + 1] == '-' {
+                    depth += 1;
+                    i += 2;
+                } else if chars[i] == '-' && i + 1 < n && chars[i + 1] == '/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            if depth > 0 {
+                return Some("unterminated block comment in the proof script".into());
+            }
+            continue;
+        }
+        if ch == 'r' {
+            let mut j = i + 1;
+            while j < n && chars[j] == '#' {
+                j += 1;
+            }
+            if j < n && chars[j] == '"' {
+                let hashes = j - (i + 1);
+                let mut k = j + 1;
+                let mut closed = false;
+                while k < n {
+                    if chars[k] == '"' {
+                        let mut h = 0;
+                        while h < hashes && k + 1 + h < n && chars[k + 1 + h] == '#' {
+                            h += 1;
+                        }
+                        if h == hashes {
+                            i = k + 1 + hashes;
+                            closed = true;
+                            break;
+                        }
+                    }
+                    k += 1;
+                }
+                if !closed {
+                    return Some("unterminated string literal in the proof script".into());
+                }
+                tokens += 1;
+                after_dot = false;
+                continue;
+            }
+        }
+        if ch == '"' {
+            i += 1;
+            let mut closed = false;
+            while i < n {
+                if chars[i] == '\\' {
+                    if i + 1 >= n {
+                        return Some("unterminated string literal in the proof script".into());
+                    }
+                    i += 2;
+                    continue;
+                }
+                if chars[i] == '"' {
+                    closed = true;
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                return Some("unterminated string literal in the proof script".into());
+            }
+            tokens += 1;
+            after_dot = false;
+            continue;
+        }
+        if ch == '\'' {
+            i += 1;
+            if i >= n || chars[i] == '\n' || chars[i] == '\'' {
+                return Some("unterminated character literal in the proof script".into());
+            }
+            if chars[i] == '\\' {
+                i += 1;
+                if i >= n {
+                    return Some("unterminated character literal in the proof script".into());
+                }
+                if chars[i] == 'x' {
+                    if i + 3 >= n
+                        || !chars[i + 1..i + 3].iter().all(|c| c.is_ascii_hexdigit())
+                        || chars[i + 3] != '\''
+                    {
+                        return Some("unterminated character literal in the proof script".into());
+                    }
+                    i += 4;
+                } else if chars[i] == 'u' {
+                    if i + 5 >= n
+                        || !chars[i + 1..i + 5].iter().all(|c| c.is_ascii_hexdigit())
+                        || chars[i + 5] != '\''
+                    {
+                        return Some("unterminated character literal in the proof script".into());
+                    }
+                    i += 6;
+                } else {
+                    i += 1;
+                    if i >= n || chars[i] != '\'' {
+                        return Some("unterminated character literal in the proof script".into());
+                    }
+                    i += 1;
+                }
+            } else {
+                i += 1;
+                if i >= n || chars[i] != '\'' {
+                    return Some("unterminated character literal in the proof script".into());
+                }
+                i += 1;
+            }
+            tokens += 1;
+            after_dot = false;
+            continue;
+        }
+        if ch == '«' {
+            let mut k = i + 1;
+            while k < n && chars[k] != '»' {
+                k += 1;
+            }
+            if k >= n {
+                return Some("unterminated «quoted name» in the proof script".into());
+            }
+            i = k + 1;
+            tokens += 1;
+            after_dot = false;
+            continue;
+        }
+        if ch == '»' {
+            return Some("unexpected `»` in the proof script".into());
+        }
+        if ch == '#' && i + 1 < n && is_ident_start(chars[i + 1]) {
+            return Some("a proof script may not contain Lean commands".into());
+        }
+        if matches!(ch, '(' | '[' | '{' | '⟨') {
+            stack.push(ch);
+            i += 1;
+            tokens += 1;
+            after_dot = false;
+            continue;
+        }
+        if matches!(ch, ')' | ']' | '}' | '⟩') {
+            let want = match ch {
+                ')' => '(',
+                ']' => '[',
+                '}' => '{',
+                '⟩' => '⟨',
+                _ => unreachable!(),
+            };
+            if stack.last().copied() != Some(want) {
+                return Some(if ch == ')' || stack.last() == Some(&'(') {
+                    "the parentheses in the proof script do not balance".into()
+                } else {
+                    "the delimiters in the proof script do not balance".into()
+                });
+            }
+            stack.pop();
+            i += 1;
+            tokens += 1;
+            after_dot = false;
+            continue;
+        }
+        if is_ident_start(ch) {
+            let start = i;
+            i += 1;
+            while i < n && is_ident_cont(chars[i]) {
+                i += 1;
+            }
+            let word: String = chars[start..i].iter().collect();
+            if word.ends_with('!') && i < n && chars[i] == '"' {
+                return Some("interpolated strings are not allowed in proof scripts".into());
+            }
+            if !after_dot && FORBIDDEN_SCRIPT_KEYWORDS.contains(&word.as_str()) {
+                return Some(format!("a proof script may not contain `{word}`"));
+            }
+            tokens += 1;
+            after_dot = false;
+            continue;
+        }
+        after_dot = ch == '.';
+        i += 1;
+        tokens += 1;
+    }
+
+    if !stack.is_empty() {
+        return Some(if stack.contains(&'(') {
+            "the parentheses in the proof script do not balance".into()
+        } else {
+            "the delimiters in the proof script do not balance".into()
+        });
+    }
+    if tokens == 0 {
+        return Some("the proof script is empty".into());
+    }
+    None
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProofKind {
+    Finite,
+    Automatic,
+    Authored,
+}
+
+pub fn proof_kind(statement: &str) -> ProofKind {
+    if statement.ends_with(&format!(" := by {FINITE_TACTIC}")) {
+        return ProofKind::Finite;
+    }
+    if statement.ends_with(&format!(" := by {DEFAULT_TACTIC}"))
+        || statement.ends_with(&format!(" := by {FALLBACK_TACTIC}"))
+    {
+        ProofKind::Automatic
+    } else {
+        ProofKind::Authored
+    }
+}
+
+pub fn with_fallback(statement: &str) -> String {
+    let prefix = statement
+        .strip_suffix(DEFAULT_TACTIC)
+        .unwrap_or(statement);
+    format!("{prefix}{FALLBACK_TACTIC}")
+}
+
+#[derive(Debug, Clone)]
+pub struct TooLarge(pub String);
+
+impl fmt::Display for TooLarge {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for TooLarge {}
+
+fn lean_type(ty: Ty) -> &'static str {
+    match ty {
+        Ty::Bool => "Bool",
+        Ty::Int => "Int",
+        Ty::Str => "String",
+        Ty::ListBool => "List Bool",
+        Ty::ListInt => "List Int",
+        Ty::ListStr => "List String",
+    }
+}
+
+fn lean_string(text: &str) -> String {
+    let mut out = String::from('"');
+    for ch in text.chars() {
+        let code = ch as u32;
+        if ch == '"' || ch == '\\' {
+            out.push('\\');
+            out.push(ch);
+        } else if (0x20..0x7f).contains(&code) {
+            out.push(ch);
+        } else if code < 0x10000 {
+            out.push_str(&format!("\\u{code:04x}"));
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn lean_scalar(value: &Scalar) -> String {
+    match value {
+        Scalar::List(items) => {
+            let inner: Vec<String> = items.iter().map(lean_scalar).collect();
+            format!("[{}]", inner.join(", "))
+        }
+        Scalar::Bool(b) => b.to_string(),
+        Scalar::Int(n) => format!("({n} : Int)"),
+        Scalar::Str(s) => lean_string(s),
+    }
+}
+
+fn print_op(node: &ExprNode, args: &[String]) -> String {
+    let ExprNode::Op {
+        ty,
+        op,
+        args: raw_args,
+        param,
+        acc,
+        fn_name,
+    } = node
+    else {
+        unreachable!()
+    };
+    let a = args.first().map(String::as_str).unwrap_or("");
+    let b = args.get(1).map(String::as_str).unwrap_or("");
+    let c = args.get(2).map(String::as_str).unwrap_or("");
+
+    match op {
+        Op::Not => format!("(!{a})"),
+        Op::And => format!("({a} && {b})"),
+        Op::Or => format!("({a} || {b})"),
+        Op::Eq => format!("({a} == {b})"),
+        Op::Lt => format!("(decide ({a} < {b}))"),
+        Op::Le => format!("(decide ({a} ≤ {b}))"),
+        Op::Add => format!("({a} + {b})"),
+        Op::Sub => format!("({a} - {b})"),
+        Op::Mul => format!("({a} * {b})"),
+        Op::Neg => format!("(-{a})"),
+        Op::Concat => format!("({a} ++ {b})"),
+        Op::Str => format!("(toString {a})"),
+        Op::Strlen => format!("(_p_strLen {a})"),
+        Op::StrlenUtf8 => format!("(_p_utf8Len {a})"),
+        Op::StartsWith => format!("(_p_startsWith {a} {b})"),
+        Op::EndsWith => format!("(_p_endsWith {a} {b})"),
+        Op::Includes => format!("(_p_includes {a} {b})"),
+        Op::Ite => format!("(if {a} then {b} else {c})"),
+        Op::ListLit => {
+            if args.is_empty() {
+                format!("([] : {})", lean_type(*ty))
+            } else {
+                format!("[{}]", args.join(", "))
+            }
+        }
+        Op::ListLen => format!("(_p_listLen {a})"),
+        Op::ListConcat => format!("({a} ++ {b})"),
+        Op::ListReverse => format!("({a}.reverse)"),
+        Op::ListElem => format!("({a}.contains {b})"),
+        Op::ListHead => {
+            let default = match ty {
+                Ty::Bool => "false",
+                Ty::Int => "(0 : Int)",
+                _ => "\"\"",
+            };
+            format!("({a}.headD {default})")
+        }
+        Op::ListTail => format!("({a}.tail)"),
+        Op::ListMap => format!("({a}.map fun {} => {b})", param.as_deref().unwrap()),
+        Op::ListFilter => format!("({a}.filter fun {} => {b})", param.as_deref().unwrap()),
+        Op::ListAny => format!("({a}.any fun {} => {b})", param.as_deref().unwrap()),
+        Op::ListAll => format!("({a}.all fun {} => {b})", param.as_deref().unwrap()),
+        Op::ListFold => format!(
+            "({a}.foldl (fun {} {} => {c}) {b})",
+            acc.as_deref().unwrap(),
+            param.as_deref().unwrap()
+        ),
+        Op::Call => {
+            let name = fn_name.as_deref().unwrap();
+            if args.is_empty() {
+                format!("({name})")
+            } else {
+                format!("({name} {})", args.join(" "))
+            }
+        }
+        Op::Fdiv => {
+            if let Some(Scalar::Int(d)) = raw_args[1].as_lit() {
+                if d.is_positive() {
+                    return format!("({a} / {d})");
+                }
+                if d.is_negative() {
+                    return format!("((-{a}) / {})", -d);
+                }
+            }
+            format!("(Int.fdiv {a} {b})")
+        }
+        Op::Div | Op::Mod => {
+            let sym = if *op == Op::Div { "/" } else { "%" };
+            if let Some(Scalar::Int(d)) = raw_args[1].as_lit()
+                && !d.is_zero()
+            {
+                let mag = if d.is_negative() { -d } else { d.clone() };
+                let flip = *op == Op::Div && d.is_negative();
+                let body = format!(
+                    "(if (0 : Int) ≤ {a} then {a} {sym} {mag} else -((-{a}) {sym} {mag}))"
+                );
+                return if flip { format!("(-{body})") } else { body };
+            }
+            let fn_op = if *op == Op::Div { "tdiv" } else { "tmod" };
+            format!("(Int.{fn_op} {a} {b})")
+        }
+    }
+}
+
+fn body_idx_of(node: &ExprNode) -> Option<usize> {
+    if let ExprNode::Op { op, param: Some(_), .. } = node {
+        Some(if *op == Op::ListFold { 2 } else { 1 })
+    } else {
+        None
+    }
+}
+
+pub fn print_expr(root: &Expr) -> Result<String, TooLarge> {
+    let mut visited: HashSet<usize> = HashSet::new();
+    let mut postorder: Vec<Expr> = Vec::new();
+    let mut stack: Vec<(Expr, bool)> = vec![(root.clone(), false)];
+
+    while let Some((e, expanded)) = stack.pop() {
+        if expanded {
+            postorder.push(e);
+            continue;
+        }
+        let addr = std::sync::Arc::as_ptr(&e) as usize;
+        if !visited.insert(addr) {
+            continue;
+        }
+        if visited.len() > MAX_TERM_SIZE {
+            return Err(TooLarge("the translated expression is too large to check".into()));
+        }
+        stack.push((e.clone(), true));
+        if let ExprNode::Op { args, .. } = e.as_ref() {
+            let skip = body_idx_of(e.as_ref());
+            for (i, arg) in args.iter().enumerate().rev() {
+                if Some(i) != skip {
+                    stack.push((arg.clone(), false));
+                }
+            }
+        }
+    }
+
+    let mut intern: HashMap<String, usize> = HashMap::new();
+    let mut id_of: HashMap<usize, usize> = HashMap::new();
+    let mut node_of: Vec<Expr> = Vec::new();
+    let mut lambda_printed: HashMap<usize, String> = HashMap::new();
+
+    for e in &postorder {
+        let addr = std::sync::Arc::as_ptr(e) as usize;
+        let key = match e.as_ref() {
+            ExprNode::Var { ty, name } => format!("v:{ty:?}:{name}"),
+            ExprNode::Lit { ty, value } => format!("l:{ty:?}:{value:?}"),
+            ExprNode::Op {
+                ty,
+                op,
+                args,
+                param,
+                acc,
+                fn_name,
+            } => {
+                if let Some(skip) = body_idx_of(e.as_ref()) {
+                    let body_str = print_expr(&args[skip])?;
+                    let arg_ids: Vec<String> = args
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, a)| {
+                            if idx == skip {
+                                format!("B:{body_str}")
+                            } else {
+                                id_of[&(std::sync::Arc::as_ptr(a) as usize)].to_string()
+                            }
+                        })
+                        .collect();
+                    lambda_printed.insert(addr, body_str);
+                    format!(
+                        "o:{op:?}:{}:{}:{}",
+                        param.as_deref().unwrap_or(""),
+                        acc.as_deref().unwrap_or(""),
+                        arg_ids.join(",")
+                    )
+                } else {
+                    let arg_ids: Vec<String> = args
+                        .iter()
+                        .map(|a| id_of[&(std::sync::Arc::as_ptr(a) as usize)].to_string())
+                        .collect();
+                    format!(
+                        "o:{op:?}:{}:{ty:?}:{}",
+                        fn_name.as_deref().unwrap_or(""),
+                        arg_ids.join(",")
+                    )
+                }
+            }
+        };
+
+        let id = if let Some(&existing) = intern.get(&key) {
+            existing
+        } else {
+            let next = node_of.len();
+            intern.insert(key, next);
+            node_of.push(e.clone());
+            next
+        };
+        id_of.insert(addr, id);
+    }
+
+    let root_id = id_of[&(std::sync::Arc::as_ptr(root) as usize)];
+    let mut refs = vec![0i32; node_of.len()];
+    for e in &node_of {
+        if let ExprNode::Op { op, args, .. } = e.as_ref() {
+            let skip = body_idx_of(e.as_ref());
+            for (idx, arg) in args.iter().enumerate() {
+                if Some(idx) != skip {
+                    refs[id_of[&(std::sync::Arc::as_ptr(arg) as usize)]] += 1;
+                }
+            }
+            if matches!(op, Op::Div | Op::Mod)
+                && matches!(args[1].as_lit(), Some(Scalar::Int(d)) if !d.is_zero())
+                && matches!(args[0].as_ref(), ExprNode::Op { .. })
+            {
+                refs[id_of[&(std::sync::Arc::as_ptr(&args[0]) as usize)]] += 2;
+            }
+        }
+    }
+
+    let mut has_call = vec![false; node_of.len()];
+    for (id, e) in node_of.iter().enumerate() {
+        if let ExprNode::Op { op, args, .. } = e.as_ref() {
+            let skip = body_idx_of(e.as_ref());
+            has_call[id] = *op == Op::Call
+                || args.iter().enumerate().any(|(idx, arg)| {
+                    Some(idx) != skip && has_call[id_of[&(std::sync::Arc::as_ptr(arg) as usize)]]
+                });
+        }
+    }
+
+    let mut lets: Vec<String> = Vec::new();
+    let mut printed = vec![String::new(); node_of.len()];
+    let mut total_chars = 0usize;
+
+    for (id, e) in node_of.iter().enumerate() {
+        match e.as_ref() {
+            ExprNode::Var { name, .. } => {
+                printed[id] = name.clone();
+            }
+            ExprNode::Lit { value, .. } => {
+                printed[id] = lean_scalar(value);
+            }
+            ExprNode::Op { args, .. } => {
+                let skip = body_idx_of(e.as_ref());
+                let addr = std::sync::Arc::as_ptr(e) as usize;
+                let arg_strs: Vec<String> = args
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, arg)| {
+                        if Some(idx) == skip {
+                            lambda_printed[&addr].clone()
+                        } else {
+                            printed[id_of[&(std::sync::Arc::as_ptr(arg) as usize)]].clone()
+                        }
+                    })
+                    .collect();
+                let text = print_op(e.as_ref(), &arg_strs);
+                // Never hoist expressions containing recursive `Op::Call` above `if` guards!
+                if !has_call[id] && refs[id] >= 2 && text.len() >= CSE_MIN_LENGTH && id != root_id {
+                    let name = format!("_v{}", lets.len());
+                    let binding = format!("let {name} := {text}");
+                    total_chars += binding.len() + 2;
+                    if total_chars > MAX_TERM_TEXT {
+                        return Err(TooLarge(
+                            "the translated expression is too large to check".into(),
+                        ));
+                    }
+                    lets.push(binding);
+                    printed[id] = name;
+                } else {
+                    if text.len() > MAX_TERM_TEXT {
+                        return Err(TooLarge(
+                            "the translated expression is too large to check".into(),
+                        ));
+                    }
+                    printed[id] = text;
+                }
+            }
+        }
+    }
+
+    let body = &printed[root_id];
+    let full = if lets.is_empty() {
+        body.clone()
+    } else {
+        format!("({}; {body})", lets.join("; "))
+    };
+    if full.len() > MAX_TERM_TEXT {
+        return Err(TooLarge(
+            "the translated expression is too large to check".into(),
+        ));
+    }
+    Ok(full)
+}
+
+pub fn print_def(def: &FnDef) -> Result<String, TooLarge> {
+    let params = def
+        .params
+        .iter()
+        .map(|p| format!("({} : {})", p.name, lean_type(p.ty)))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let body = print_expr(&def.body)?;
+    let list_step = def
+        .params
+        .iter()
+        .find(|p| p.ty.is_list())
+        .map(|p| format!(" | (cases {} <;> simp_all [_p_listLen] <;> omega)", p.name))
+        .unwrap_or_default();
+    Ok(format!(
+        "def {} {params} : {} :=\n  {body}\ntermination_by {}\ndecreasing_by\n  all_goals (first | (simp_all [_p_listLen]; omega){list_step})",
+        def.name,
+        lean_type(def.ret_ty),
+        def.measure
+    ))
+}
+
+fn longest_string(body: &Expr, inputs: &[Binder]) -> usize {
+    let given: HashMap<String, usize> = inputs
+        .iter()
+        .map(|input| {
+            let max = input
+                .domain
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .filter_map(|v| v.as_str().map(|s| s.chars().count()))
+                .max()
+                .unwrap_or(0);
+            (input.name.clone(), max)
+        })
+        .collect();
+    let mut memo: HashMap<usize, usize> = HashMap::new();
+    let mut visited: HashSet<usize> = HashSet::new();
+    let mut postorder: Vec<Expr> = Vec::new();
+    let mut stack: Vec<(Expr, bool)> = vec![(body.clone(), false)];
+    while let Some((e, expanded)) = stack.pop() {
+        if !matches!(e.as_ref(), ExprNode::Op { .. }) {
+            continue;
+        }
+        if expanded {
+            postorder.push(e);
+            continue;
+        }
+        let addr = std::sync::Arc::as_ptr(&e) as usize;
+        if !visited.insert(addr) {
+            continue;
+        }
+        stack.push((e.clone(), true));
+        if let ExprNode::Op { args, .. } = e.as_ref() {
+            for arg in args.iter().rev() {
+                stack.push((arg.clone(), false));
+            }
+        }
+    }
+
+    let mut longest = 0usize;
+    let length_of = |e: &Expr, memo: &HashMap<usize, usize>, longest: &mut usize| -> usize {
+        match e.as_ref() {
+            ExprNode::Var { name, .. } => *given.get(name).unwrap_or(&0),
+            ExprNode::Lit { value, .. } => {
+                let own = value.as_str().map(|s| s.chars().count()).unwrap_or(0);
+                if own > *longest {
+                    *longest = own;
+                }
+                own
+            }
+            ExprNode::Op { .. } => *memo.get(&(std::sync::Arc::as_ptr(e) as usize)).unwrap_or(&0),
+        }
+    };
+
+    for e in &postorder {
+        if let ExprNode::Op { ty, op, args, .. } = e.as_ref() {
+            let parts: Vec<usize> = args
+                .iter()
+                .map(|a| length_of(a, &memo, &mut longest))
+                .collect();
+            let own = if *ty != Ty::Str {
+                0
+            } else {
+                match op {
+                    Op::Concat => parts[0] + parts[1],
+                    Op::Ite => parts[1].max(parts[2]),
+                    _ => INTEGER_TEXT,
+                }
+            };
+            memo.insert(std::sync::Arc::as_ptr(e) as usize, own);
+            if own > longest {
+                longest = own;
+            }
+        }
+    }
+    length_of(body, &memo, &mut longest);
+    longest
+}
+
+pub fn implication(guard: Expr, claim: Expr) -> Expr {
+    ir::or(ir::not(guard), claim)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Check {
+    pub statement: String,
+    pub cases: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub defs: Option<String>,
+}
+
+fn consecutive(binder: &Binder) -> Option<(BigInt, BigInt)> {
+    let values = binder.domain.as_ref()?;
+    if binder.ty != Ty::Int || values.len() < 3 {
+        return None;
+    }
+    let mut ints: Vec<BigInt> = values
+        .iter()
+        .map(|v| v.as_int().cloned())
+        .collect::<Option<Vec<_>>>()?;
+    ints.sort();
+    for pair in ints.windows(2) {
+        if &pair[0] + 1 != pair[1] {
+            return None;
+        }
+    }
+    Some((ints.first()?.clone(), ints.last()?.clone()))
+}
+
+fn collect_non_linear(root: &Expr) -> (Vec<(Expr, Expr)>, Vec<(Expr, Expr)>, Vec<Expr>) {
+    let mut visited = HashSet::new();
+    let mut divs = Vec::new();
+    let mut muls = Vec::new();
+    let mut strs = Vec::new();
+    let mut stack = vec![root.clone()];
+    while let Some(e) = stack.pop() {
+        let addr = std::sync::Arc::as_ptr(&e) as usize;
+        let ExprNode::Op { op, args, .. } = e.as_ref() else {
+            continue;
+        };
+        if !visited.insert(addr) {
+            continue;
+        }
+        match op {
+            Op::Div | Op::Mod | Op::Fdiv if args[1].as_lit().is_none() => {
+                divs.push((args[0].clone(), args[1].clone()));
+            }
+            Op::Mul if args[0].as_lit().is_none() && args[1].as_lit().is_none() => {
+                muls.push((args[0].clone(), args[1].clone()));
+            }
+            Op::Str if args[0].as_lit().is_none() => {
+                strs.push(args[0].clone());
+            }
+            _ => {}
+        }
+        for arg in args {
+            stack.push(arg.clone());
+        }
+    }
+    (divs, muls, strs)
+}
+
+fn non_linear_vars(root: &Expr) -> HashSet<String> {
+    let (divs, muls, strs) = collect_non_linear(root);
+    let mut roots: Vec<Expr> = Vec::new();
+    for (_, b) in divs {
+        roots.push(b);
+    }
+    for (a, b) in muls {
+        roots.push(a);
+        roots.push(b);
+    }
+    roots.extend(strs);
+    let mut bad = HashSet::new();
+    let mut marked = HashSet::new();
+    while let Some(e) = roots.pop() {
+        match e.as_ref() {
+            ExprNode::Var { name, .. } => {
+                bad.insert(name.clone());
+            }
+            ExprNode::Op { args, .. } => {
+                let addr = std::sync::Arc::as_ptr(&e) as usize;
+                if marked.insert(addr) {
+                    for arg in args {
+                        roots.push(arg.clone());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    bad
+}
+
+pub fn describe_non_linear_ops(
+    guard: &Expr,
+    claim: &Expr,
+    binders: &[Binder],
+) -> Option<String> {
+    let labels: HashMap<&str, &str> = binders
+        .iter()
+        .map(|b| (b.name.as_str(), b.label.as_str()))
+        .collect();
+    fn desc(e: &Expr, labels: &HashMap<&str, &str>, depth: usize) -> String {
+        match e.as_ref() {
+            ExprNode::Var { name, .. } => labels
+                .get(name.as_str())
+                .copied()
+                .unwrap_or(name.as_str())
+                .to_string(),
+            ExprNode::Lit { value, .. } => ir::show_scalar(value, true),
+            ExprNode::Op { op, args, .. } => {
+                if depth >= 2 {
+                    return "…".into();
+                }
+                let s = |x: &Expr| desc(x, labels, depth + 1);
+                match op {
+                    Op::Add => format!("({} + {})", s(&args[0]), s(&args[1])),
+                    Op::Sub => format!("({} - {})", s(&args[0]), s(&args[1])),
+                    Op::Mul => format!("({} * {})", s(&args[0]), s(&args[1])),
+                    Op::Neg => format!("(-{})", s(&args[0])),
+                    Op::Div | Op::Fdiv => format!("({} / {})", s(&args[0]), s(&args[1])),
+                    Op::Mod => format!("({} % {})", s(&args[0]), s(&args[1])),
+                    _ => "…".into(),
+                }
+            }
+        }
+    }
+    let imp = implication(guard.clone(), claim.clone());
+    let (divs, muls, strs) = collect_non_linear(&imp);
+    let mut notes = BTreeSet::new();
+    for (_, d) in divs {
+        notes.insert(format!(
+            "division/remainder by unknown `{}`",
+            desc(&d, &labels, 0)
+        ));
+    }
+    for (a, b) in muls {
+        notes.insert(format!(
+            "product of unknowns `{} * {}`",
+            desc(&a, &labels, 0),
+            desc(&b, &labels, 0)
+        ));
+    }
+    for a in strs {
+        notes.insert(format!(
+            "converting unknown `{}` to text",
+            desc(&a, &labels, 0)
+        ));
+    }
+    if notes.is_empty() {
+        None
+    } else {
+        Some(notes.into_iter().take(3).collect::<Vec<_>>().join(", "))
+    }
+}
+
+pub fn with_non_linear(statement: &str, guard: &Expr, claim: &Expr) -> Option<String> {
+    let suffix = format!(" := by {DEFAULT_TACTIC}");
+    if !statement.ends_with(&suffix) {
+        return None;
+    }
+    let mut bound = HashSet::new();
+    for part in statement.split(" : ").next().unwrap_or("").split('(').skip(1) {
+        if let Some(inner) = part.split(')').next()
+            && let Some((name, ty)) = inner.split_once(" : ")
+            && ty.trim() == "Int"
+        {
+            bound.insert(name.trim().to_string());
+        }
+    }
+    if bound.is_empty() {
+        return None;
+    }
+
+    let imp = implication(guard.clone(), claim.clone());
+    let (divs, muls, _) = collect_non_linear(&imp);
+    let printable = |e: &Expr| -> Option<String> {
+        for v in ir::free_variables(e) {
+            if !bound.contains(&v) {
+                return None;
+            }
+        }
+        let s = print_expr(e).ok()?;
+        (s.len() <= 40 && !s.contains("let ")).then_some(s)
+    };
+
+    let mut div_pairs = Vec::new();
+    let mut seen_div = HashSet::new();
+    for (a, d) in divs {
+        if let (Some(sa), Some(sd)) = (printable(&a), printable(&d))
+            && seen_div.insert((sa.clone(), sd.clone()))
+        {
+            div_pairs.push((sa, sd));
+            if div_pairs.len() >= 2 {
+                break;
+            }
+        }
+    }
+
+    let mut mul_pairs = Vec::new();
+    let mut seen_mul = HashSet::new();
+    for (a, b) in muls {
+        if let (Some(sa), Some(sb)) = (printable(&a), printable(&b))
+            && seen_mul.insert((sa.clone(), sb.clone()))
+        {
+            mul_pairs.push((sa, sb));
+            if mul_pairs.len() >= 3 {
+                break;
+            }
+        }
+    }
+
+    if div_pairs.is_empty() && mul_pairs.is_empty() {
+        return None;
+    }
+
+    let mut branches = Vec::new();
+    branches.push(
+        "(intros; simp_all [Int.mul_tdiv_add_tmod, Int.mul_ediv_add_emod, Int.mul_fdiv_add_fmod, Int.mul_tdiv_cancel_left, Int.mul_comm]; (first | done | omega | grind))".to_string()
+    );
+
+    if !mul_pairs.is_empty() {
+        let mut steps = vec!["intros".to_string(), "simp_all".to_string()];
+        for (idx, (a, b)) in mul_pairs.iter().enumerate() {
+            if a == b {
+                steps.push(format!("(have _sq{idx} : ({a}) < 0 ∨ 0 ≤ ({a}) := by omega)"));
+                steps.push(format!("rcases _sq{idx} with _ | _"));
+                steps.push(format!(
+                    "all_goals ((try have _mp{idx} := Int.mul_pos_of_neg_of_neg (a := {a}) (b := {a}) (by omega) (by omega)); (try have _mn{idx} := Int.mul_nonneg (a := {a}) (b := {a}) (by omega) (by omega)))"
+                ));
+            } else {
+                steps.push(format!(
+                    "(try have _mp{idx} := Int.mul_pos (a := {a}) (b := {b}) (by omega) (by omega))"
+                ));
+                steps.push(format!(
+                    "(try have _mn{idx} := Int.mul_nonneg (a := {a}) (b := {b}) (by omega) (by omega))"
+                ));
+                steps.push(format!(
+                    "(try have _mnn{idx} := Int.mul_pos_of_neg_of_neg (a := {a}) (b := {b}) (by omega) (by omega))"
+                ));
+                steps.push(format!(
+                    "(try have _mpn{idx} := Int.mul_neg_of_pos_of_neg (a := {a}) (b := {b}) (by omega) (by omega))"
+                ));
+                steps.push(format!(
+                    "(try have _mnp{idx} := Int.mul_neg_of_neg_of_pos (a := {a}) (b := {b}) (by omega) (by omega))"
+                ));
+            }
+        }
+        steps.push(
+            "all_goals (first | assumption | omega | grind | (apply Int.mul_le_mul_of_nonneg_left <;> omega) | (apply Int.mul_le_mul_of_nonneg_right <;> omega) | (apply Int.mul_lt_mul_of_pos_left <;> omega) | (apply Int.mul_lt_mul_of_pos_right <;> omega))".to_string()
+        );
+        branches.push(format!("({})", steps.join("; ")));
+    }
+
+    if let Some((a, d)) = div_pairs.first() {
+        let div_tactic = [
+            "intros".to_string(),
+            "simp_all".to_string(),
+            format!("(have _sd : ({d}) < 0 ∨ ({d}) = 0 ∨ 0 < ({d}) := by omega)"),
+            "rcases _sd with _ | _ | _".to_string(),
+            format!("all_goals ((try omega); (try ((have _sa : ({a}) < 0 ∨ 0 ≤ ({a}) := by omega); rcases _sa with _ | _)))"),
+            format!(
+                "all_goals ((try have _d0 := Int.tdiv_nonneg (a := {a}) (b := {d}) (by omega) (by omega)); (try have _d1 := Int.tdiv_nonneg (a := -({a})) (b := {d}) (by omega) (by omega)); (try have _d2 := Int.tdiv_nonneg (a := {a}) (b := -({d})) (by omega) (by omega)); (try have _d3 := Int.tdiv_nonneg (a := -({a})) (b := -({d})) (by omega) (by omega)); (try have _m0 := Int.tmod_nonneg ({d}) (a := {a}) (by omega)); (try have _m1 := Int.tmod_nonneg ({d}) (a := -({a})) (by omega)); (try have _m2 := Int.tmod_nonneg (-({d})) (a := {a}) (by omega)); (try have _m3 := Int.tmod_nonneg (-({d})) (a := -({a})) (by omega)); (try have _l0 := Int.tmod_lt_of_pos ({a}) (b := {d}) (by omega)); (try have _l1 := Int.tmod_lt_of_pos (-({a})) (b := {d}) (by omega)); (try have _l2 := Int.tmod_lt_of_pos ({a}) (b := -({d})) (by omega)); (try have _l3 := Int.tmod_lt_of_pos (-({a})) (b := -({d})) (by omega)); (try have _s0 := Int.tdiv_le_self ({d}) (a := {a}) (by omega)); (try have _e0 := Int.ediv_nonneg (a := {a}) (b := {d}) (by omega) (by omega)); (try have _e1 := Int.emod_nonneg ({a}) (b := {d}) (by omega)); (try have _e2 := Int.emod_lt_of_pos ({a}) (b := {d}) (by omega)); simp_all [Int.neg_tdiv, Int.tdiv_neg, Int.neg_tmod, Int.tmod_neg, Int.tdiv_eq_ediv_of_nonneg, Int.tmod_eq_emod_of_nonneg, Int.fdiv_eq_ediv_of_nonneg, Int.mul_tdiv_add_tmod, Int.mul_ediv_add_emod, Int.mul_fdiv_add_fmod, Int.mul_comm]; (first | done | assumption | omega | grind))"
+            ),
+        ]
+        .join("; ");
+        branches.push(format!("({div_tactic})"));
+    }
+
+    let prefix = &statement[..statement.len() - DEFAULT_TACTIC.len()];
+    Some(format!("{prefix}(first | {})", branches.join(" | ")))
+}
+
+fn used_defs(root: &Expr, defs: &[FnDef]) -> Result<Option<String>, TooLarge> {
+    if defs.is_empty() {
+        return Ok(None);
+    }
+    fn direct_calls(e: &Expr) -> BTreeSet<String> {
+        let mut names = BTreeSet::new();
+        let mut seen = HashSet::new();
+        let mut stack = vec![e.clone()];
+        while let Some(cur) = stack.pop() {
+            let addr = std::sync::Arc::as_ptr(&cur) as usize;
+            if let ExprNode::Op { op, args, fn_name, .. } = cur.as_ref() {
+                if !seen.insert(addr) {
+                    continue;
+                }
+                if *op == Op::Call
+                    && let Some(n) = fn_name
+                {
+                    names.insert(n.clone());
+                }
+                for a in args {
+                    stack.push(a.clone());
+                }
+            }
+        }
+        names
+    }
+    let root_calls = direct_calls(root);
+    if root_calls.is_empty() {
+        return Ok(None);
+    }
+    let by_name: HashMap<&str, &FnDef> = defs.iter().map(|d| (d.name.as_str(), d)).collect();
+    let mut ordered = Vec::new();
+    let mut visiting = HashSet::new();
+    let mut emitted = HashSet::new();
+
+    fn visit<'a>(
+        name: &str,
+        by_name: &HashMap<&str, &'a FnDef>,
+        visiting: &mut HashSet<String>,
+        emitted: &mut HashSet<String>,
+        ordered: &mut Vec<&'a FnDef>,
+    ) {
+        if emitted.contains(name) || visiting.contains(name) {
+            return;
+        }
+        let Some(&def) = by_name.get(name) else {
+            return;
+        };
+        visiting.insert(name.to_string());
+        for dep in direct_calls(&def.body) {
+            visit(&dep, by_name, visiting, emitted, ordered);
+        }
+        visiting.remove(name);
+        emitted.insert(name.to_string());
+        ordered.push(def);
+    }
+
+    for name in root_calls {
+        visit(&name, &by_name, &mut visiting, &mut emitted, &mut ordered);
+    }
+    if ordered.is_empty() {
+        return Ok(None);
+    }
+    let printed: Result<Vec<String>, TooLarge> = ordered.into_iter().map(print_def).collect();
+    Ok(Some(printed?.join("\n\n")))
+}
+
+fn dedent(text: &str) -> String {
+    let trimmed = text.trim_matches(|c| c == '\r' || c == '\n');
+    let lines: Vec<&str> = trimmed.lines().collect();
+    let min_indent = lines
+        .iter()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| l.bytes().take_while(|&b| b == b' ').count())
+        .min()
+        .unwrap_or(0);
+    lines
+        .into_iter()
+        .map(|l| {
+            if l.len() >= min_indent {
+                &l[min_indent..]
+            } else {
+                l.trim_start()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub fn checks_for(
+    binders: &[Binder],
+    mut guard: Expr,
+    claim: Expr,
+    tactic: Option<&str>,
+    defs: &[FnDef],
+) -> Result<Vec<Check>, TooLarge> {
+    let body = implication(guard.clone(), claim.clone());
+    let defs_text = used_defs(&body, defs)?;
+    let free = ir::free_variables(&body);
+    let used: Vec<Binder> = binders
+        .iter()
+        .filter(|b| free.contains(&b.name))
+        .cloned()
+        .collect();
+    let all_finite = used.iter().all(|b| b.domain.is_some());
+    let finite_cases: usize = if all_finite {
+        used.iter()
+            .try_fold(1usize, |acc, b| acc.checked_mul(b.domain.as_ref().unwrap().len()))
+            .unwrap_or(usize::MAX)
+    } else {
+        0
+    };
+
+    let mut bounded: BTreeMap<String, (BigInt, BigInt)> = BTreeMap::new();
+    if !all_finite || (tactic.is_none() && finite_cases > FINITE_QUANTIFY_THRESHOLD) {
+        let non_linear = non_linear_vars(&body);
+        for b in &used {
+            if let Some(range) = consecutive(b)
+                && !non_linear.contains(&b.name)
+            {
+                bounded.insert(b.name.clone(), range);
+            }
+        }
+    }
+
+    let make_finite_check = || -> Result<Vec<Check>, TooLarge> {
+        if longest_string(&body, &used) > MAX_STRING_LENGTH {
+            return Err(TooLarge(format!(
+                "a string here can grow past {MAX_STRING_LENGTH} characters, which is too large to check"
+            )));
+        }
+        let mut text = print_expr(&body)?;
+        for b in used.iter().rev() {
+            let items: Vec<String> = b
+                .domain
+                .as_ref()
+                .unwrap()
+                .iter()
+                .map(lean_scalar)
+                .collect();
+            text = format!("([{}].all fun {} => {text})", items.join(", "), b.name);
+        }
+        Ok(vec![Check {
+            statement: format!(" : {text} = true := by {FINITE_TACTIC}"),
+            cases: finite_cases,
+            defs: defs_text.clone(),
+        }])
+    };
+
+    if all_finite && bounded.is_empty() {
+        return make_finite_check();
+    }
+
+    let finite: Vec<Binder> = used
+        .iter()
+        .filter(|b| b.domain.is_some() && !bounded.contains_key(&b.name))
+        .cloned()
+        .collect();
+    let symbolic: Vec<Binder> = used
+        .iter()
+        .filter(|b| b.domain.is_none() || bounded.contains_key(&b.name))
+        .cloned()
+        .collect();
+
+    for (name, (low, high)) in &bounded {
+        let input = ir::variable(name, Ty::Int);
+        guard = ir::and(
+            ir::and(
+                ir::le(ir::lit_int(low.clone()), input.clone()),
+                ir::le(input, ir::lit_int(high.clone())),
+            ),
+            guard,
+        );
+    }
+
+    let combinations: usize = finite
+        .iter()
+        .try_fold(1usize, |acc, b| acc.checked_mul(b.domain.as_ref().unwrap().len()))
+        .unwrap_or(usize::MAX);
+    if combinations > MAX_SPECIALIZATIONS {
+        if all_finite {
+            return make_finite_check();
+        }
+        return Err(TooLarge(format!(
+            "the finite inputs have {combinations} combinations alongside unbounded ones; the limit is {MAX_SPECIALIZATIONS}"
+        )));
+    }
+
+    let script = match tactic {
+        None => DEFAULT_TACTIC.to_string(),
+        Some(t) => format!(
+            "(\n  {}\n)",
+            dedent(t).lines().collect::<Vec<_>>().join("\n  ")
+        ),
+    };
+
+    let mut checks = Vec::new();
+
+    #[allow(clippy::too_many_arguments)]
+    fn visit(
+        index: usize,
+        finite: &[Binder],
+        symbolic: &[Binder],
+        values: &mut HashMap<String, Expr>,
+        guard: &Expr,
+        claim: &Expr,
+        script: &str,
+        all_finite: bool,
+        finite_cases: usize,
+        defs_text: &Option<String>,
+        checks: &mut Vec<Check>,
+    ) -> Result<(), TooLarge> {
+        if index < finite.len() {
+            let b = &finite[index];
+            for v in b.domain.as_ref().unwrap() {
+                values.insert(b.name.clone(), ir::lit_scalar(v.clone()));
+                visit(
+                    index + 1,
+                    finite,
+                    symbolic,
+                    values,
+                    guard,
+                    claim,
+                    script,
+                    all_finite,
+                    finite_cases,
+                    defs_text,
+                    checks,
+                )?;
+            }
+            values.remove(&b.name);
+            return Ok(());
+        }
+
+        let g = ir::substitute(guard, values);
+        let c = ir::substitute(claim, values);
+        let imp = implication(g.clone(), c.clone());
+        if imp.is_true() {
+            return Ok(());
+        }
+        let remaining = ir::free_variables(&imp);
+        let parameters = symbolic
+            .iter()
+            .filter(|b| remaining.contains(&b.name))
+            .map(|b| format!(" ({} : {})", b.name, lean_type(b.ty)))
+            .collect::<Vec<_>>()
+            .join("");
+        let proposition = if g.is_true() {
+            format!("{} = true", print_expr(&c)?)
+        } else {
+            format!("{} = true → {} = true", print_expr(&g)?, print_expr(&c)?)
+        };
+        checks.push(Check {
+            statement: format!("{parameters} : {proposition} := by {script}"),
+            cases: if all_finite && checks.is_empty() {
+                finite_cases
+            } else {
+                0
+            },
+            defs: defs_text.clone(),
+        });
+        Ok(())
+    }
+
+    let mut values = HashMap::new();
+    visit(
+        0,
+        &finite,
+        &symbolic,
+        &mut values,
+        &guard,
+        &claim,
+        &script,
+        all_finite,
+        finite_cases,
+        &defs_text,
+        &mut checks,
+    )?;
+    Ok(checks)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LeanOutcome {
+    pub ok: bool,
+    pub message: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct LeanMessage {
+    severity: String,
+    pos: Option<LeanPos>,
+    data: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct LeanPos {
+    line: usize,
+}
+
+const ACCEPTED_AXIOMS: &[&str] = &["propext", "Classical.choice", "Quot.sound"];
+
+pub fn cache_directory() -> PathBuf {
+    if let Ok(dir) = env::var("PUDDING_CACHE_DIR")
+        && !dir.is_empty()
+    {
+        return PathBuf::from(dir);
+    }
+    let home = env::var("HOME")
+        .or_else(|_| env::var("USERPROFILE"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| env::temp_dir());
+    #[cfg(target_os = "macos")]
+    {
+        home.join("Library").join("Caches").join("pudding")
+    }
+    #[cfg(target_os = "windows")]
+    {
+        env::var("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| home.join("AppData").join("Local"))
+            .join("pudding")
+            .join("Cache")
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        env::var("XDG_CACHE_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| home.join(".cache"))
+            .join("pudding")
+    }
+}
+
+fn platform_pkg_suffix() -> Option<&'static str> {
+    match (env::consts::OS, env::consts::ARCH) {
+        ("macos", "aarch64") => Some("darwin-arm64"),
+        ("macos", "x86_64") => Some("darwin-x64"),
+        ("linux", "aarch64") => Some("linux-arm64"),
+        ("linux", "x86_64") => Some("linux-x64"),
+        _ => None,
+    }
+}
+
+fn toolchain_dir_name() -> Option<String> {
+    let suffix = match (env::consts::OS, env::consts::ARCH) {
+        ("macos", "aarch64") => "darwin_aarch64",
+        ("macos", "x86_64") => "darwin",
+        ("linux", "x86_64") => "linux",
+        ("linux", "aarch64") => "linux_aarch64",
+        _ => return None,
+    };
+    Some(format!("lean-{LEAN_VERSION}-{suffix}"))
+}
+
+/// Discovers the Lean 4 binary using Pudding's standard search order.
+pub fn find_lean(cwd: Option<&Path>) -> Option<PathBuf> {
+    if let Ok(p) = env::var("PUDDING_LEAN")
+        && !p.is_empty()
+    {
+        let pb = PathBuf::from(p);
+        if pb.is_file() {
+            return Some(pb);
+        }
+    }
+
+    let bin_name = if cfg!(windows) { "lean.exe" } else { "lean" };
+
+    // 1. Check cache directory (`~/Library/Caches/pudding/lean-4.36.0-.../bin/lean`)
+    if let Some(tc) = toolchain_dir_name() {
+        let cached = cache_directory().join(&tc).join("bin").join(bin_name);
+        if cached.is_file() {
+            return Some(cached);
+        }
+    }
+
+    // 2. Walk ancestors from `cwd` (and current_dir) looking for `.toolchain/` or `node_modules/@bytewaveco/pudding-lean-*`
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Some(c) = cwd {
+        roots.push(c.to_path_buf());
+    }
+    if let Ok(cur) = env::current_dir() {
+        roots.push(cur);
+    }
+
+    let mut search_dirs: Vec<PathBuf> = Vec::new();
+    for root in roots {
+        let mut dir = Some(root.as_path());
+        while let Some(d) = dir {
+            search_dirs.push(d.to_path_buf());
+            // If this is a git worktree, also look in the main repository root!
+            let git_file = d.join(".git");
+            if git_file.is_file()
+                && let Ok(text) = fs::read_to_string(&git_file)
+                && let Some(gitdir) = text.trim().strip_prefix("gitdir:")
+            {
+                let gitdir_path = PathBuf::from(gitdir.trim());
+                if let Some(main_git) = gitdir_path.parent().and_then(|p| p.parent())
+                    && let Some(main_repo) = main_git.parent()
+                {
+                    search_dirs.push(main_repo.to_path_buf());
+                }
+            }
+            dir = d.parent();
+        }
+    }
+
+    let pkg_suffix = platform_pkg_suffix();
+    let tc_name = toolchain_dir_name();
+
+    for dir in &search_dirs {
+        if let Some(tc) = &tc_name {
+            let local_tc = dir.join(".toolchain").join(tc).join("bin").join(bin_name);
+            if local_tc.is_file() {
+                return Some(local_tc);
+            }
+        }
+        if let Some(suffix) = pkg_suffix {
+            let pkg_bin = dir
+                .join("node_modules")
+                .join("@bytewaveco")
+                .join(format!("pudding-lean-{suffix}"))
+                .join("bin")
+                .join(bin_name);
+            if pkg_bin.is_file() {
+                return Some(pkg_bin);
+            }
+        }
+    }
+
+    // 3. Check elan
+    if let Ok(home) = env::var("HOME") {
+        let elan_bin = PathBuf::from(home).join(".elan").join("bin").join(bin_name);
+        if elan_bin.is_file() {
+            return Some(elan_bin);
+        }
+    }
+
+    // 4. Check PATH
+    if let Ok(path_var) = env::var("PATH") {
+        for dir in env::split_paths(&path_var) {
+            let cand = dir.join(bin_name);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+
+    None
+}
+
+pub fn lean_version(lean: &Path) -> Result<String, String> {
+    let out = Command::new(lean)
+        .arg("--version")
+        .output()
+        .map_err(|e| format!("could not run Lean at {}: {e}", lean.display()))?;
+    if !out.status.success() {
+        return Err(format!(
+            "Lean --version failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let first = text.lines().next().unwrap_or("").trim();
+    // Parse "Lean (version 4.36.0, ...)" -> "4.36.0"
+    if let Some(rest) = first.split("version ").nth(1)
+        && let Some(ver) = rest.split([',', ' ', ')']).next()
+        && !ver.is_empty()
+    {
+        return Ok(ver.to_string());
+    }
+    Ok(first.to_string())
+}
+
+fn header_snapshot_dir(lean: &Path, header: &str) -> Option<PathBuf> {
+    if header == FULL_HEADER {
+        return None;
+    }
+    let meta = fs::metadata(lean).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_millis();
+    let mut h = Sha256::new();
+    h.update(format!("{}:{}:{}", lean.display(), mtime, meta.len()));
+    h.update(b"\0");
+    if let Some(core_olean) = lean
+        .parent()
+        .and_then(|p| p.parent())
+        .map(|p| p.join("lib").join("lean").join("Init").join("Core.olean"))
+        && let Ok(cm) = fs::metadata(&core_olean)
+        && let Ok(cmtime) = cm.modified()
+        && let Ok(ms) = cmtime.duration_since(std::time::UNIX_EPOCH)
+    {
+        h.update(format!("{}:{}", ms.as_millis(), cm.len()));
+    }
+    h.update(b"\0");
+    h.update(header.as_bytes());
+    let digest = format!("{:x}", h.finalize());
+    Some(cache_directory().join("snapshots").join(&digest[..24]))
+}
+
+static SNAPSHOT_LOCK: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+
+fn ensure_header_snapshot(lean: &Path, header: &str, tmpdir: &Path) -> Option<PathBuf> {
+    let target_dir = header_snapshot_dir(lean, header)?;
+    let target_snap = target_dir.join("header.snap");
+    let target_deps = target_dir.join("header.snap.deps");
+    if target_snap.is_file() && target_deps.is_file() {
+        return Some(target_snap);
+    }
+    let failed = SNAPSHOT_LOCK.get_or_init(|| Mutex::new(HashSet::new()));
+    if failed.lock().ok()?.contains(&target_dir) {
+        return None;
+    }
+
+    let staging = target_dir.with_extension(format!("tmp.{}", std::process::id()));
+    let _ = fs::remove_dir_all(&staging);
+    if fs::create_dir_all(&staging).is_err() {
+        return None;
+    }
+    let probe = tmpdir.join(format!(".snap-{}.lean", std::process::id()));
+    let staged_snap = staging.join("header.snap");
+    if fs::write(&probe, format!("{header}\n#check Nat\n")).is_err() {
+        let _ = fs::remove_dir_all(&staging);
+        return None;
+    }
+
+    let status = Command::new(lean)
+        .arg(format!("--incr-header-save={}", staged_snap.display()))
+        .arg("-DmaxErrors=0")
+        .arg("--json")
+        .arg(&probe)
+        .output();
+
+    if let Ok(out) = status
+        && out.status.success()
+        && staged_snap.is_file()
+        && staging.join("header.snap.deps").is_file()
+    {
+        if let Some(parent) = target_dir.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if fs::rename(&staging, &target_dir).is_err() {
+            let _ = fs::remove_dir_all(&staging);
+        }
+        if target_snap.is_file() && target_deps.is_file() {
+            return Some(target_snap);
+        }
+    }
+
+    let _ = fs::remove_dir_all(&staging);
+    if let Ok(mut guard) = failed.lock() {
+        guard.insert(target_dir);
+    }
+    None
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+struct SlotGuard {
+    file: PathBuf,
+    token: String,
+}
+
+impl Drop for SlotGuard {
+    fn drop(&mut self) {
+        if let Ok(content) = fs::read_to_string(&self.file)
+            && content == self.token
+        {
+            let _ = fs::remove_file(&self.file);
+        }
+    }
+}
+
+fn slot_directory() -> PathBuf {
+    let tag = env::var("USER")
+        .or_else(|_| env::var("USERNAME"))
+        .unwrap_or_else(|_| "user".to_string());
+    env::temp_dir().join(format!("pudding-slots-{tag}"))
+}
+
+fn acquire_slot(timeout_ms: u64) -> Option<SlotGuard> {
+    let dir = slot_directory();
+    if fs::create_dir_all(&dir).is_err() {
+        return None;
+    }
+    let slots = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    let started = Instant::now();
+    let mut wait_ms = 5u64;
+
+    while started.elapsed() < Duration::from_millis(SLOT_WAIT_MS) {
+        let now = now_ms();
+        for n in 0..slots {
+            let file = dir.join(n.to_string());
+            let token = format!(
+                "{} {} {:?}",
+                std::process::id(),
+                now.saturating_add(timeout_ms),
+                std::thread::current().id()
+            );
+            match OpenOptions::new().write(true).create_new(true).open(&file) {
+                Ok(mut f) => {
+                    let _ = f.write_all(token.as_bytes());
+                    return Some(SlotGuard { file, token });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if let Ok(claim) = fs::read_to_string(&file) {
+                        let deadline = claim
+                            .split_whitespace()
+                            .nth(1)
+                            .and_then(|s| s.parse::<u64>().ok());
+                        let expired = match deadline {
+                            Some(d) => now > d,
+                            None => fs::metadata(&file)
+                                .and_then(|m| m.modified())
+                                .ok()
+                                .and_then(|t| t.elapsed().ok())
+                                .is_some_and(|e| e > Duration::from_secs(1)),
+                        };
+                        if expired && fs::read_to_string(&file).ok().as_deref() == Some(&claim) {
+                            let _ = fs::remove_file(&file);
+                        }
+                    }
+                }
+                Err(_) => return None,
+            }
+        }
+        std::thread::sleep(Duration::from_millis(wait_ms));
+        wait_ms = (wait_ms * 2).min(50);
+    }
+    None
+}
+
+enum RunFileError {
+    Timeout,
+    RetryNoSnap,
+    Other(String),
+}
+
+fn spawn_with_timeout(
+    mut cmd: Command,
+    timeout: Duration,
+    lean_display: &Path,
+) -> Result<(std::process::ExitStatus, String, String), RunFileError> {
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| {
+        RunFileError::Other(format!("could not run Lean at {}: {e}", lean_display.display()))
+    })?;
+    let mut out_pipe = child.stdout.take();
+    let mut err_pipe = child.stderr.take();
+
+    let out_handle = std::thread::spawn(move || {
+        let mut buf = String::new();
+        if let Some(ref mut p) = out_pipe {
+            let _ = p.read_to_string(&mut buf);
+        }
+        buf
+    });
+    let err_handle = std::thread::spawn(move || {
+        let mut buf = String::new();
+        if let Some(ref mut p) = err_pipe {
+            let _ = p.read_to_string(&mut buf);
+        }
+        buf
+    });
+
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if started.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = out_handle.join();
+                    let _ = err_handle.join();
+                    return Err(RunFileError::Timeout);
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(RunFileError::Other(format!("failed waiting on Lean: {e}")));
+            }
+        }
+    };
+
+    let stdout = out_handle.join().unwrap_or_default();
+    let stderr = err_handle.join().unwrap_or_default();
+    Ok((status, stdout, stderr))
+}
+
+fn run_lean_file(
+    lean: &Path,
+    source: &str,
+    directory: &Path,
+    name: &str,
+    timeout: Duration,
+    snapshot: Option<&Path>,
+) -> Result<Vec<LeanMessage>, RunFileError> {
+    let file = directory.join(name);
+    fs::write(&file, source)
+        .map_err(|e| RunFileError::Other(format!("failed to write Lean file: {e}")))?;
+
+    let invoke = |snap: Option<&Path>| -> Result<Vec<LeanMessage>, RunFileError> {
+        let mut cmd = Command::new(lean);
+        if let Some(s) = snap {
+            cmd.arg(format!("--incr-load={}", s.display()));
+        }
+        cmd.arg("-DmaxErrors=0").arg("--json").arg(&file);
+        let (status, stdout, stderr) = spawn_with_timeout(cmd, timeout, lean)?;
+        let mut messages = Vec::new();
+        for line in stdout.lines() {
+            if line.starts_with('{')
+                && let Ok(msg) = serde_json::from_str::<LeanMessage>(line)
+            {
+                messages.push(msg);
+            }
+        }
+        if !status.success() && !messages.iter().any(|m| m.severity == "error") {
+            if let Some(s) = snap {
+                if let Some(parent) = s.parent() {
+                    let _ = fs::remove_dir_all(parent);
+                }
+                return Err(RunFileError::RetryNoSnap);
+            }
+            let detail = if stderr.trim().is_empty() {
+                stdout.trim()
+            } else {
+                stderr.trim()
+            };
+            return Err(RunFileError::Other(format!(
+                "Lean exited abnormally: {}",
+                detail.chars().take(2000).collect::<String>()
+            )));
+        }
+        Ok(messages)
+    };
+
+    match invoke(snapshot) {
+        Err(RunFileError::RetryNoSnap) => invoke(None),
+        other => other,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_chunk(
+    lean: &Path,
+    header: &str,
+    statements: &[String],
+    directory: &Path,
+    name: &str,
+    strict: bool,
+    timeout: Duration,
+    snapshot: Option<&Path>,
+    defs: Option<&str>,
+) -> Result<Vec<LeanOutcome>, RunFileError> {
+    let kernel_only = header == kernel_header();
+    let mut lines: Vec<String> = header.lines().map(String::from).collect();
+
+    if statements.iter().any(|s| uses_string_prelude(s))
+        || defs.is_some_and(uses_string_prelude)
+    {
+        lines.push(String::new());
+        lines.extend(KERNEL_STRING_DEFS.lines().map(String::from));
+        if !kernel_only {
+            lines.push(String::new());
+            lines.extend(STRING_PRELUDE_EXTRA.lines().map(String::from));
+        }
+    }
+
+    if defs.is_some() || statements.iter().any(|s| uses_list_prelude(s)) {
+        lines.push(String::new());
+        lines.extend(KERNEL_LIST_DEFS.lines().map(String::from));
+        if !kernel_only {
+            lines.push(String::new());
+            lines.extend(LIST_PRELUDE_EXTRA.lines().map(String::from));
+        }
+    }
+
+    let defs_start = if let Some(d) = defs {
+        let start = lines.len() + 1;
+        lines.push(String::new());
+        lines.extend(d.lines().map(String::from));
+        start
+    } else {
+        0
+    };
+
+    let mut first_line = Vec::with_capacity(statements.len());
+    let mut asked_at = Vec::with_capacity(statements.len());
+    for (i, stmt) in statements.iter().enumerate() {
+        first_line.push(lines.len() + 1);
+        for l in format!("theorem c{i}{stmt}").lines() {
+            lines.push(l.to_string());
+        }
+        asked_at.push(lines.len() + 1);
+        lines.push(format!("#print axioms c{i}"));
+    }
+
+    let sentinel = lines.len() + 1;
+    lines.push("#check Nat".to_string());
+
+    let source = format!("{}\n", lines.join("\n"));
+    let messages = run_lean_file(lean, &source, directory, name, timeout, snapshot)?;
+
+    let sentinel_ok = messages.iter().any(|m| {
+        m.severity == "information" && m.pos.as_ref().is_some_and(|p| p.line == sentinel)
+    });
+    if !sentinel_ok {
+        return Err(RunFileError::Other(
+            "Lean stopped before it had checked every theorem, so no result can be trusted".into(),
+        ));
+    }
+
+    let mut outcomes: Vec<LeanOutcome> = statements
+        .iter()
+        .map(|_| LeanOutcome {
+            ok: false,
+            message: String::new(),
+        })
+        .collect();
+    let mut failed: HashSet<usize> = HashSet::new();
+
+    let reject = |outcomes: &mut [LeanOutcome], failed: &mut HashSet<usize>, idx: usize, text: &str| {
+        if outcomes[idx].message.is_empty() {
+            outcomes[idx].message = text.to_string();
+        } else {
+            outcomes[idx].message.push('\n');
+            outcomes[idx].message.push_str(text);
+        }
+        failed.insert(idx);
+    };
+
+    for msg in &messages {
+        let line = msg.pos.as_ref().map(|p| p.line).unwrap_or(0);
+        let index = first_line
+            .partition_point(|&start| start <= line)
+            .checked_sub(1);
+
+        if msg.severity == "error" {
+            if line >= sentinel {
+                return Ok(statements
+                    .iter()
+                    .map(|_| LeanOutcome {
+                        ok: false,
+                        message: format!("Lean reported an error after the theorems: {}", msg.data),
+                    })
+                    .collect());
+            }
+            let Some(idx) = index else {
+                if defs.is_some() && line >= defs_start {
+                    return Ok(statements
+                        .iter()
+                        .map(|_| LeanOutcome {
+                            ok: false,
+                            message: format!("termination: {}", msg.data),
+                        })
+                        .collect());
+                }
+                return Err(RunFileError::Other(format!(
+                    "Lean rejected the generated preamble: {}",
+                    msg.data
+                )));
+            };
+            if line != asked_at[idx] || !failed.contains(&idx) {
+                reject(&mut outcomes, &mut failed, idx, &msg.data);
+            }
+        } else if let Some(idx) = index
+            && line == asked_at[idx]
+            && msg.severity == "information"
+        {
+            if let Some(start) = msg.data.find("depends on axioms: [") {
+                let rest = &msg.data[start + "depends on axioms: [".len()..];
+                let listed = rest.split(']').next().unwrap_or("");
+                let foreign: Vec<&str> = listed
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|a| !a.is_empty() && !ACCEPTED_AXIOMS.contains(a))
+                    .collect();
+                if foreign.contains(&"sorryAx") {
+                    if !failed.contains(&idx) {
+                        reject(
+                            &mut outcomes,
+                            &mut failed,
+                            idx,
+                            "the proof is unfinished: it uses `sorry`",
+                        );
+                    }
+                } else if !foreign.is_empty() {
+                    let list = foreign
+                        .iter()
+                        .map(|a| format!("`{a}`"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    reject(
+                        &mut outcomes,
+                        &mut failed,
+                        idx,
+                        &format!("the proof rests on {list}, which Pudding does not accept"),
+                    );
+                } else {
+                    outcomes[idx].ok = true;
+                }
+            } else if msg.data.contains("does not depend on any axioms") {
+                outcomes[idx].ok = true;
+            }
+        }
+    }
+
+    for idx in failed {
+        outcomes[idx].ok = false;
+    }
+    if strict && messages.iter().any(|m| m.severity == "error") {
+        for o in &mut outcomes {
+            o.ok = false;
+        }
+    }
+    for o in &mut outcomes {
+        if !o.ok && o.message.is_empty() {
+            o.message = "Lean did not confirm this theorem".into();
+        }
+    }
+
+    Ok(outcomes)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn attempt_chunk(
+    lean: &Path,
+    header: &str,
+    chunk: &[String],
+    directory: &Path,
+    file: &str,
+    alone: bool,
+    snapshot: Option<&Path>,
+    defs: Option<&str>,
+) -> Result<Vec<LeanOutcome>, String> {
+    let timeout_ms = FILE_TIMEOUT_MS + THEOREM_TIMEOUT_MS * (chunk.len() as u64);
+    let timeout = Duration::from_millis(timeout_ms);
+    let _guard = acquire_slot(timeout_ms + 10_000);
+    let res = run_chunk(
+        lean, header, chunk, directory, file, alone, timeout, snapshot, defs,
+    );
+    drop(_guard);
+
+    match res {
+        Ok(outcomes) => Ok(outcomes),
+        Err(RunFileError::Other(msg)) => Err(msg),
+        Err(RunFileError::RetryNoSnap) => Err("Lean snapshot retry failed".into()),
+        Err(RunFileError::Timeout) => {
+            if chunk.len() == 1 {
+                return Ok(vec![LeanOutcome {
+                    ok: false,
+                    message: format!("Lean did not finish within {} seconds", timeout_ms / 1000),
+                }]);
+            }
+            let base = file.strip_suffix(".lean").unwrap_or(file);
+            let mut outcomes = Vec::with_capacity(chunk.len());
+            for (n, stmt) in chunk.iter().enumerate() {
+                let mut single = attempt_chunk(
+                    lean,
+                    header,
+                    std::slice::from_ref(stmt),
+                    directory,
+                    &format!("{base}_{n}.lean"),
+                    alone,
+                    snapshot,
+                    defs,
+                )?;
+                outcomes.append(&mut single);
+            }
+            Ok(outcomes)
+        }
+    }
+}
+
+pub fn prove(
+    lean: &Path,
+    header: &str,
+    statements: &[String],
+    alone: bool,
+    defs: Option<&str>,
+) -> Result<(Vec<LeanOutcome>, Duration), String> {
+    let started = Instant::now();
+    if statements.is_empty() {
+        return Ok((Vec::new(), Duration::ZERO));
+    }
+    let all_finite = defs.is_none()
+        && statements
+            .iter()
+            .all(|s| proof_kind(s) == ProofKind::Finite);
+    let effective_header = if header == fast_header() {
+        if all_finite {
+            kernel_header()
+        } else if statements.iter().any(|s| uses_string_prelude(s))
+            || defs.is_some_and(uses_string_prelude)
+        {
+            fallback_header()
+        } else {
+            header.to_string()
+        }
+    } else {
+        header.to_string()
+    };
+
+    let tmp = tempfile::Builder::new()
+        .prefix("pudding-")
+        .tempdir()
+        .map_err(|e| format!("failed to create temp dir: {e}"))?;
+
+    let snapshot = ensure_header_snapshot(lean, &effective_header, tmp.path());
+
+    if alone {
+        let mut all = Vec::with_capacity(statements.len());
+        for (i, stmt) in statements.iter().enumerate() {
+            let mut out = attempt_chunk(
+                lean,
+                &effective_header,
+                std::slice::from_ref(stmt),
+                tmp.path(),
+                &format!("Proof{i}.lean"),
+                true,
+                snapshot.as_deref(),
+                defs,
+            )?;
+            all.append(&mut out);
+        }
+        return Ok((all, started.elapsed()));
+    }
+
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    let workers = threads.min(statements.len().div_ceil(8)).max(1);
+    let chunk_size = statements.len().div_ceil(workers);
+    let chunks: Vec<&[String]> = statements.chunks(chunk_size).collect();
+
+    if chunks.len() == 1 {
+        let out = attempt_chunk(
+            lean,
+            &effective_header,
+            chunks[0],
+            tmp.path(),
+            "Proof0.lean",
+            false,
+            snapshot.as_deref(),
+            defs,
+        )?;
+        return Ok((out, started.elapsed()));
+    }
+
+    let results: Result<Vec<Vec<LeanOutcome>>, String> = std::thread::scope(|s| {
+        let handles: Vec<_> = chunks
+            .into_iter()
+            .enumerate()
+            .map(|(i, chunk)| {
+                let hdr = effective_header.as_str();
+                let snap = snapshot.as_deref();
+                let dir = tmp.path();
+                s.spawn(move || {
+                    attempt_chunk(
+                        lean,
+                        hdr,
+                        chunk,
+                        dir,
+                        &format!("Proof{i}.lean"),
+                        false,
+                        snap,
+                        defs,
+                    )
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().map_err(|_| "Lean worker panicked".to_string())?)
+            .collect()
+    });
+
+    Ok((results?.into_iter().flatten().collect(), started.elapsed()))
+}
+
+pub fn render(
+    header: &str,
+    statements: &[String],
+    comments: &HashMap<usize, String>,
+    defs: &[Option<String>],
+) -> String {
+    let mut unique_defs: Vec<String> = Vec::new();
+    let mut seen_defs: HashSet<String> = HashSet::new();
+    for d in defs.iter().flatten() {
+        if seen_defs.insert(d.clone()) {
+            unique_defs.push(d.clone());
+        }
+    }
+    let all_defs = unique_defs.join("\n\n");
+    let all_finite = all_defs.is_empty()
+        && !statements.is_empty()
+        && statements
+            .iter()
+            .all(|s| proof_kind(s) == ProofKind::Finite);
+    let needs_strings = statements.iter().any(|s| uses_string_prelude(s))
+        || uses_string_prelude(&all_defs);
+    let needs_lists = !all_defs.is_empty() || statements.iter().any(|s| uses_list_prelude(s));
+
+    let effective_header = if header == fast_header() {
+        if all_finite {
+            kernel_header()
+        } else if needs_strings {
+            fallback_header()
+        } else {
+            header.to_string()
+        }
+    } else {
+        header.to_string()
+    };
+
+    let mut out = vec![effective_header.clone()];
+    if needs_strings {
+        out.push(String::new());
+        out.push(KERNEL_STRING_DEFS.to_string());
+        if !all_finite {
+            out.push(String::new());
+            out.push(STRING_PRELUDE_EXTRA.to_string());
+        }
+    }
+    if needs_lists {
+        out.push(String::new());
+        out.push(KERNEL_LIST_DEFS.to_string());
+        if !all_finite {
+            out.push(String::new());
+            out.push(LIST_PRELUDE_EXTRA.to_string());
+        }
+    }
+    if !all_defs.is_empty() {
+        out.push(String::new());
+        out.push(all_defs);
+    }
+    for (i, stmt) in statements.iter().enumerate() {
+        out.push(String::new());
+        if let Some(comment) = comments.get(&i) {
+            for line in comment.lines() {
+                out.push(format!("-- {line}"));
+            }
+        }
+        out.push(format!("theorem c{i}{stmt}"));
+    }
+    out.push(String::new());
+    out.join("\n")
+}
