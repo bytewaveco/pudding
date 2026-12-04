@@ -26,6 +26,8 @@ enum Reporter {
 struct LawOutcomeReport {
     name: String,
     fn_name: String,
+    #[serde(skip)]
+    test_path: String,
     file: String,
     line: usize,
     status: Status,
@@ -202,13 +204,13 @@ fn main() -> ExitCode {
     let root = target_path.unwrap_or_else(|| env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
 
     // Pre-proof `cargo check --tests` gate so ill-typed Rust stops before anything is proved.
-    if pre_check && cross_check && has_cargo_toml(&root) {
+    if pre_check && let Some(cargo_dir) = cargo_dir_for(&root) {
         let mut check_cmd = Command::new("cargo");
         check_cmd.arg("check").arg("--tests").arg("--quiet");
         if let Some(pkg) = &package {
             check_cmd.arg("-p").arg(pkg);
         }
-        check_cmd.current_dir(&root);
+        check_cmd.current_dir(&cargo_dir);
         if let Ok(out) = check_cmd.output()
             && !out.status.success()
         {
@@ -227,7 +229,8 @@ fn main() -> ExitCode {
         }
     };
 
-    if !index.parse_errors.is_empty() {
+    let had_parse_errors = !index.parse_errors.is_empty();
+    if had_parse_errors {
         for err in &index.parse_errors {
             eprintln!("parse error: {err}");
         }
@@ -246,7 +249,11 @@ fn main() -> ExitCode {
 
     if laws.is_empty() {
         eprintln!("No #[pudding::law] functions found under {}", root.display());
-        return ExitCode::SUCCESS;
+        return if had_parse_errors {
+            ExitCode::from(1)
+        } else {
+            ExitCode::SUCCESS
+        };
     }
 
     // Step 1: Translate each law symbolically; unsupported laws fall back to execution.
@@ -325,12 +332,14 @@ fn main() -> ExitCode {
     let mut reports: Vec<LawOutcomeReport> = Vec::with_capacity(laws.len());
     for (idx, law) in laws.iter().enumerate() {
         let rel = rel_display(&index.root, &law.file);
+        let test_path = cargo_test_path(&law.module_path, &law.fn_name);
         match &prepared[idx] {
             Prepared::Translated => {
                 let res = prove_results.remove(&idx).unwrap();
                 reports.push(LawOutcomeReport {
                     name: law.display_name.clone(),
                     fn_name: law.fn_name.clone(),
+                    test_path,
                     file: rel,
                     line: law.line,
                     status: res.status,
@@ -362,6 +371,7 @@ fn main() -> ExitCode {
                 reports.push(LawOutcomeReport {
                     name: law.display_name.clone(),
                     fn_name: law.fn_name.clone(),
+                    test_path,
                     file: rel,
                     line: law.line,
                     status,
@@ -375,8 +385,8 @@ fn main() -> ExitCode {
     }
 
     // Step 3: Cross-check proved laws and execute refused laws via `cargo test`.
-    if cross_check && has_cargo_toml(&index.root) {
-        run_cargo_crosscheck(&index.root, package.as_deref(), &mut reports);
+    if cross_check && let Some(cargo_dir) = cargo_dir_for(&root) {
+        run_cargo_crosscheck(&cargo_dir, package.as_deref(), &mut reports);
     }
 
     let proved = reports.iter().filter(|r| r.status == Status::Proved).count();
@@ -411,22 +421,72 @@ fn main() -> ExitCode {
         }
     }
 
-    if summary.failed > 0 {
+    if summary.failed > 0 || had_parse_errors {
         ExitCode::from(1)
     } else {
         ExitCode::SUCCESS
     }
 }
 
-fn has_cargo_toml(dir: &Path) -> bool {
-    let mut cur = Some(dir);
+fn cargo_dir_for(path: &Path) -> Option<PathBuf> {
+    let start = if path.is_file() {
+        path.parent()?
+    } else {
+        path
+    };
+    let mut cur = Some(start);
     while let Some(d) = cur {
         if d.join("Cargo.toml").is_file() {
-            return true;
+            return Some(start.to_path_buf());
         }
         cur = d.parent();
     }
-    false
+    None
+}
+
+fn cargo_test_path(module_path: &[String], fn_name: &str) -> String {
+    let inner = match module_path.first().map(String::as_str) {
+        Some("__test" | "__example" | "__bench") if module_path.len() >= 2 => &module_path[2..],
+        Some("__bin") => &module_path[1..],
+        _ => module_path,
+    };
+    if inner.is_empty() {
+        fn_name.to_string()
+    } else {
+        format!("{}::{fn_name}", inner.join("::"))
+    }
+}
+
+fn escape_tsv(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn matches_test_set(
+    set: &std::collections::HashSet<String>,
+    all_seen: &std::collections::HashSet<String>,
+    test_path: &str,
+    fn_name: &str,
+) -> bool {
+    if set.contains(test_path) {
+        return true;
+    }
+    // If an exact module-qualified test name exists anywhere in the output, don't
+    // fall back to an ambiguous bare fn_name match from a different module.
+    if all_seen.contains(test_path) {
+        return false;
+    }
+    let suffix = format!("::{fn_name}");
+    set.iter().any(|name| name == fn_name || name.ends_with(&suffix))
 }
 
 fn run_cargo_crosscheck(root: &Path, package: Option<&str>, reports: &mut [LawOutcomeReport]) {
@@ -454,9 +514,14 @@ fn run_cargo_crosscheck(root: &Path, package: Option<&str>, reports: &mut [LawOu
         let detail = r
             .findings
             .first()
-            .map(|f| f.message.replace('\n', " "))
+            .map(|f| escape_tsv(&f.message))
             .unwrap_or_default();
-        let _ = writeln!(verdict_file, "{status_str}\t{}\t{}\t{detail}", r.file, r.name);
+        let _ = writeln!(
+            verdict_file,
+            "{status_str}\t{}\t{}\t{detail}",
+            escape_tsv(&r.file),
+            escape_tsv(&r.name)
+        );
     }
     let _ = verdict_file.flush();
 
@@ -482,14 +547,14 @@ fn run_cargo_crosscheck(root: &Path, package: Option<&str>, reports: &mut [LawOu
                 let trimmed = line.trim();
                 if let Some(rest) = trimmed.strip_prefix("test ") {
                     if let Some(name) = rest.strip_suffix(" ... FAILED") {
-                        let short = name.rsplit("::").next().unwrap_or(name);
-                        failed_tests.insert(short.to_string());
+                        failed_tests.insert(name.trim().to_string());
                     } else if let Some(name) = rest.strip_suffix(" ... ok") {
-                        let short = name.rsplit("::").next().unwrap_or(name);
-                        passed_tests.insert(short.to_string());
+                        passed_tests.insert(name.trim().to_string());
                     }
                 }
             }
+            let all_seen: std::collections::HashSet<String> =
+                failed_tests.union(&passed_tests).cloned().collect();
 
             if !out.status.success() && failed_tests.is_empty() && passed_tests.is_empty() {
                 let detail = format!("{stdout}\n{stderr}");
@@ -517,7 +582,7 @@ fn run_cargo_crosscheck(root: &Path, package: Option<&str>, reports: &mut [LawOu
 
             for idx in to_check {
                 let r = &mut reports[idx];
-                if failed_tests.contains(&r.fn_name) {
+                if matches_test_set(&failed_tests, &all_seen, &r.test_path, &r.fn_name) {
                     let kind = if r.status == Status::Proved {
                         FindingKind::Mismatch
                     } else {
@@ -538,9 +603,24 @@ fn run_cargo_crosscheck(root: &Path, package: Option<&str>, reports: &mut [LawOu
                         text: None,
                         inputs: None,
                         detail: Some(
-                            extract_test_failure(&stdout, &r.fn_name)
+                            extract_test_failure(&stdout, &r.test_path, &r.fn_name)
                                 .unwrap_or_else(|| stdout.trim().chars().take(1000).collect()),
                         ),
+                    });
+                } else if r.status == Status::Sampled
+                    && !matches_test_set(&passed_tests, &all_seen, &r.test_path, &r.fn_name)
+                {
+                    r.status = Status::Failed;
+                    r.findings.push(Finding {
+                        kind: FindingKind::Unsupported,
+                        message: "law was not proved by Lean and did not execute under `cargo test`"
+                            .to_string(),
+                        file: r.file.clone(),
+                        line: r.line,
+                        column: 1,
+                        text: None,
+                        inputs: None,
+                        detail: None,
                     });
                 }
             }
@@ -555,12 +635,35 @@ fn run_cargo_crosscheck(root: &Path, package: Option<&str>, reports: &mut [LawOu
     }
 }
 
-fn extract_test_failure(stdout: &str, fn_name: &str) -> Option<String> {
-    let header = format!("---- {fn_name} stdout ----");
-    let start = stdout.find(&header)?;
-    let rest = &stdout[start + header.len()..];
-    let end = rest.find("\n---- ").or_else(|| rest.find("\nfailures:")).unwrap_or(rest.len());
-    Some(rest[..end].trim().chars().take(1000).collect())
+fn extract_test_failure(stdout: &str, test_path: &str, fn_name: &str) -> Option<String> {
+    let exact = format!("---- {test_path} stdout ----");
+    if let Some(start) = stdout.find(&exact) {
+        let rest = &stdout[start + exact.len()..];
+        let end = rest
+            .find("\n---- ")
+            .or_else(|| rest.find("\nfailures:"))
+            .unwrap_or(rest.len());
+        return Some(rest[..end].trim().chars().take(1000).collect());
+    }
+    let suffix = format!("::{fn_name}");
+    let mut offset = 0;
+    for line in stdout.split_inclusive('\n') {
+        let trimmed = line.trim();
+        if let Some(inner) = trimmed
+            .strip_prefix("---- ")
+            .and_then(|s| s.strip_suffix(" stdout ----"))
+            && (inner == fn_name || inner.ends_with(&suffix))
+        {
+            let rest = &stdout[offset + line.len()..];
+            let end = rest
+                .find("\n---- ")
+                .or_else(|| rest.find("\nfailures:"))
+                .unwrap_or(rest.len());
+            return Some(rest[..end].trim().chars().take(1000).collect());
+        }
+        offset += line.len();
+    }
+    None
 }
 
 fn print_github_annotations(summary: &RunReport) {

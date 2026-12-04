@@ -80,6 +80,8 @@ jobs:
       - run: npm ci
       - run: npm run build
       - run: cargo build --release -p pudding-napi
+        env:
+          MACOSX_DEPLOYMENT_TARGET: '12.0'
       - run: node scripts/pack-napi.mjs core-pkg --force
       - run: node dist/cli.js install-lean --local
       - name: Run TS tests and proofs against packed pudding-napi
@@ -87,6 +89,13 @@ jobs:
           PUDDING_BACKEND=rust PUDDING_NAPI_ADDON="$PWD/core-pkg/pudding_napi.node" npm test
           PUDDING_BACKEND=rust PUDDING_NAPI_ADDON="$PWD/core-pkg/pudding_napi.node" npm run proof
       - run: npm publish ./core-pkg --access public --provenance ${{ inputs.dry-run && '--dry-run' || '' }}
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+      - if: ${{ !inputs.dry-run }}
+        run: |
+          PKG=$(node -p "require('./core-pkg/package.json').name")
+          VER=$(node -p "require('./core-pkg/package.json').version")
+          npm dist-tag add "${PKG}@${VER}" latest
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
 

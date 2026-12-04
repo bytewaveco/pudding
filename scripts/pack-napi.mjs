@@ -37,8 +37,10 @@ function main() {
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]
 
-    if (arg === '--lib') libPath = argv[++i]
-    else if (arg === '--force') force = true
+    if (arg === '--lib') {
+      if (i + 1 >= argv.length) fail('--lib requires a path')
+      libPath = argv[++i]
+    } else if (arg === '--force') force = true
     else if (arg.startsWith('--')) fail(`unknown option ${arg}`)
     else if (!outDir) outDir = arg
     else fail(`unexpected argument ${arg}`)
@@ -77,7 +79,7 @@ function main() {
   }
 
   const ping = JSON.parse(
-    mod.exports.callRpcSync(JSON.stringify({ id: 1, method: 'script_problem', script: 'grind' })),
+    mod.exports.callRpcSync(JSON.stringify({ method: 'script_problem', script: 'grind' })),
   )
 
   if (ping.kind !== 'script_problem' || ping.problem !== null) {
@@ -97,6 +99,8 @@ function main() {
         repository: pudding.repository,
         os: [process.platform],
         cpu: [process.arch],
+        ...(process.platform === 'linux' ? { libc: ['glibc'] } : {}),
+        ...(pudding.publishConfig ? { publishConfig: pudding.publishConfig } : {}),
         main: 'pudding_napi.node',
         preferUnplugged: true,
         files: ['pudding_napi.node', 'LICENSE'],

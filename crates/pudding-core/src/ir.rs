@@ -366,14 +366,23 @@ pub fn lit_str(s: impl Into<String>) -> Expr {
 }
 
 pub fn lit_scalar(value: Scalar) -> Expr {
+    let ty = value.ty();
+    lit_scalar_typed(value, ty)
+}
+
+pub fn lit_scalar_typed(value: Scalar, ty: Ty) -> Expr {
     match value {
         Scalar::Bool(b) => lit_bool(b),
         Scalar::Int(n) => lit_int(n),
         Scalar::Str(s) => lit_str(s),
         Scalar::List(items) => {
-            let ty = Scalar::List(items.clone()).ty();
-            let args = items.into_iter().map(lit_scalar).collect();
-            list_lit(ty, args)
+            let list_ty = if ty.is_list() { ty } else { Scalar::List(items.clone()).ty() };
+            let elem_ty = list_ty.elem_ty().unwrap_or(Ty::Int);
+            let args = items
+                .into_iter()
+                .map(|v| lit_scalar_typed(v, elem_ty))
+                .collect();
+            list_lit(list_ty, args)
         }
     }
 }

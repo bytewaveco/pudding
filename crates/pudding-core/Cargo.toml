@@ -3,6 +3,7 @@ name = "pudding-core"
 description = "Language-agnostic IR, Lean 4 prover backend, theorem cache, and counterexample search for Pudding"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 readme = "../../docs/rust.md"

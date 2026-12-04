@@ -1,6 +1,6 @@
 use crate::loader::{CrateIndex, EnumEntry, EnumVariantFields, FnEntry, LawMeta};
 use num_bigint::BigInt;
-use num_traits::{ToPrimitive, Zero};
+use num_traits::Zero;
 use pudding_core::ir::{
     self, Binder, Expr, FnDef, FnParam, Obligation, ObligationKind, ObligationSides, Scalar, Ty,
 };
@@ -105,6 +105,8 @@ impl IntSpec {
     pub fn unwrapped(&self) -> Self {
         let mut s = self.clone();
         s.bounded_wrapper = false;
+        s.range_min = None;
+        s.range_max = None;
         s
     }
 
@@ -390,13 +392,13 @@ fn and_all(parts: Vec<Expr>) -> Expr {
     parts.into_iter().fold(ir::true_expr(), ir::and)
 }
 
-fn eq_enum_payload(a: &EnumPayload, b: &EnumPayload) -> Option<Expr> {
+fn eq_enum_payload(a: &EnumPayload, b: &EnumPayload, index: &CrateIndex) -> Option<Expr> {
     match (a, b) {
         (EnumPayload::Unit, EnumPayload::Unit) => Some(ir::true_expr()),
         (EnumPayload::Tuple(xs), EnumPayload::Tuple(ys)) if xs.len() == ys.len() => {
             let mut parts = Vec::with_capacity(xs.len());
             for (x, y) in xs.iter().zip(ys.iter()) {
-                parts.push(eq_sval(x, y)?);
+                parts.push(eq_sval(x, y, index)?);
             }
             Some(and_all(parts))
         }
@@ -404,11 +406,89 @@ fn eq_enum_payload(a: &EnumPayload, b: &EnumPayload) -> Option<Expr> {
             let mut parts = Vec::with_capacity(fa.len());
             for (k, va) in fa {
                 let vb = fb.get(k)?;
-                parts.push(eq_sval(va, vb)?);
+                parts.push(eq_sval(va, vb, index)?);
             }
             Some(and_all(parts))
         }
         _ => None,
+    }
+}
+
+fn types_compatible(actual: &RType, expected: &RType) -> bool {
+    match (actual, expected) {
+        (RType::Unit, RType::Unit) | (RType::Bool, RType::Bool) | (RType::Str, RType::Str) => true,
+        (RType::Int(a), RType::Int(b)) => a.name == b.name,
+        (RType::Enum(a), RType::Enum(b)) | (RType::Struct(a), RType::Struct(b)) => a == b,
+        (RType::Option(a), RType::Option(b)) | (RType::List(a), RType::List(b)) => {
+            types_compatible(a, b)
+        }
+        (RType::Result(oa, ea), RType::Result(ob, eb)) => {
+            types_compatible(oa, ob) && types_compatible(ea, eb)
+        }
+        (RType::Tuple(xs), RType::Tuple(ys)) => {
+            xs.len() == ys.len()
+                && xs.iter().zip(ys.iter()).all(|(a, b)| types_compatible(a, b))
+        }
+        _ => false,
+    }
+}
+
+fn same_sval(a: &SVal, b: &SVal) -> bool {
+    match (a, b) {
+        (SVal::Unit, SVal::Unit) => true,
+        (SVal::Bool(ea), SVal::Bool(eb)) | (SVal::Str(ea), SVal::Str(eb)) => ir::same(ea, eb),
+        (
+            SVal::Int { expr: ea, spec: sa },
+            SVal::Int { expr: eb, spec: sb },
+        ) => sa.name == sb.name && ir::same(ea, eb),
+        (
+            SVal::Option { is_some: sa, inner: ia, .. },
+            SVal::Option { is_some: sb, inner: ib, .. },
+        ) => ir::same(sa, sb) && same_sval(ia, ib),
+        (
+            SVal::Result { is_ok: oa, ok_val: va, err_val: ea, .. },
+            SVal::Result { is_ok: ob, ok_val: vb, err_val: eb, .. },
+        ) => ir::same(oa, ob) && same_sval(va, vb) && same_sval(ea, eb),
+        (
+            SVal::List { expr: ea, elem_ty: ta },
+            SVal::List { expr: eb, elem_ty: tb },
+        )
+        | (
+            SVal::Iter { expr: ea, elem_ty: ta },
+            SVal::Iter { expr: eb, elem_ty: tb },
+        ) => types_compatible(ta, tb) && ir::same(ea, eb),
+        (
+            SVal::Enum { name: na, tag: ta, payloads: pa },
+            SVal::Enum { name: nb, tag: tb, payloads: pb },
+        ) => {
+            na == nb
+                && ir::same(ta, tb)
+                && pa.len() == pb.len()
+                && pa.iter().zip(pb.iter()).all(|(x, y)| match (x, y) {
+                    (EnumPayload::Unit, EnumPayload::Unit) => true,
+                    (EnumPayload::Tuple(xs), EnumPayload::Tuple(ys)) => {
+                        xs.len() == ys.len()
+                            && xs.iter().zip(ys.iter()).all(|(u, v)| same_sval(u, v))
+                    }
+                    (EnumPayload::Struct(fa), EnumPayload::Struct(fb)) => {
+                        fa.len() == fb.len()
+                            && fa.iter().all(|(k, v)| fb.get(k).is_some_and(|w| same_sval(v, w)))
+                    }
+                    _ => false,
+                })
+        }
+        (
+            SVal::Struct { name: na, fields: fa },
+            SVal::Struct { name: nb, fields: fb },
+        ) => {
+            na == nb
+                && fa.len() == fb.len()
+                && fa.iter().all(|(k, v)| fb.get(k).is_some_and(|w| same_sval(v, w)))
+        }
+        (SVal::Tuple(xs), SVal::Tuple(ys)) => {
+            xs.len() == ys.len() && xs.iter().zip(ys.iter()).all(|(u, v)| same_sval(u, v))
+        }
+        _ => false,
     }
 }
 
@@ -569,7 +649,7 @@ fn merge_sval(cond: &Expr, a: &SVal, b: &SVal) -> Option<SVal> {
     }
 }
 
-fn eq_sval(a: &SVal, b: &SVal) -> Option<Expr> {
+fn eq_sval(a: &SVal, b: &SVal, index: &CrateIndex) -> Option<Expr> {
     match (a, b) {
         (SVal::Unit, SVal::Unit) => Some(ir::true_expr()),
         (SVal::Bool(ea), SVal::Bool(eb)) => Some(ir::eq(ea.clone(), eb.clone())),
@@ -595,13 +675,13 @@ fn eq_sval(a: &SVal, b: &SVal) -> Option<Expr> {
                 tag: tb,
                 payloads: pb,
             },
-        ) if na == nb && pa.len() == pb.len() => {
+        ) if na == nb && pa.len() == pb.len() && index.has_derived_partial_eq(na) => {
             let mut parts = vec![ir::eq(ta.clone(), tb.clone())];
             for (i, (x, y)) in pa.iter().zip(pb.iter()).enumerate() {
                 if matches!(x, EnumPayload::Unit) && matches!(y, EnumPayload::Unit) {
                     continue;
                 }
-                let peq = eq_enum_payload(x, y)?;
+                let peq = eq_enum_payload(x, y, index)?;
                 let is_tag = ir::eq(ta.clone(), ir::lit_int(i as u64));
                 parts.push(ir::or(ir::not(is_tag), peq));
             }
@@ -620,7 +700,11 @@ fn eq_sval(a: &SVal, b: &SVal) -> Option<Expr> {
             },
         ) => {
             let both_none = ir::and(ir::not(sa.clone()), ir::not(sb.clone()));
-            let both_some = ir::and(ir::and(sa.clone(), sb.clone()), eq_sval(ia, ib)?);
+            let both_some = if sa.is_false() || sb.is_false() {
+                ir::false_expr()
+            } else {
+                ir::and(ir::and(sa.clone(), sb.clone()), eq_sval(ia, ib, index)?)
+            };
             Some(ir::or(both_none, both_some))
         }
         (
@@ -637,20 +721,29 @@ fn eq_sval(a: &SVal, b: &SVal) -> Option<Expr> {
                 ..
             },
         ) => {
-            let both_ok = ir::and(ir::and(oa.clone(), ob.clone()), eq_sval(va, vb)?);
-            let both_err = ir::and(
-                ir::and(ir::not(oa.clone()), ir::not(ob.clone())),
-                eq_sval(ea, eb)?,
-            );
+            let both_ok = if oa.is_false() || ob.is_false() {
+                ir::false_expr()
+            } else {
+                ir::and(ir::and(oa.clone(), ob.clone()), eq_sval(va, vb, index)?)
+            };
+            let both_err = if oa.is_true() || ob.is_true() {
+                ir::false_expr()
+            } else {
+                ir::and(
+                    ir::and(ir::not(oa.clone()), ir::not(ob.clone())),
+                    eq_sval(ea, eb, index)?,
+                )
+            };
             Some(ir::or(both_ok, both_err))
         }
-        (SVal::List { expr: ea, .. }, SVal::List { expr: eb, .. }) if ea.ty() == eb.ty() => {
-            Some(ir::eq(ea.clone(), eb.clone()))
-        }
+        (
+            SVal::List { expr: ea, elem_ty: ta },
+            SVal::List { expr: eb, elem_ty: tb },
+        ) if types_compatible(ta, tb) => Some(ir::eq(ea.clone(), eb.clone())),
         (SVal::Tuple(xs), SVal::Tuple(ys)) if xs.len() == ys.len() => {
             let mut parts = Vec::with_capacity(xs.len());
             for (x, y) in xs.iter().zip(ys.iter()) {
-                parts.push(eq_sval(x, y)?);
+                parts.push(eq_sval(x, y, index)?);
             }
             Some(ir::all(parts))
         }
@@ -663,11 +756,11 @@ fn eq_sval(a: &SVal, b: &SVal) -> Option<Expr> {
                 name: nb,
                 fields: fb,
             },
-        ) if na == nb && fa.len() == fb.len() => {
+        ) if na == nb && fa.len() == fb.len() && index.has_derived_partial_eq(na) => {
             let mut parts = Vec::with_capacity(fa.len());
             for (k, va) in fa {
                 let vb = fb.get(k)?;
-                parts.push(eq_sval(va, vb)?);
+                parts.push(eq_sval(va, vb, index)?);
             }
             Some(ir::all(parts))
         }
@@ -942,22 +1035,83 @@ fn type_mentions_generic(ty: &Type, generic_names: &HashSet<String>) -> bool {
     }
 }
 
+static NEXT_BIND_ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+
 #[derive(Clone)]
 enum AssignTarget {
-    Var(String),
-    Field(String, String),
+    Var(usize),
+    Field(usize, String),
 }
 
 #[derive(Clone)]
 struct Frame {
     file: PathBuf,
     mod_path: Vec<String>,
-    vars: HashMap<String, SVal>,
-    mut_ref_params: HashSet<String>,
+    scopes: Vec<HashMap<String, usize>>,
+    vars: HashMap<usize, SVal>,
+    mut_ref_params: HashSet<usize>,
     type_params: HashMap<String, RType>,
     returned: Expr,
     return_val: Option<SVal>,
     expected_ret: Option<RType>,
+}
+
+impl Frame {
+    fn new(
+        file: PathBuf,
+        mod_path: Vec<String>,
+        type_params: HashMap<String, RType>,
+        expected_ret: Option<RType>,
+    ) -> Self {
+        Self {
+            file,
+            mod_path,
+            scopes: vec![HashMap::new()],
+            vars: HashMap::new(),
+            mut_ref_params: HashSet::new(),
+            type_params,
+            returned: ir::false_expr(),
+            return_val: None,
+            expected_ret,
+        }
+    }
+
+    fn push_scope(&mut self) {
+        self.scopes.push(HashMap::new());
+    }
+
+    fn pop_scope(&mut self) {
+        if self.scopes.len() > 1 {
+            self.scopes.pop();
+        }
+    }
+
+    fn bind_new(&mut self, name: String, val: SVal) -> usize {
+        let id = NEXT_BIND_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if let Some(top) = self.scopes.last_mut() {
+            top.insert(name, id);
+        }
+        self.vars.insert(id, val);
+        id
+    }
+
+    fn lookup_id(&self, name: &str) -> Option<usize> {
+        for scope in self.scopes.iter().rev() {
+            if let Some(&id) = scope.get(name) {
+                return Some(id);
+            }
+        }
+        None
+    }
+
+    fn get(&self, name: &str) -> Option<&SVal> {
+        let id = self.lookup_id(name)?;
+        self.vars.get(&id)
+    }
+
+    fn outer_var_ids(&self) -> Vec<usize> {
+        self.vars.keys().copied().collect()
+    }
 }
 
 struct Translator<'a> {
@@ -970,6 +1124,7 @@ struct Translator<'a> {
     extra_binders_stack: Vec<Binder>,
     next_var: usize,
     call_depth: usize,
+    rec_calls_emitted: usize,
     cur_file: PathBuf,
 }
 
@@ -985,6 +1140,7 @@ impl<'a> Translator<'a> {
             extra_binders_stack: Vec::new(),
             next_var: 0,
             call_depth: 0,
+            rec_calls_emitted: 0,
             cur_file: file,
         }
     }
@@ -1025,9 +1181,13 @@ impl<'a> Translator<'a> {
                 let (name, expr) = self.fresh_var("x", Ty::Int);
                 let (lo, hi) = spec.effective_bounds();
                 let domain = if (&hi - &lo) <= BigInt::from(512) && lo <= hi {
-                    let lo_i = lo.to_i64().unwrap();
-                    let hi_i = hi.to_i64().unwrap();
-                    Some((lo_i..=hi_i).map(|v| Scalar::Int(BigInt::from(v))).collect())
+                    let mut dom = Vec::new();
+                    let mut cur = lo.clone();
+                    while cur <= hi {
+                        dom.push(Scalar::Int(cur.clone()));
+                        cur += 1;
+                    }
+                    Some(dom)
                 } else {
                     None
                 };
@@ -1219,7 +1379,7 @@ impl<'a> Translator<'a> {
         text: String,
         sides: Option<ObligationSides>,
     ) {
-        if guard.is_false() {
+        if guard.is_false() && kind != ObligationKind::Expect {
             return;
         }
         let start = span.start();
@@ -1243,19 +1403,36 @@ impl<'a> Translator<'a> {
         guard: &Expr,
         expected: Option<&RType>,
     ) -> Result<SVal, Unsupported> {
+        frame.push_scope();
         let mut last = SVal::Unit;
         for (i, stmt) in block.stmts.iter().enumerate() {
             let is_last = i + 1 == block.stmts.len();
             let active = ir::and(guard.clone(), ir::not(frame.returned.clone()));
             if active.is_false() {
-                break;
+                if self.call_depth == 0
+                    && let Stmt::Macro(sm) = stmt
+                    && let Some(mname) = sm.mac.path.segments.last().map(|s| s.ident.to_string())
+                    && matches!(mname.as_str(), "assert" | "assert_eq" | "assert_ne")
+                {
+                    self.push_obligation(
+                        ObligationKind::Expect,
+                        ir::false_expr(),
+                        ir::true_expr(),
+                        sm.span(),
+                        sm.to_token_stream().to_string(),
+                        None,
+                    );
+                }
+                continue;
             }
             match stmt {
                 Stmt::Local(local) => {
                     let Some(init) = &local.init else {
+                        frame.pop_scope();
                         return Err(self.unsup(local.span(), "uninitialized `let` binding is not supported"));
                     };
                     if init.diverge.is_some() {
+                        frame.pop_scope();
                         return Err(self.unsup(local.span(), "`let ... else` is not supported"));
                     }
                     let (pat_inner, ann_ty) = match &local.pat {
@@ -1272,7 +1449,24 @@ impl<'a> Translator<'a> {
                         }
                         other => (other, None),
                     };
+                    let rec_before = self.rec_calls_emitted;
                     let val = self.eval_expr(&init.expr, frame, &active, ann_ty.as_ref())?;
+                    if !self.active_rec.is_empty() && self.rec_calls_emitted > rec_before {
+                        frame.pop_scope();
+                        return Err(self.unsup(
+                            local.span(),
+                            "binding a recursive call in `let` is not supported (place the recursive call in the return branch)",
+                        ));
+                    }
+                    if let Some(ref want_ty) = ann_ty
+                        && !types_compatible(&val.rtype(), want_ty)
+                    {
+                        frame.pop_scope();
+                        return Err(self.unsup(
+                            local.span(),
+                            "type mismatch between `let` annotation and initializer",
+                        ));
+                    }
                     self.bind_pat(pat_inner, val, frame)?;
                     last = SVal::Unit;
                 }
@@ -1282,7 +1476,18 @@ impl<'a> Translator<'a> {
                     } else {
                         None
                     };
+                    let rec_before = self.rec_calls_emitted;
                     let v = self.eval_expr(expr, frame, &active, want)?;
+                    if semi.is_some()
+                        && !self.active_rec.is_empty()
+                        && self.rec_calls_emitted > rec_before
+                    {
+                        frame.pop_scope();
+                        return Err(self.unsup(
+                            expr.span(),
+                            "discarding the result of a recursive call is not supported",
+                        ));
+                    }
                     if is_last && semi.is_none() {
                         last = v;
                     } else {
@@ -1294,17 +1499,19 @@ impl<'a> Translator<'a> {
                     last = SVal::Unit;
                 }
                 Stmt::Item(_) => {
+                    frame.pop_scope();
                     return Err(self.unsup(stmt.span(), "nested items inside function bodies are not supported"));
                 }
             }
         }
+        frame.pop_scope();
         Ok(last)
     }
 
     fn bind_pat(&self, pat: &Pat, val: SVal, frame: &mut Frame) -> Result<(), Unsupported> {
         match pat {
             Pat::Ident(pi) => {
-                frame.vars.insert(pi.ident.to_string(), val);
+                frame.bind_new(pi.ident.to_string(), val);
                 Ok(())
             }
             Pat::Wild(_) => Ok(()),
@@ -1409,17 +1616,20 @@ impl<'a> Translator<'a> {
                 let rhs_is_lit = is_literal_like(rhs_e);
                 let (lhs, rhs) = if lhs_is_lit && !rhs_is_lit {
                     let rhs = self.eval_expr(rhs_e, frame, guard, None)?;
+                    let lguard = ir::and(guard.clone(), ir::not(frame.returned.clone()));
                     let lhs_hint = Some(rhs.rtype());
-                    let lhs = self.eval_expr(lhs_e, frame, guard, lhs_hint.as_ref())?;
+                    let lhs = self.eval_expr(lhs_e, frame, &lguard, lhs_hint.as_ref())?;
                     (lhs, rhs)
                 } else {
                     let lhs = self.eval_expr(lhs_e, frame, guard, None)?;
+                    let rguard = ir::and(guard.clone(), ir::not(frame.returned.clone()));
                     let rhs_hint = Some(lhs.rtype());
-                    let rhs = self.eval_expr(rhs_e, frame, guard, rhs_hint.as_ref())?;
+                    let rhs = self.eval_expr(rhs_e, frame, &rguard, rhs_hint.as_ref())?;
                     (lhs, rhs)
                 };
-                let eq_e = eq_sval(&lhs, &rhs)
+                let eq_e = eq_sval(&lhs, &rhs, self.index)
                     .ok_or_else(|| self.unsup(span, format!("cannot compare values in `{name}!`")))?;
+                let active_guard = ir::and(guard.clone(), ir::not(frame.returned.clone()));
                 let negated = name == "assert_ne";
                 let claim = if negated { ir::not(eq_e) } else { eq_e };
                 let sides = match (&lhs, &rhs) {
@@ -1443,7 +1653,7 @@ impl<'a> Translator<'a> {
                     }
                     _ => None,
                 };
-                self.push_obligation(ObligationKind::Expect, guard.clone(), claim, span, text, sides);
+                self.push_obligation(ObligationKind::Expect, active_guard, claim, span, text, sides);
                 Ok(SVal::Unit)
             }
             "panic" | "unreachable" | "todo" | "unimplemented" => {
@@ -1603,7 +1813,7 @@ impl<'a> Translator<'a> {
         let segs: Vec<String> = path.segments.iter().map(|s| s.ident.to_string()).collect();
         if segs.len() == 1 {
             let name = &segs[0];
-            if let Some(v) = frame.vars.get(name) {
+            if let Some(v) = frame.get(name) {
                 return Ok(v.clone());
             }
             if name == "None" {
@@ -1691,16 +1901,7 @@ impl<'a> Translator<'a> {
         {
             let rty = resolve_type(self.index, &c.file, &c.module_path, &c.ty)
                 .map_err(|m| self.unsup(span, m))?;
-            let mut sub_frame = Frame {
-                file: c.file,
-                mod_path: c.module_path,
-                vars: HashMap::new(),
-                mut_ref_params: HashSet::new(),
-                type_params: HashMap::new(),
-                returned: ir::false_expr(),
-                return_val: None,
-                expected_ret: Some(rty.clone()),
-            };
+            let mut sub_frame = Frame::new(c.file, c.module_path, HashMap::new(), Some(rty.clone()));
             return self.eval_expr(&c.expr, &mut sub_frame, &ir::true_expr(), Some(&rty));
         }
 
@@ -1791,27 +1992,55 @@ impl<'a> Translator<'a> {
         guard: &Expr,
         expected: Option<&RType>,
     ) -> Result<SVal, Unsupported> {
-        // Short-circuit boolean operators
-        if matches!(b.op, BinOp::And(_)) {
+        // Short-circuit boolean operators (soundly merging RHS mutations/returns under short-circuit condition)
+        if matches!(b.op, BinOp::And(_) | BinOp::Or(_)) {
+            let is_and = matches!(b.op, BinOp::And(_));
             let lv = self.eval_expr(&b.left, frame, guard, Some(&RType::Bool))?;
             let le = lv.as_bool(self, b.left.span())?;
-            let r_guard = ir::and(guard.clone(), le.clone());
-            let rv = self.eval_expr(&b.right, frame, &r_guard, Some(&RType::Bool))?;
+            let run_rhs = if is_and { le.clone() } else { ir::not(le.clone()) };
+            let r_guard = ir::and(
+                ir::and(guard.clone(), ir::not(frame.returned.clone())),
+                run_rhs.clone(),
+            );
+            if r_guard.is_false() {
+                return Ok(SVal::Bool(if is_and {
+                    ir::false_expr()
+                } else {
+                    ir::true_expr()
+                }));
+            }
+            let mut rhs_frame = frame.clone();
+            let rv = self.eval_expr(&b.right, &mut rhs_frame, &r_guard, Some(&RType::Bool))?;
             let re = rv.as_bool(self, b.right.span())?;
-            return Ok(SVal::Bool(ir::and(le, re)));
-        }
-        if matches!(b.op, BinOp::Or(_)) {
-            let lv = self.eval_expr(&b.left, frame, guard, Some(&RType::Bool))?;
-            let le = lv.as_bool(self, b.left.span())?;
-            let r_guard = ir::and(guard.clone(), ir::not(le.clone()));
-            let rv = self.eval_expr(&b.right, frame, &r_guard, Some(&RType::Bool))?;
-            let re = rv.as_bool(self, b.right.span())?;
-            return Ok(SVal::Bool(ir::or(le, re)));
+            for id in frame.outer_var_ids() {
+                if let (Some(old_v), Some(new_v)) = (frame.vars.get(&id), rhs_frame.vars.get(&id))
+                    && !same_sval(old_v, new_v)
+                {
+                    let merged = merge_sval(&run_rhs, new_v, old_v)
+                        .ok_or_else(|| self.unsup(b.span(), "cannot merge short-circuit state"))?;
+                    frame.vars.insert(id, merged);
+                }
+            }
+            frame.returned = ir::ite(run_rhs.clone(), rhs_frame.returned.clone(), frame.returned.clone());
+            frame.return_val = match (&rhs_frame.return_val, &frame.return_val) {
+                (Some(a), Some(b_v)) => Some(
+                    merge_sval(&run_rhs, a, b_v)
+                        .ok_or_else(|| self.unsup(b.span(), "cannot merge short-circuit returns"))?,
+                ),
+                (Some(a), None) => Some(a.clone()),
+                (None, Some(b_v)) => Some(b_v.clone()),
+                (None, None) => None,
+            };
+            return Ok(SVal::Bool(if is_and {
+                ir::and(le, re)
+            } else {
+                ir::or(le, re)
+            }));
         }
         // Compound assignments: `x += e`, `x -= e`, `x *= e` (including `*x` and `x.field`)
         if matches!(b.op, BinOp::AddAssign(_) | BinOp::SubAssign(_) | BinOp::MulAssign(_)) {
             let target = self
-                .parse_assign_target(&b.left, frame)
+                .parse_place_target(&b.left, frame, false)
                 .ok_or_else(|| {
                     self.unsup(
                         b.span(),
@@ -1821,7 +2050,13 @@ impl<'a> Translator<'a> {
             let cur = self.read_assign_target(&target, frame, b.left.span())?;
             let (le, spec) = cur.as_int(self, b.left.span())?;
             let rv = self.eval_expr(&b.right, frame, guard, Some(&RType::Int(spec.unwrapped())))?;
-            let (re, _) = rv.as_int(self, b.right.span())?;
+            let (re, rspec) = rv.as_int(self, b.right.span())?;
+            if spec.name != rspec.name {
+                return Err(self.unsup(
+                    b.span(),
+                    format!("mismatched integer types `{}` and `{}` in compound assignment", spec.name, rspec.name),
+                ));
+            }
             let res = match b.op {
                 BinOp::AddAssign(_) => ir::add(le, re),
                 BinOp::SubAssign(_) => ir::sub(le, re),
@@ -1877,12 +2112,12 @@ impl<'a> Translator<'a> {
 
         match b.op {
             BinOp::Eq(_) => {
-                let eq = eq_sval(&lv, &rv)
+                let eq = eq_sval(&lv, &rv, self.index)
                     .ok_or_else(|| self.unsup(b.span(), "unsupported `==` comparison"))?;
                 Ok(SVal::Bool(eq))
             }
             BinOp::Ne(_) => {
-                let eq = eq_sval(&lv, &rv)
+                let eq = eq_sval(&lv, &rv, self.index)
                     .ok_or_else(|| self.unsup(b.span(), "unsupported `!=` comparison"))?;
                 Ok(SVal::Bool(ir::not(eq)))
             }
@@ -1989,43 +2224,53 @@ impl<'a> Translator<'a> {
     fn update_var(
         &self,
         frame: &mut Frame,
-        name: &str,
+        id: usize,
         new_val: SVal,
         span: proc_macro2::Span,
     ) -> Result<(), Unsupported> {
         if frame.returned.is_false() {
-            frame.vars.insert(name.to_string(), new_val);
+            frame.vars.insert(id, new_val);
             return Ok(());
         }
         if frame.returned.is_true() {
             return Ok(());
         }
-        if let Some(old_val) = frame.vars.get(name) {
+        if let Some(old_val) = frame.vars.get(&id) {
             let merged = merge_sval(&frame.returned, old_val, &new_val)
-                .ok_or_else(|| self.unsup(span, format!("cannot merge conditional update to `{name}`")))?;
-            frame.vars.insert(name.to_string(), merged);
+                .ok_or_else(|| self.unsup(span, "cannot merge conditional variable update"))?;
+            frame.vars.insert(id, merged);
         } else {
-            frame.vars.insert(name.to_string(), new_val);
+            frame.vars.insert(id, new_val);
         }
         Ok(())
     }
 
-    fn parse_assign_target(&self, expr: &SynExpr, frame: &Frame) -> Option<AssignTarget> {
+    fn parse_place_target(
+        &self,
+        expr: &SynExpr,
+        frame: &Frame,
+        allow_bare_mut_ref: bool,
+    ) -> Option<AssignTarget> {
         match expr {
-            SynExpr::Paren(p) => self.parse_assign_target(&p.expr, frame),
-            SynExpr::Group(g) => self.parse_assign_target(&g.expr, frame),
+            SynExpr::Paren(p) => self.parse_place_target(&p.expr, frame, allow_bare_mut_ref),
+            SynExpr::Group(g) => self.parse_place_target(&g.expr, frame, allow_bare_mut_ref),
             SynExpr::Path(ep) if ep.path.segments.len() == 1 => {
-                Some(AssignTarget::Var(ep.path.segments[0].ident.to_string()))
+                let name = ep.path.segments[0].ident.to_string();
+                let id = frame.lookup_id(&name)?;
+                if !allow_bare_mut_ref && frame.mut_ref_params.contains(&id) {
+                    return None;
+                }
+                Some(AssignTarget::Var(id))
             }
             SynExpr::Unary(ExprUnary {
                 op: UnOp::Deref(_),
                 expr: inner,
                 ..
             }) => {
-                if let Some(AssignTarget::Var(name)) = self.parse_assign_target(inner, frame)
-                    && frame.mut_ref_params.contains(&name)
+                if let Some(AssignTarget::Var(id)) = self.parse_place_target(inner, frame, true)
+                    && frame.mut_ref_params.contains(&id)
                 {
-                    return Some(AssignTarget::Var(name));
+                    return Some(AssignTarget::Var(id));
                 }
                 None
             }
@@ -2033,8 +2278,8 @@ impl<'a> Translator<'a> {
                 let Member::Named(field_ident) = &ef.member else {
                     return None;
                 };
-                if let Some(AssignTarget::Var(var_name)) = self.parse_assign_target(&ef.base, frame) {
-                    return Some(AssignTarget::Field(var_name, field_ident.to_string()));
+                if let Some(AssignTarget::Var(id)) = self.parse_place_target(&ef.base, frame, true) {
+                    return Some(AssignTarget::Field(id, field_ident.to_string()));
                 }
                 None
             }
@@ -2049,12 +2294,12 @@ impl<'a> Translator<'a> {
         span: proc_macro2::Span,
     ) -> Result<SVal, Unsupported> {
         match target {
-            AssignTarget::Var(name) => frame
+            AssignTarget::Var(id) => frame
                 .vars
-                .get(name)
+                .get(id)
                 .cloned()
-                .ok_or_else(|| self.unsup(span, format!("unknown variable `{name}`"))),
-            AssignTarget::Field(var_name, fname) => match frame.vars.get(var_name) {
+                .ok_or_else(|| self.unsup(span, "unknown variable")),
+            AssignTarget::Field(id, fname) => match frame.vars.get(id) {
                 Some(SVal::Struct { fields, .. }) => fields
                     .get(fname)
                     .cloned()
@@ -2072,13 +2317,13 @@ impl<'a> Translator<'a> {
         span: proc_macro2::Span,
     ) -> Result<(), Unsupported> {
         match target {
-            AssignTarget::Var(name) => self.update_var(frame, name, new_val, span),
-            AssignTarget::Field(var_name, fname) => {
-                let Some(SVal::Struct { name, mut fields }) = frame.vars.get(var_name).cloned() else {
+            AssignTarget::Var(id) => self.update_var(frame, *id, new_val, span),
+            AssignTarget::Field(id, fname) => {
+                let Some(SVal::Struct { name, mut fields }) = frame.vars.get(id).cloned() else {
                     return Err(self.unsup(span, "field assignment target is not a struct"));
                 };
                 fields.insert(fname.clone(), new_val);
-                self.update_var(frame, var_name, SVal::Struct { name, fields }, span)
+                self.update_var(frame, *id, SVal::Struct { name, fields }, span)
             }
         }
     }
@@ -2092,10 +2337,15 @@ impl<'a> Translator<'a> {
         guard: &Expr,
     ) -> Result<SVal, Unsupported> {
         let target = self
-            .parse_assign_target(left, frame)
+            .parse_place_target(left, frame, false)
             .ok_or_else(|| self.unsup(span, "unsupported assignment target"))?;
         let hint = self.read_assign_target(&target, frame, span).ok().map(|v| v.rtype());
         let val = self.eval_expr(right, frame, guard, hint.as_ref())?;
+        if let Some(ref want_ty) = hint
+            && !types_compatible(&val.rtype(), want_ty)
+        {
+            return Err(self.unsup(span, "type mismatch in assignment"));
+        }
         self.write_assign_target(&target, val, frame, span)?;
         Ok(SVal::Unit)
     }
@@ -2107,33 +2357,48 @@ impl<'a> Translator<'a> {
         guard: &Expr,
         expected: Option<&RType>,
     ) -> Result<SVal, Unsupported> {
-        let mut then_frame = frame.clone();
+        let mut then_frame;
         let cond = if let SynExpr::Let(ExprLet { pat, expr, .. }) = eif.cond.as_ref() {
             let scrut = self.eval_expr(expr, frame, guard, None)?;
+            then_frame = frame.clone();
+            then_frame.push_scope();
             self.match_pattern(pat, &scrut, &mut then_frame)?
         } else {
             let cond_v = self.eval_expr(&eif.cond, frame, guard, Some(&RType::Bool))?;
             then_frame = frame.clone();
+            then_frame.push_scope();
             cond_v.as_bool(self, eif.cond.span())?
         };
 
-        let then_guard = ir::and(guard.clone(), cond.clone());
-        let else_guard = ir::and(guard.clone(), ir::not(cond.clone()));
+        let active_guard = ir::and(guard.clone(), ir::not(frame.returned.clone()));
+        let then_guard = ir::and(active_guard.clone(), cond.clone());
+        let else_guard = ir::and(active_guard, ir::not(cond.clone()));
 
         let then_val = if then_guard.is_false() {
+            if self.call_depth == 0 {
+                self.record_dead_block_asserts(&eif.then_branch);
+            }
             SVal::Unit
         } else {
             self.eval_block(&eif.then_branch, &mut then_frame, &then_guard, expected)?
         };
+        then_frame.pop_scope();
 
         let mut else_frame = frame.clone();
+        else_frame.push_scope();
         let else_val = if else_guard.is_false() {
+            if self.call_depth == 0
+                && let Some((_, else_expr)) = &eif.else_branch
+            {
+                self.record_dead_expr_asserts(else_expr);
+            }
             SVal::Unit
         } else if let Some((_, else_expr)) = &eif.else_branch {
             self.eval_expr(else_expr, &mut else_frame, &else_guard, expected)?
         } else {
             SVal::Unit
         };
+        else_frame.pop_scope();
 
         if then_guard.is_false() {
             *frame = else_frame;
@@ -2144,18 +2409,15 @@ impl<'a> Translator<'a> {
             return Ok(then_val);
         }
 
-        // Merge mutated variables from the outer scope
-        let outer_keys: Vec<String> = frame.vars.keys().cloned().collect();
-        for key in outer_keys {
-            if let (Some(vt), Some(ve)) = (then_frame.vars.get(&key), else_frame.vars.get(&key)) {
+        for id in frame.outer_var_ids() {
+            if let (Some(vt), Some(ve)) = (then_frame.vars.get(&id), else_frame.vars.get(&id)) {
                 let merged = merge_sval(&cond, vt, ve).ok_or_else(|| {
-                    self.unsup(eif.span(), format!("cannot merge variable `{key}` across `if`"))
+                    self.unsup(eif.span(), "cannot merge mutated variable across `if`")
                 })?;
-                frame.vars.insert(key, merged);
+                frame.vars.insert(id, merged);
             }
         }
 
-        // Merge early returns
         frame.returned = ir::ite(cond.clone(), then_frame.returned.clone(), else_frame.returned.clone());
         frame.return_val = match (&then_frame.return_val, &else_frame.return_val) {
             (Some(a), Some(b)) => Some(
@@ -2167,7 +2429,6 @@ impl<'a> Translator<'a> {
             (None, None) => None,
         };
 
-        // Merge branch result values (taking early returns into account)
         if then_frame.returned.is_true() && !else_frame.returned.is_true() {
             return Ok(else_val);
         }
@@ -2181,6 +2442,56 @@ impl<'a> Translator<'a> {
             .ok_or_else(|| self.unsup(eif.span(), "incompatible branch types in `if`"))
     }
 
+    fn record_dead_block_asserts(&mut self, block: &Block) {
+        for stmt in &block.stmts {
+            match stmt {
+                Stmt::Macro(sm) => {
+                    if let Some(mname) = sm.mac.path.segments.last().map(|s| s.ident.to_string())
+                        && matches!(mname.as_str(), "assert" | "assert_eq" | "assert_ne")
+                    {
+                        self.push_obligation(
+                            ObligationKind::Expect,
+                            ir::false_expr(),
+                            ir::true_expr(),
+                            sm.span(),
+                            sm.to_token_stream().to_string(),
+                            None,
+                        );
+                    }
+                }
+                Stmt::Expr(e, _) => self.record_dead_expr_asserts(e),
+                _ => {}
+            }
+        }
+    }
+
+    fn record_dead_expr_asserts(&mut self, expr: &SynExpr) {
+        match expr {
+            SynExpr::Block(eb) => self.record_dead_block_asserts(&eb.block),
+            SynExpr::If(eif) => {
+                self.record_dead_block_asserts(&eif.then_branch);
+                if let Some((_, eb)) = &eif.else_branch {
+                    self.record_dead_expr_asserts(eb);
+                }
+            }
+            SynExpr::Macro(em) => {
+                if let Some(mname) = em.mac.path.segments.last().map(|s| s.ident.to_string())
+                    && matches!(mname.as_str(), "assert" | "assert_eq" | "assert_ne")
+                {
+                    self.push_obligation(
+                        ObligationKind::Expect,
+                        ir::false_expr(),
+                        ir::true_expr(),
+                        em.span(),
+                        em.to_token_stream().to_string(),
+                        None,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn eval_match(
         &mut self,
         em: &ExprMatch,
@@ -2189,26 +2500,46 @@ impl<'a> Translator<'a> {
         expected: Option<&RType>,
     ) -> Result<SVal, Unsupported> {
         let scrut = self.eval_expr(&em.expr, frame, guard, None)?;
+        let active_guard = ir::and(guard.clone(), ir::not(frame.returned.clone()));
         let mut remaining = ir::true_expr();
         let mut arm_results: Vec<(Expr, SVal, Frame)> = Vec::new();
+        let outer_ids = frame.outer_var_ids();
 
         for arm in &em.arms {
             if remaining.is_false() {
                 break;
             }
             let mut arm_frame = frame.clone();
+            arm_frame.push_scope();
             let pat_cond = self.match_pattern(&arm.pat, &scrut, &mut arm_frame)?;
             let mut arm_cond = ir::and(remaining.clone(), pat_cond);
             if let Some((_, guard_expr)) = &arm.guard {
-                let g_active = ir::and(guard.clone(), arm_cond.clone());
-                let gv = self.eval_expr(guard_expr, &mut arm_frame, &g_active, Some(&RType::Bool))?;
+                let g_active = ir::and(active_guard.clone(), arm_cond.clone());
+                let mut g_frame = arm_frame.clone();
+                let gv = self.eval_expr(guard_expr, &mut g_frame, &g_active, Some(&RType::Bool))?;
+                if !ir::same(&g_frame.returned, &arm_frame.returned)
+                    || outer_ids.iter().any(|id| {
+                        match (arm_frame.vars.get(id), g_frame.vars.get(id)) {
+                            (Some(a), Some(b)) => !same_sval(a, b),
+                            _ => false,
+                        }
+                    })
+                {
+                    return Err(self.unsup(
+                        guard_expr.span(),
+                        "side effects or early returns inside `match` arm guards are not supported",
+                    ));
+                }
                 let ge = gv.as_bool(self, guard_expr.span())?;
                 arm_cond = ir::and(arm_cond, ge);
             }
-            let full_guard = ir::and(guard.clone(), arm_cond.clone());
+            let full_guard = ir::and(active_guard.clone(), arm_cond.clone());
             if !full_guard.is_false() {
                 let val = self.eval_expr(&arm.body, &mut arm_frame, &full_guard, expected)?;
+                arm_frame.pop_scope();
                 arm_results.push((arm_cond.clone(), val, arm_frame));
+            } else if self.call_depth == 0 {
+                self.record_dead_expr_asserts(&arm.body);
             }
             remaining = ir::and(remaining, ir::not(arm_cond));
         }
@@ -2217,16 +2548,15 @@ impl<'a> Translator<'a> {
             return Ok(SVal::Unit);
         }
 
-        let outer_keys: Vec<String> = frame.vars.keys().cloned().collect();
         let mut acc_iter = arm_results.into_iter().rev();
         let (_, mut acc_val, mut acc_frame) = acc_iter.next().unwrap();
 
         for (cond, val, aframe) in acc_iter {
-            for key in &outer_keys {
-                if let (Some(v1), Some(v2)) = (aframe.vars.get(key), acc_frame.vars.get(key)) {
+            for id in &outer_ids {
+                if let (Some(v1), Some(v2)) = (aframe.vars.get(id), acc_frame.vars.get(id)) {
                     let merged = merge_sval(&cond, v1, v2)
                         .ok_or_else(|| self.unsup(em.span(), "cannot merge match arm state"))?;
-                    acc_frame.vars.insert(key.clone(), merged);
+                    acc_frame.vars.insert(*id, merged);
                 }
             }
             acc_frame.returned =
@@ -2246,12 +2576,18 @@ impl<'a> Translator<'a> {
             }
         }
 
-        *frame = acc_frame;
+        for id in &outer_ids {
+            if let Some(v) = acc_frame.vars.get(id) {
+                frame.vars.insert(*id, v.clone());
+            }
+        }
+        frame.returned = acc_frame.returned;
+        frame.return_val = acc_frame.return_val;
         Ok(acc_val)
     }
 
     fn match_pattern(
-        &self,
+        &mut self,
         pat: &Pat,
         scrut: &SVal,
         frame: &mut Frame,
@@ -2259,7 +2595,6 @@ impl<'a> Translator<'a> {
         match pat {
             Pat::Wild(_) => Ok(ir::true_expr()),
             Pat::Ident(pi) if pi.subpat.is_none() => {
-                // Could be `None` or a unit enum variant or a variable binding!
                 let name = pi.ident.to_string();
                 if name == "None"
                     && let SVal::Option { is_some, .. } = scrut
@@ -2274,20 +2609,44 @@ impl<'a> Translator<'a> {
                 {
                     return Ok(ir::eq(tag.clone(), ir::lit_int(idx as u64)));
                 }
-                frame.vars.insert(name, scrut.clone());
+                if pi.by_ref.is_none()
+                    && pi.mutability.is_none()
+                    && let Some(c) = self
+                        .index
+                        .resolve_const(&frame.file, &frame.mod_path, std::slice::from_ref(&name))
+                        .cloned()
+                {
+                    let rty = resolve_type(self.index, &c.file, &c.module_path, &c.ty)
+                        .map_err(|m| self.unsup(pi.span(), m))?;
+                    let mut sub_frame =
+                        Frame::new(c.file, c.module_path, HashMap::new(), Some(rty.clone()));
+                    let cval = self.eval_expr(&c.expr, &mut sub_frame, &ir::true_expr(), Some(&rty))?;
+                    return eq_sval(scrut, &cval, self.index)
+                        .ok_or_else(|| self.unsup(pi.span(), "constant pattern mismatch"));
+                }
+                frame.bind_new(name, scrut.clone());
                 Ok(ir::true_expr())
             }
             Pat::Or(po) => {
                 let mut cond = ir::false_expr();
+                let before_len = frame.vars.len();
                 for case in &po.cases {
-                    let c = self.match_pattern(case, scrut, frame)?;
+                    let mut alt_frame = frame.clone();
+                    let c = self.match_pattern(case, scrut, &mut alt_frame)?;
+                    if alt_frame.vars.len() != before_len {
+                        return Err(self.unsup(
+                            po.span(),
+                            "variable bindings inside `|` or-patterns are not supported",
+                        ));
+                    }
                     cond = ir::or(cond, c);
                 }
                 Ok(cond)
             }
             Pat::Lit(pl) => {
                 let lv = self.eval_lit(&pl.lit, pl.span(), Some(&scrut.rtype()))?;
-                eq_sval(scrut, &lv).ok_or_else(|| self.unsup(pl.span(), "literal pattern mismatch"))
+                eq_sval(scrut, &lv, self.index)
+                    .ok_or_else(|| self.unsup(pl.span(), "literal pattern mismatch"))
             }
             Pat::Range(pr) => {
                 let (e, _) = scrut.as_int(self, pr.span())?;
@@ -2452,6 +2811,12 @@ impl<'a> Translator<'a> {
         } else {
             SVal::Unit
         };
+        if let Some(ref want_ty) = want
+            && !types_compatible(&val.rtype(), want_ty)
+        {
+            return Err(self.unsup(er.span(), "return expression type does not match function return type"));
+        }
+        let active_guard = ir::and(guard.clone(), ir::not(frame.returned.clone()));
         frame.return_val = match &frame.return_val {
             Some(prev) => Some(
                 merge_sval(&frame.returned, prev, &val)
@@ -2459,7 +2824,7 @@ impl<'a> Translator<'a> {
             ),
             None => Some(val),
         };
-        frame.returned = ir::or(frame.returned.clone(), guard.clone());
+        frame.returned = ir::or(frame.returned.clone(), active_guard);
         Ok(SVal::Unit)
     }
 
@@ -2781,6 +3146,7 @@ impl<'a> Translator<'a> {
         expected: Option<&RType>,
     ) -> Result<SVal, Unsupported> {
         let recv = self.eval_expr(&emc.receiver, frame, guard, None)?;
+        let guard = &ir::and(guard.clone(), ir::not(frame.returned.clone()));
         let method = emc.method.to_string();
         let text = emc.to_token_stream().to_string();
 
@@ -2792,7 +3158,7 @@ impl<'a> Translator<'a> {
         if let Some(tn) = type_name
             && let Some(entry) = self.index.resolve_method(&tn, &method).cloned()
         {
-            let recv_target = self.parse_assign_target(&emc.receiver, frame);
+            let recv_target = self.parse_place_target(&emc.receiver, frame, true);
             return self.inline_fn(
                 &entry,
                 Some(recv),
@@ -2885,8 +3251,11 @@ impl<'a> Translator<'a> {
                     guard,
                     Some(&RType::Int(spec.unwrapped())),
                 )?;
-                let (lo, _) = lo_v.as_int(self, emc.args[0].span())?;
-                let (hi, _) = hi_v.as_int(self, emc.args[1].span())?;
+                let (lo, lo_spec) = lo_v.as_int(self, emc.args[0].span())?;
+                let (hi, hi_spec) = hi_v.as_int(self, emc.args[1].span())?;
+                if spec.name != lo_spec.name || spec.name != hi_spec.name {
+                    return Err(self.unsup(emc.span(), "mismatched integer types in `.clamp()`"));
+                }
                 self.push_obligation(
                     ObligationKind::Nothrow,
                     guard.clone(),
@@ -2912,7 +3281,10 @@ impl<'a> Translator<'a> {
                     guard,
                     Some(&RType::Int(spec.unwrapped())),
                 )?;
-                let (d, _) = dv.as_int(self, emc.args[0].span())?;
+                let (d, dspec) = dv.as_int(self, emc.args[0].span())?;
+                if spec.name != dspec.name {
+                    return Err(self.unsup(emc.span(), "mismatched integer types in `.div_ceil()`"));
+                }
                 self.push_obligation(
                     ObligationKind::Nothrow,
                     guard.clone(),
@@ -2942,7 +3314,10 @@ impl<'a> Translator<'a> {
                     guard,
                     Some(&RType::Int(spec.unwrapped())),
                 )?;
-                let (o, _) = ov.as_int(self, emc.args[0].span())?;
+                let (o, ospec) = ov.as_int(self, emc.args[0].span())?;
+                if spec.name != ospec.name {
+                    return Err(self.unsup(emc.span(), format!("mismatched integer types in `.{method}()`")));
+                }
                 let raw = if method == "saturating_add" {
                     ir::add(expr.clone(), o)
                 } else {
@@ -2969,7 +3344,10 @@ impl<'a> Translator<'a> {
                     guard,
                     Some(&RType::Int(spec.unwrapped())),
                 )?;
-                let (o, _) = ov.as_int(self, emc.args[0].span())?;
+                let (o, ospec) = ov.as_int(self, emc.args[0].span())?;
+                if spec.name != ospec.name {
+                    return Err(self.unsup(emc.span(), format!("mismatched integer types in `.{method}()`")));
+                }
                 let raw = if method == "wrapping_add" {
                     ir::add(expr.clone(), o)
                 } else {
@@ -3019,7 +3397,10 @@ impl<'a> Translator<'a> {
                     guard,
                     Some(&RType::Int(spec.unwrapped())),
                 )?;
-                let (o, _) = ov.as_int(self, emc.args[0].span())?;
+                let (o, ospec) = ov.as_int(self, emc.args[0].span())?;
+                if spec.name != ospec.name {
+                    return Err(self.unsup(emc.span(), format!("mismatched integer types in `.{method}()`")));
+                }
                 let (is_some, val_expr) = match method.as_str() {
                     "checked_add" => {
                         let r = ir::add(expr.clone(), o);
@@ -3391,7 +3772,7 @@ impl<'a> Translator<'a> {
             }
             (SVal::List { expr, elem_ty }, "push") if emc.args.len() == 1 => {
                 let target = self
-                    .parse_assign_target(&emc.receiver, frame)
+                    .parse_place_target(&emc.receiver, frame, true)
                     .ok_or_else(|| {
                         self.unsup(emc.span(), "`.push()` is only supported on local `Vec` variables or struct fields")
                     })?;
@@ -3414,7 +3795,7 @@ impl<'a> Translator<'a> {
             }
             (SVal::List { expr, elem_ty }, "reverse") if emc.args.is_empty() => {
                 let target = self
-                    .parse_assign_target(&emc.receiver, frame)
+                    .parse_place_target(&emc.receiver, frame, true)
                     .ok_or_else(|| {
                         self.unsup(emc.span(), "`.reverse()` is only supported on local `Vec` variables or struct fields")
                     })?;
@@ -3489,7 +3870,7 @@ impl<'a> Translator<'a> {
                 }
             }
             (SVal::Iter { expr, elem_ty }, "fold") if emc.args.len() == 2 => {
-                let init_val = self.eval_expr(&emc.args[0], frame, guard, None)?;
+                let init_val = self.eval_expr(&emc.args[0], frame, guard, expected)?;
                 let init_ty = init_val.rtype();
                 let init_e = init_val
                     .as_ir_expr()
@@ -3517,11 +3898,14 @@ impl<'a> Translator<'a> {
                 let elem_sval = SVal::from_ir_expr(elem_var.clone(), elem_ty)
                     .ok_or_else(|| self.unsup(cl.span(), "unsupported fold element type"))?;
 
+                let outer_ids = frame.outer_var_ids();
                 let mut cl_frame = frame.clone();
-                cl_frame.vars.insert(acc_ident, acc_sval);
-                cl_frame.vars.insert(elem_ident, elem_sval);
+                cl_frame.push_scope();
+                cl_frame.bind_new(acc_ident, acc_sval);
+                cl_frame.bind_new(elem_ident, elem_sval);
                 cl_frame.returned = ir::false_expr();
                 cl_frame.return_val = None;
+                cl_frame.expected_ret = Some(init_ty.clone());
 
                 let mut cl_guard = ir::and(guard.clone(), ir::list_elem(expr.clone(), elem_var.clone()));
                 if let RType::Int(spec) = &init_ty {
@@ -3560,7 +3944,29 @@ impl<'a> Translator<'a> {
                 let body_res = self.eval_expr(&cl.body, &mut cl_frame, &cl_guard, Some(&init_ty));
                 self.extra_binders_stack.pop();
                 self.extra_binders_stack.pop();
-                let body_val = body_res?;
+                let tail_val = body_res?;
+                for id in outer_ids {
+                    if let (Some(a), Some(b)) = (frame.vars.get(&id), cl_frame.vars.get(&id))
+                        && !same_sval(a, b)
+                    {
+                        return Err(self.unsup(
+                            cl.span(),
+                            "mutating captured variables inside `.fold()` closure is not supported",
+                        ));
+                    }
+                }
+                let body_val = if cl_frame.returned.is_false() {
+                    tail_val
+                } else if let Some(rval) = cl_frame.return_val {
+                    if cl_frame.returned.is_true() || matches!(tail_val, SVal::Unit) {
+                        rval
+                    } else {
+                        merge_sval(&cl_frame.returned, &rval, &tail_val)
+                            .ok_or_else(|| self.unsup(cl.span(), "could not merge `.fold()` early return"))?
+                    }
+                } else {
+                    tail_val
+                };
                 let body_e = body_val
                     .as_ir_expr()
                     .ok_or_else(|| self.unsup(cl.span(), "`.fold()` body must return a scalar"))?;
@@ -3582,7 +3988,7 @@ impl<'a> Translator<'a> {
             }
             (SVal::Str(s), "push_str") if emc.args.len() == 1 => {
                 let target = self
-                    .parse_assign_target(&emc.receiver, frame)
+                    .parse_place_target(&emc.receiver, frame, true)
                     .ok_or_else(|| {
                         self.unsup(emc.span(), "`.push_str()` is only supported on local `String` variables or struct fields")
                     })?;
@@ -3611,7 +4017,17 @@ impl<'a> Translator<'a> {
                 let se = sub.as_str(self, emc.args[0].span())?;
                 Ok(SVal::Bool(ir::includes(s.clone(), se)))
             }
-            (_, "clone") if emc.args.is_empty() => Ok(recv),
+            (_, "clone") if emc.args.is_empty() => {
+                if let SVal::Struct { name, .. } | SVal::Enum { name, .. } = &recv
+                    && !self.index.has_derived_clone(name)
+                {
+                    return Err(self.unsup(
+                        emc.span(),
+                        format!("`.clone()` on `{name}` requires `#[derive(Clone)]`"),
+                    ));
+                }
+                Ok(recv)
+            }
             _ => Err(self.unsup(emc.span(), format!("method `.{method}()` is not supported"))),
         }
     }
@@ -3749,10 +4165,11 @@ impl<'a> Translator<'a> {
         let SVal::List { expr, elem_ty } = base else {
             return Err(self.unsup(ei.span(), "indexing is only supported on fixed-length arrays/lists"));
         };
+        let active_guard = ir::and(guard.clone(), ir::not(frame.returned.clone()));
         let idx_v = self.eval_expr(
             &ei.index,
             frame,
-            guard,
+            &active_guard,
             Some(&RType::Int(IntSpec::from_name("usize").unwrap())),
         )?;
         let (idx_e, _) = idx_v.as_int(self, ei.index.span())?;
@@ -3765,9 +4182,10 @@ impl<'a> Translator<'a> {
             ir::le(ir::lit_int(0), idx_e.clone()),
             ir::lt(idx_e.clone(), ir::lit_int(items.len() as u64)),
         );
+        let active_guard = ir::and(guard.clone(), ir::not(frame.returned.clone()));
         self.push_obligation(
             ObligationKind::Nothrow,
-            guard.clone(),
+            active_guard,
             in_bounds,
             ei.span(),
             ei.to_token_stream().to_string(),
@@ -3795,37 +4213,54 @@ impl<'a> Translator<'a> {
             return Err(self.unsup(fl.span(), "only constant integer range `for` loops are supported"));
         };
         let lo = eval_const_bigint(start_e)
-            .and_then(|v| v.to_i64())
             .ok_or_else(|| self.unsup(fl.span(), "loop start must be a constant integer"))?;
         let hi_raw = eval_const_bigint(end_e)
-            .and_then(|v| v.to_i64())
             .ok_or_else(|| self.unsup(fl.span(), "loop end must be a constant integer"))?;
         let hi_excl = match limits {
             RangeLimits::HalfOpen(_) => hi_raw,
-            RangeLimits::Closed(_) => hi_raw.saturating_add(1),
+            RangeLimits::Closed(_) => hi_raw + BigInt::from(1),
         };
-        let count = (hi_excl - lo).max(0);
-        if count > 64 {
+        let count = if hi_excl > lo {
+            &hi_excl - &lo
+        } else {
+            BigInt::zero()
+        };
+        if count > BigInt::from(64) {
             return Err(self.unsup(
                 fl.span(),
                 format!("`for` loop has {count} iterations; the limit is 64"),
             ));
         }
-        let spec = IntSpec::from_name("i64").unwrap();
-        for i in lo..hi_excl {
+        let start_suf = literal_int_suffix(start_e);
+        let end_suf = literal_int_suffix(end_e);
+        let spec_name = match (start_suf, end_suf) {
+            (Some(a), Some(b)) if a != b => {
+                return Err(self.unsup(fl.span(), "mismatched integer suffixes in `for` range"));
+            }
+            (Some(a), _) | (_, Some(a)) => a,
+            (None, None) => "i32",
+        };
+        let spec = IntSpec::from_name(spec_name)
+            .ok_or_else(|| self.unsup(fl.span(), format!("unsupported integer type `{spec_name}`")))?;
+        let mut cur = lo;
+        while cur < hi_excl {
             let active = ir::and(guard.clone(), ir::not(frame.returned.clone()));
             if active.is_false() {
                 break;
             }
+            frame.push_scope();
             self.bind_pat(
                 &fl.pat,
                 SVal::Int {
-                    expr: ir::lit_int(i),
+                    expr: ir::lit_int(cur.clone()),
                     spec: spec.clone(),
                 },
                 frame,
             )?;
-            self.eval_block(&fl.body, frame, &active, None)?;
+            let res = self.eval_block(&fl.body, frame, &active, None);
+            frame.pop_scope();
+            res?;
+            cur += 1;
         }
         Ok(SVal::Unit)
     }
@@ -3850,10 +4285,13 @@ impl<'a> Translator<'a> {
         let elem_sval = SVal::from_ir_expr(var_expr.clone(), elem_ty)
             .ok_or_else(|| self.unsup(cl.span(), "unsupported iterator element type"))?;
 
+        let outer_ids = frame.outer_var_ids();
         let mut cl_frame = frame.clone();
-        cl_frame.vars.insert(param_ident, elem_sval);
+        cl_frame.push_scope();
+        cl_frame.bind_new(param_ident, elem_sval);
         cl_frame.returned = ir::false_expr();
         cl_frame.return_val = None;
+        cl_frame.expected_ret = None;
 
         let mut cl_guard = ir::and(guard.clone(), ir::list_elem(list_expr.clone(), var_expr.clone()));
         if let RType::Int(spec) = elem_ty {
@@ -3874,7 +4312,30 @@ impl<'a> Translator<'a> {
         self.extra_binders_stack.push(elem_binder);
         let res = self.eval_expr(&cl.body, &mut cl_frame, &cl_guard, None);
         self.extra_binders_stack.pop();
-        Ok((vname, res?))
+        let tail_val = res?;
+        for id in outer_ids {
+            if let (Some(a), Some(b)) = (frame.vars.get(&id), cl_frame.vars.get(&id))
+                && !same_sval(a, b)
+            {
+                return Err(self.unsup(
+                    cl.span(),
+                    "mutating captured variables inside iterator closures is not supported",
+                ));
+            }
+        }
+        let out_val = if cl_frame.returned.is_false() {
+            tail_val
+        } else if let Some(rval) = cl_frame.return_val {
+            if cl_frame.returned.is_true() || matches!(tail_val, SVal::Unit) {
+                rval
+            } else {
+                merge_sval(&cl_frame.returned, &rval, &tail_val)
+                    .ok_or_else(|| self.unsup(cl.span(), "could not merge iterator closure early return"))?
+            }
+        } else {
+            tail_val
+        };
+        Ok((vname, out_val))
     }
 
     fn eval_combinator_closure(
@@ -3886,7 +4347,9 @@ impl<'a> Translator<'a> {
         guard: &Expr,
         expected: Option<&RType>,
     ) -> Result<SVal, Unsupported> {
+        let outer_ids = frame.outer_var_ids();
         let mut cl_frame = frame.clone();
+        cl_frame.push_scope();
         cl_frame.returned = ir::false_expr();
         cl_frame.return_val = None;
         cl_frame.expected_ret = expected.cloned();
@@ -3912,13 +4375,14 @@ impl<'a> Translator<'a> {
         let cl_guard = ir::and(guard.clone(), cond.clone());
         let tail_val = self.eval_expr(&cl.body, &mut cl_frame, &cl_guard, expected)?;
 
-        let outer_keys: Vec<String> = frame.vars.keys().cloned().collect();
-        for key in outer_keys {
-            if let (Some(old_v), Some(new_v)) = (frame.vars.get(&key), cl_frame.vars.get(&key)) {
+        for id in outer_ids {
+            if let (Some(old_v), Some(new_v)) = (frame.vars.get(&id), cl_frame.vars.get(&id))
+                && !same_sval(old_v, new_v)
+            {
                 let merged = merge_sval(cond, new_v, old_v).ok_or_else(|| {
-                    self.unsup(cl.span(), format!("cannot merge captured variable `{key}` from closure"))
+                    self.unsup(cl.span(), "cannot merge captured variable from closure")
                 })?;
-                frame.vars.insert(key, merged);
+                frame.vars.insert(id, merged);
             }
         }
 
@@ -3958,11 +4422,11 @@ impl<'a> Translator<'a> {
         if self.call_depth >= 16 {
             return Err(self.unsup(span, "recursion or deep call chain exceeded inlining limit"));
         }
-        let mut callee_vars = HashMap::new();
+        let mut callee_frame = Frame::new(fi.file.clone(), fi.module_path, HashMap::new(), Some(dst_ty.clone()));
         if let Some(FnArg::Typed(pt)) = fi.item.sig.inputs.first() {
             match pt.pat.as_ref() {
                 Pat::Ident(pi) => {
-                    callee_vars.insert(pi.ident.to_string(), val);
+                    callee_frame.bind_new(pi.ident.to_string(), val);
                 }
                 Pat::Wild(_) => {}
                 _ => {
@@ -3970,18 +4434,8 @@ impl<'a> Translator<'a> {
                 }
             }
         }
-        let saved_file = std::mem::replace(&mut self.cur_file, fi.file.clone());
+        let saved_file = std::mem::replace(&mut self.cur_file, fi.file);
         self.call_depth += 1;
-        let mut callee_frame = Frame {
-            file: fi.file,
-            mod_path: fi.module_path,
-            vars: callee_vars,
-            mut_ref_params: HashSet::new(),
-            type_params: HashMap::new(),
-            returned: ir::false_expr(),
-            return_val: None,
-            expected_ret: Some(dst_ty.clone()),
-        };
         let tail_res = self.eval_block(&fi.item.block, &mut callee_frame, guard, Some(dst_ty));
         self.call_depth -= 1;
         self.cur_file = saved_file;
@@ -4032,7 +4486,12 @@ impl<'a> Translator<'a> {
             }
         }
 
-        let fn_key = format!("{}::{}", entry.file.display(), sig.ident);
+        let fn_key = format!(
+            "{}::{}::{}",
+            entry.file.display(),
+            entry.module_path.join("::"),
+            sig.ident
+        );
 
         if let Some((lean_name, ret_ty)) = self.active_rec.get(&fn_key).cloned() {
             let ret_ir_ty = ret_ty
@@ -4045,12 +4504,17 @@ impl<'a> Translator<'a> {
                 };
                 let pty = resolve_type(self.index, &entry.file, &entry.module_path, &pt.ty)
                     .map_err(|m| self.unsup(call_span, m))?;
-                let val = self.eval_expr(arg_expr, caller_frame, guard, Some(&pty))?;
+                let active_g = ir::and(guard.clone(), ir::not(caller_frame.returned.clone()));
+                let val = self.eval_expr(arg_expr, caller_frame, &active_g, Some(&pty))?;
+                if !types_compatible(&val.rtype(), &pty) {
+                    return Err(self.unsup(arg_expr.span(), "recursive argument type mismatch"));
+                }
                 let e = val
                     .as_ir_expr()
                     .ok_or_else(|| self.unsup(arg_expr.span(), "recursive arguments must be scalar"))?;
                 arg_exprs.push(e);
             }
+            self.rec_calls_emitted += 1;
             let call_e = ir::call_fn(lean_name, ret_ir_ty, arg_exprs);
             return SVal::from_ir_expr(call_e, &ret_ty)
                 .ok_or_else(|| self.unsup(call_span, "unsupported recursive return type"));
@@ -4065,7 +4529,11 @@ impl<'a> Translator<'a> {
                 };
                 let pty = resolve_type(self.index, &entry.file, &entry.module_path, &pt.ty)
                     .map_err(|m| self.unsup(call_span, m))?;
-                let val = self.eval_expr(arg_expr, caller_frame, guard, Some(&pty))?;
+                let active_g = ir::and(guard.clone(), ir::not(caller_frame.returned.clone()));
+                let val = self.eval_expr(arg_expr, caller_frame, &active_g, Some(&pty))?;
+                if !types_compatible(&val.rtype(), &pty) {
+                    return Err(self.unsup(arg_expr.span(), "recursive argument type mismatch"));
+                }
                 let e = val
                     .as_ir_expr()
                     .ok_or_else(|| self.unsup(arg_expr.span(), "recursive arguments must be scalar"))?;
@@ -4094,10 +4562,14 @@ impl<'a> Translator<'a> {
         }
 
         let mut callee_type_params: HashMap<String, RType> = HashMap::new();
-        let mut callee_vars = HashMap::new();
-        let mut callee_mut_refs = HashSet::new();
-        let mut mut_writebacks: Vec<(String, AssignTarget)> = Vec::new();
-        let mut borrowed_roots: HashSet<String> = HashSet::new();
+        let mut callee_frame = Frame::new(
+            entry.file.clone(),
+            entry.module_path.clone(),
+            HashMap::new(),
+            None,
+        );
+        let mut mut_writebacks: Vec<(usize, AssignTarget)> = Vec::new();
+        let mut borrowed_roots: HashSet<usize> = HashSet::new();
         let mut arg_iter = args.iter();
 
         for input in &sig.inputs {
@@ -4106,6 +4578,7 @@ impl<'a> Translator<'a> {
                     let recv_val = receiver
                         .clone()
                         .ok_or_else(|| self.unsup(call_span, "missing method receiver"))?;
+                    let self_id = callee_frame.bind_new("self".to_string(), recv_val);
                     if r.reference.is_some() && r.mutability.is_some() {
                         let target = receiver_target.clone().ok_or_else(|| {
                             self.unsup(
@@ -4114,15 +4587,14 @@ impl<'a> Translator<'a> {
                             )
                         })?;
                         let root = match &target {
-                            AssignTarget::Var(v) | AssignTarget::Field(v, _) => v.clone(),
+                            AssignTarget::Var(id) | AssignTarget::Field(id, _) => *id,
                         };
                         if !borrowed_roots.insert(root) {
                             return Err(self.unsup(call_span, "aliased mutable borrow is not supported"));
                         }
-                        callee_mut_refs.insert("self".to_string());
-                        mut_writebacks.push(("self".to_string(), target));
+                        callee_frame.mut_ref_params.insert(self_id);
+                        mut_writebacks.push((self_id, target));
                     }
-                    callee_vars.insert("self".to_string(), recv_val);
                 }
                 FnArg::Typed(pt) => {
                     let arg_expr = arg_iter
@@ -4143,7 +4615,7 @@ impl<'a> Translator<'a> {
                                 )
                             })?;
                         let root = match &target {
-                            AssignTarget::Var(v) | AssignTarget::Field(v, _) => v.clone(),
+                            AssignTarget::Var(id) | AssignTarget::Field(id, _) => *id,
                         };
                         if !borrowed_roots.insert(root) {
                             return Err(self.unsup(
@@ -4161,7 +4633,7 @@ impl<'a> Translator<'a> {
                             )
                             .map_err(|m| self.unsup(arg_expr.span(), m))?;
                         }
-                        let _param_ty = resolve_type_env(
+                        let param_ty = resolve_type_env(
                             self.index,
                             &entry.file,
                             &entry.module_path,
@@ -4169,9 +4641,12 @@ impl<'a> Translator<'a> {
                             &callee_type_params,
                         )
                         .map_err(|m| self.unsup(call_span, m))?;
-                        callee_mut_refs.insert(pname.clone());
-                        mut_writebacks.push((pname.clone(), target));
-                        callee_vars.insert(pname, val);
+                        if !types_compatible(&val.rtype(), &param_ty) {
+                            return Err(self.unsup(arg_expr.span(), "`&mut` argument type mismatch"));
+                        }
+                        let pid = callee_frame.bind_new(pname, val);
+                        callee_frame.mut_ref_params.insert(pid);
+                        mut_writebacks.push((pid, target));
                     } else {
                         let hint = if !type_mentions_generic(&pt.ty, &generic_names) {
                             Some(
@@ -4194,7 +4669,8 @@ impl<'a> Translator<'a> {
                             )
                             .ok()
                         };
-                        let val = self.eval_expr(arg_expr, caller_frame, guard, hint.as_ref())?;
+                        let active_g = ir::and(guard.clone(), ir::not(caller_frame.returned.clone()));
+                        let val = self.eval_expr(arg_expr, caller_frame, &active_g, hint.as_ref())?;
                         if !generic_names.is_empty() {
                             unify_generic_type(
                                 &pt.ty,
@@ -4204,7 +4680,17 @@ impl<'a> Translator<'a> {
                             )
                             .map_err(|m| self.unsup(arg_expr.span(), m))?;
                         }
-                        callee_vars.insert(pname, val);
+                        if let Ok(resolved_param) = resolve_type_env(
+                            self.index,
+                            &entry.file,
+                            &entry.module_path,
+                            &pt.ty,
+                            &callee_type_params,
+                        ) && !types_compatible(&val.rtype(), &resolved_param)
+                        {
+                            return Err(self.unsup(arg_expr.span(), "function argument type mismatch"));
+                        }
+                        callee_frame.bind_new(pname, val);
                     }
                 }
             }
@@ -4229,45 +4715,46 @@ impl<'a> Translator<'a> {
             .map_err(|m| self.unsup(call_span, m))?,
         };
 
+        callee_frame.type_params = callee_type_params;
+        callee_frame.expected_ret = Some(ret_ty.clone());
+
+        let call_guard = ir::and(guard.clone(), ir::not(caller_frame.returned.clone()));
         let saved_file = std::mem::replace(&mut self.cur_file, entry.file.clone());
         self.call_depth += 1;
 
-        let mut callee_frame = Frame {
-            file: entry.file.clone(),
-            mod_path: entry.module_path.clone(),
-            vars: callee_vars,
-            mut_ref_params: callee_mut_refs,
-            type_params: callee_type_params,
-            returned: ir::false_expr(),
-            return_val: None,
-            expected_ret: Some(ret_ty.clone()),
-        };
-
-        let tail_res = self.eval_block(&entry.item.block, &mut callee_frame, guard, Some(&ret_ty));
+        let tail_res = self.eval_block(&entry.item.block, &mut callee_frame, &call_guard, Some(&ret_ty));
 
         self.call_depth -= 1;
         self.cur_file = saved_file;
 
         let tail_val = tail_res?;
 
-        for (callee_param, caller_target) in mut_writebacks {
-            if let Some(updated) = callee_frame.vars.get(&callee_param).cloned() {
+        for (callee_param_id, caller_target) in mut_writebacks {
+            if let Some(updated) = callee_frame.vars.get(&callee_param_id).cloned() {
                 self.write_assign_target(&caller_target, updated, caller_frame, call_span)?;
             }
         }
 
-        if callee_frame.returned.is_false() {
-            Ok(tail_val)
+        let result_val = if callee_frame.returned.is_false() {
+            tail_val
         } else if let Some(rval) = callee_frame.return_val {
             if callee_frame.returned.is_true() || matches!(tail_val, SVal::Unit) {
-                Ok(rval)
+                rval
             } else {
                 merge_sval(&callee_frame.returned, &rval, &tail_val)
-                    .ok_or_else(|| self.unsup(call_span, "could not merge early return with tail value"))
+                    .ok_or_else(|| self.unsup(call_span, "could not merge early return with tail value"))?
             }
         } else {
-            Ok(tail_val)
+            tail_val
+        };
+
+        if !types_compatible(&result_val.rtype(), &ret_ty) {
+            return Err(self.unsup(
+                call_span,
+                "inlined function return value type does not match declared return type",
+            ));
         }
+        Ok(result_val)
     }
 
     fn extract_mut_ref_arg(&self, expr: &SynExpr, frame: &Frame) -> Option<AssignTarget> {
@@ -4278,11 +4765,12 @@ impl<'a> Translator<'a> {
                 mutability: Some(_),
                 expr: inner,
                 ..
-            }) => self.parse_assign_target(inner, frame),
+            }) => self.parse_place_target(inner, frame, true),
             SynExpr::Path(ep) if ep.path.segments.len() == 1 => {
                 let name = ep.path.segments[0].ident.to_string();
-                if frame.mut_ref_params.contains(&name) {
-                    Some(AssignTarget::Var(name))
+                let id = frame.lookup_id(&name)?;
+                if frame.mut_ref_params.contains(&id) {
+                    Some(AssignTarget::Var(id))
                 } else {
                     None
                 }
@@ -4314,7 +4802,12 @@ impl<'a> Translator<'a> {
 
         let mut fn_params = Vec::new();
         let mut param_binders = Vec::new();
-        let mut callee_vars = HashMap::new();
+        let mut callee_frame = Frame::new(
+            entry.file.clone(),
+            entry.module_path.clone(),
+            HashMap::new(),
+            Some(ret_ty.clone()),
+        );
         let mut body_guard = ir::true_expr();
         let mut measure: Option<String> = None;
 
@@ -4368,29 +4861,29 @@ impl<'a> Translator<'a> {
             });
             let sval = SVal::from_ir_expr(var_e, &pty)
                 .ok_or_else(|| self.unsup(pt.span(), "unsupported recursive parameter type"))?;
-            callee_vars.insert(pname, sval);
+            callee_frame.bind_new(pname, sval);
         }
 
         let measure = measure
             .ok_or_else(|| self.unsup(call_span, "could not infer termination measure for recursive function"))?;
-        let lean_name = format!("_rec_{}", sig.ident);
+        let base_lean_name = format!("_rec_{}", sig.ident);
+        let lean_name = if self.fn_defs.iter().any(|d| d.name == base_lean_name)
+            || self.active_rec.values().any(|(n, _)| n == &base_lean_name)
+        {
+            format!(
+                "_rec_{}_{}",
+                self.fn_defs.len() + self.active_rec.len(),
+                sig.ident
+            )
+        } else {
+            base_lean_name
+        };
 
         self.active_rec
             .insert(fn_key.to_string(), (lean_name.clone(), ret_ty.clone()));
         let saved_file = std::mem::replace(&mut self.cur_file, entry.file.clone());
         let saved_extra_len = self.extra_binders_stack.len();
         self.extra_binders_stack.extend(param_binders);
-
-        let mut callee_frame = Frame {
-            file: entry.file.clone(),
-            mod_path: entry.module_path.clone(),
-            vars: callee_vars,
-            mut_ref_params: HashSet::new(),
-            type_params: HashMap::new(),
-            returned: ir::false_expr(),
-            return_val: None,
-            expected_ret: Some(ret_ty.clone()),
-        };
 
         let tail_res = self.eval_block(&entry.item.block, &mut callee_frame, &body_guard, Some(&ret_ty));
 
@@ -4411,6 +4904,9 @@ impl<'a> Translator<'a> {
         } else {
             tail_val
         };
+        if !types_compatible(&final_val.rtype(), &ret_ty) {
+            return Err(self.unsup(call_span, "recursive body return type mismatch"));
+        }
         let mut body_expr = final_val
             .as_ir_expr()
             .ok_or_else(|| self.unsup(call_span, "recursive body must return a scalar"))?;
@@ -4458,7 +4954,11 @@ impl<'a> Translator<'a> {
             };
             let pty = resolve_type(self.index, &entry.file, &entry.module_path, &pt.ty)
                 .map_err(|m| self.unsup(call_span, m))?;
-            let val = self.eval_expr(arg_expr, caller_frame, guard, Some(&pty))?;
+            let active_g = ir::and(guard.clone(), ir::not(caller_frame.returned.clone()));
+            let val = self.eval_expr(arg_expr, caller_frame, &active_g, Some(&pty))?;
+            if !types_compatible(&val.rtype(), &pty) {
+                return Err(self.unsup(arg_expr.span(), "recursive argument type mismatch"));
+            }
             let e = val
                 .as_ir_expr()
                 .ok_or_else(|| self.unsup(arg_expr.span(), "recursive arguments must be scalar"))?;
@@ -4467,6 +4967,23 @@ impl<'a> Translator<'a> {
         let call_e = ir::call_fn(lean_name, ret_ir_ty, arg_exprs);
         SVal::from_ir_expr(call_e, &ret_ty)
             .ok_or_else(|| self.unsup(call_span, "unsupported recursive return type"))
+    }
+}
+
+fn literal_int_suffix(expr: &SynExpr) -> Option<&'static str> {
+    match expr {
+        SynExpr::Paren(p) => literal_int_suffix(&p.expr),
+        SynExpr::Group(g) => literal_int_suffix(&g.expr),
+        SynExpr::Unary(u) if matches!(u.op, UnOp::Neg(_)) => literal_int_suffix(&u.expr),
+        SynExpr::Lit(ExprLit { lit: Lit::Int(li), .. }) => {
+            let suf = li.suffix();
+            if suf.is_empty() {
+                None
+            } else {
+                IntSpec::from_name(suf).map(|s| s.name)
+            }
+        }
+        _ => None,
     }
 }
 
@@ -4533,7 +5050,12 @@ fn fn_calls_self(item: &syn::ItemFn) -> bool {
 
 pub fn translate_law(index: &CrateIndex, law: &LawMeta) -> Result<TranslatedLaw, Unsupported> {
     let mut tr = Translator::new(index, law.file.clone());
-    let mut vars = HashMap::new();
+    let mut frame = Frame::new(
+        law.file.clone(),
+        law.module_path.clone(),
+        HashMap::new(),
+        Some(RType::Unit),
+    );
 
     for input in &law.item.sig.inputs {
         let FnArg::Typed(pt) = input else {
@@ -4546,19 +5068,8 @@ pub fn translate_law(index: &CrateIndex, law: &LawMeta) -> Result<TranslatedLaw,
         let rty = resolve_type(index, &law.file, &law.module_path, &pt.ty)
             .map_err(|m| tr.unsup(pt.ty.span(), m))?;
         let val = tr.make_input(&name, &rty, pt.span())?;
-        vars.insert(name, val);
+        frame.bind_new(name, val);
     }
-
-    let mut frame = Frame {
-        file: law.file.clone(),
-        mod_path: law.module_path.clone(),
-        vars,
-        mut_ref_params: HashSet::new(),
-        type_params: HashMap::new(),
-        returned: ir::false_expr(),
-        return_val: None,
-        expected_ret: Some(RType::Unit),
-    };
 
     // Attach symbolic integer & list element bounds to the initial path guard (matching TS `translate.ts`).
     let mut initial_guard = ir::true_expr();

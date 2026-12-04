@@ -363,6 +363,10 @@ impl<const MIN: i64, const MAX: i64> Domain for Int<MIN, MAX> {
     }
 
     fn sample(rng: &mut Rng, index: usize) -> Self {
+        assert!(
+            MIN <= MAX,
+            "cannot sample empty domain Int<{MIN}, {MAX}> (MIN > MAX)"
+        );
         let mid = MIN + ((MAX as i128 - MIN as i128) / 2) as i64;
         let edges = [
             MIN,
@@ -402,6 +406,10 @@ impl<const MIN: u64, const MAX: u64> Domain for UInt<MIN, MAX> {
     }
 
     fn sample(rng: &mut Rng, index: usize) -> Self {
+        assert!(
+            MIN <= MAX,
+            "cannot sample empty domain UInt<{MIN}, {MAX}> (MIN > MAX)"
+        );
         let mid = MIN + (MAX - MIN) / 2;
         let edges = [
             MIN,
@@ -438,6 +446,10 @@ impl<const MIN: usize, const MAX: usize> Domain for USize<MIN, MAX> {
     }
 
     fn sample(rng: &mut Rng, index: usize) -> Self {
+        assert!(
+            MIN <= MAX,
+            "cannot sample empty domain USize<{MIN}, {MAX}> (MIN > MAX)"
+        );
         let mid = MIN + (MAX - MIN) / 2;
         let edges = [
             MIN,
@@ -640,3 +652,6 @@ impl_tuple_domain!(0: A, 1: B);
 impl_tuple_domain!(0: A, 1: B, 2: C);
 impl_tuple_domain!(0: A, 1: B, 2: C, 3: D);
 impl_tuple_domain!(0: A, 1: B, 2: C, 3: D, 4: E);
+impl_tuple_domain!(0: A, 1: B, 2: C, 3: D, 4: E, 5: F);
+impl_tuple_domain!(0: A, 1: B, 2: C, 3: D, 4: E, 5: F, 6: G);
+impl_tuple_domain!(0: A, 1: B, 2: C, 3: D, 4: E, 5: F, 6: G, 7: H);

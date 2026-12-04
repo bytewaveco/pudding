@@ -481,8 +481,36 @@ fn prove_single_law(
 
     // Vacuity checks on guarded `Expect` obligations when everything else passed
     if findings.is_empty() {
+        let has_expect = law.obligations.iter().any(|ob| ob.kind == ObligationKind::Expect);
+        if !has_expect {
+            findings.push(Finding {
+                kind: FindingKind::Vacuous,
+                message: "this law has no reachable assertions (`assert!`/`assert_eq!`)"
+                    .to_string(),
+                file: String::new(),
+                line: 0,
+                column: 0,
+                text: None,
+                inputs: None,
+                detail: None,
+            });
+        }
         for ob in &law.obligations {
             if ob.kind != ObligationKind::Expect || ob.guard.is_true() {
+                continue;
+            }
+            if ob.guard.is_false() {
+                findings.push(Finding {
+                    kind: FindingKind::Vacuous,
+                    message: "this expectation is never reached (its guard is always false)"
+                        .to_string(),
+                    file: ob.file.clone(),
+                    line: ob.line,
+                    column: ob.column,
+                    text: Some(ob.text.clone()),
+                    inputs: None,
+                    detail: None,
+                });
                 continue;
             }
             let mut all_binders = law.binders.clone();

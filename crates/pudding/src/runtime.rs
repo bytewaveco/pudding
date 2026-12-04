@@ -15,35 +15,87 @@ enum ExternalVerdict {
     Failed(String),
 }
 
+fn unescape_tsv(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('t') => out.push('\t'),
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('\\') => out.push('\\'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn normalize_path(p: &str) -> String {
+    let norm = p.replace('\\', "/");
+    norm.strip_prefix("./").unwrap_or(&norm).to_string()
+}
+
+fn is_path_suffix(longer: &str, shorter: &str) -> bool {
+    if longer == shorter {
+        return true;
+    }
+    if let Some(prefix) = longer.strip_suffix(shorter) {
+        return prefix.ends_with('/');
+    }
+    false
+}
+
 fn load_verdict(file: &str, name: &str) -> Option<ExternalVerdict> {
     let path = env::var("PUDDING_VERDICTS_FILE").ok()?;
     let text = fs::read_to_string(path).ok()?;
     let mut map: HashMap<(String, String), ExternalVerdict> = HashMap::new();
     for line in text.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
         let mut parts = line.splitn(4, '\t');
-        let status = parts.next()?;
-        let f = parts.next()?;
-        let n = parts.next()?;
-        let detail = parts.next().unwrap_or("");
+        let Some(status) = parts.next() else {
+            continue;
+        };
+        let Some(f) = parts.next() else {
+            continue;
+        };
+        let Some(n) = parts.next() else {
+            continue;
+        };
+        let detail = unescape_tsv(parts.next().unwrap_or(""));
         let v = match status {
             "proved" => ExternalVerdict::Proved,
             "checked" => ExternalVerdict::Checked,
             "sampled" => ExternalVerdict::Sampled,
-            "failed" => ExternalVerdict::Failed(detail.to_string()),
+            "failed" => ExternalVerdict::Failed(detail),
             _ => continue,
         };
-        map.insert((f.to_string(), n.to_string()), v);
+        map.insert((normalize_path(&unescape_tsv(f)), unescape_tsv(n)), v);
     }
-    if let Some(v) = map.get(&(file.to_string(), name.to_string())) {
+    let norm_file = normalize_path(file);
+    if let Some(v) = map.get(&(norm_file.clone(), name.to_string())) {
         return Some(v.clone());
     }
-    // Suffix match for relative vs absolute paths
+    // Component-boundary suffix match for relative vs absolute paths, preferring longest match.
+    let mut best: Option<(usize, &ExternalVerdict)> = None;
     for ((f, n), v) in &map {
-        if n == name && (f.ends_with(file) || file.ends_with(f.as_str())) {
-            return Some(v.clone());
+        if n == name && (is_path_suffix(f, &norm_file) || is_path_suffix(&norm_file, f)) {
+            let score = f.len().min(norm_file.len());
+            if best.is_none_or(|(b, _)| score > b) {
+                best = Some((score, v));
+            }
         }
     }
-    None
+    best.map(|(_, v)| v.clone())
 }
 
 fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {

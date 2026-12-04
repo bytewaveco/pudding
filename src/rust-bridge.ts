@@ -31,6 +31,28 @@ function loadNapiAddon(): NapiAddon | undefined {
   }
 
   const explicit = process.env['PUDDING_NAPI_ADDON']
+
+  if (explicit) {
+    if (!existsSync(explicit)) {
+      throw new Error(`PUDDING_NAPI_ADDON not found at ${explicit}`)
+    }
+
+    const mod = { exports: {} as NapiAddon }
+    process.dlopen(mod, explicit)
+
+    if (
+      typeof mod.exports.callRpcSync !== 'function' ||
+      typeof mod.exports.callRpcAsync !== 'function'
+    ) {
+      throw new Error(
+        `PUDDING_NAPI_ADDON at ${explicit} does not export callRpcSync and callRpcAsync`,
+      )
+    }
+
+    cachedAddon = mod.exports
+    return cachedAddon
+  }
+
   const here = dirname(fileURLToPath(import.meta.url))
   const repoRoot = dirname(here)
   const libName =
@@ -40,7 +62,6 @@ function loadNapiAddon(): NapiAddon | undefined {
         ? 'pudding_napi.dll'
         : 'libpudding_napi.so'
   const candidates: string[] = []
-  if (explicit) candidates.push(explicit)
 
   try {
     const pkg = JSON.parse(readFileSync(join(repoRoot, 'package.json'), 'utf8')) as {
@@ -69,7 +90,10 @@ function loadNapiAddon(): NapiAddon | undefined {
       const mod = { exports: {} as NapiAddon }
       process.dlopen(mod, path)
 
-      if (typeof mod.exports.callRpcSync === 'function') {
+      if (
+        typeof mod.exports.callRpcSync === 'function' &&
+        typeof mod.exports.callRpcAsync === 'function'
+      ) {
         cachedAddon = mod.exports
         return cachedAddon
       }
@@ -263,9 +287,18 @@ class RpcWorker {
   constructor(bin: string) {
     this.child = spawn(bin, ['--rpc'], { stdio: ['pipe', 'pipe', 'pipe'] })
     this.setRef(false)
-    process.once('exit', () => {
-      if (!this.closed) this.child.kill()
+    let stderrTail = ''
+    this.child.stderr.on('data', (chunk: Buffer) => {
+      stderrTail += chunk.toString('utf8')
+      if (stderrTail.length > 2000) stderrTail = stderrTail.slice(-2000)
     })
+    this.child.stdin.on('error', () => {})
+
+    const onExit = () => {
+      if (!this.closed) this.child.kill()
+    }
+
+    process.once('exit', onExit)
 
     const rl = createInterface({ input: this.child.stdout })
     rl.on('line', (line) => {
@@ -283,7 +316,10 @@ class RpcWorker {
     const failAll = (reason: string) => {
       if (this.closed) return
       this.closed = true
-      const err = new Error(reason)
+      process.off('exit', onExit)
+      rl.close()
+      const detail = stderrTail.trim()
+      const err = new Error(detail ? `${reason}\n${detail}` : reason)
       while (this.queue.length) this.queue.shift()!.reject(err)
     }
 
