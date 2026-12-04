@@ -287,6 +287,7 @@ impl<S: Clone + Eq + Hash + Debug> Model<S> {
         let mut edges: Vec<Vec<Edge>> = Vec::new();
         let mut queue: VecDeque<usize> = VecDeque::new();
         let mut bounded = false;
+        let mut any_valid_init = false;
 
         for init_state in &self.init {
             if let Some(c) = &self.constraint
@@ -295,6 +296,7 @@ impl<S: Clone + Eq + Hash + Debug> Model<S> {
                 bounded = true;
                 continue;
             }
+            any_valid_init = true;
             let key = self.key_of(init_state);
             if let Some(&existing) = id_of.get(&key) {
                 if !init_ids.contains(&existing) {
@@ -317,6 +319,18 @@ impl<S: Clone + Eq + Hash + Debug> Model<S> {
         }
 
         let mut violations = Vec::new();
+        if !any_valid_init {
+            violations.push(ModelViolation {
+                property: self.name.clone(),
+                kind: "config-error",
+                trace: Vec::new(),
+                detail: if self.init.is_empty() {
+                    "model has no initial states".to_string()
+                } else {
+                    "model constraint rejected every initial state".to_string()
+                },
+            });
+        }
         let registered_actions: HashSet<&str> =
             self.actions.iter().map(|(n, _)| n.as_str()).collect();
         for name in &self.weak_fair {
@@ -1227,5 +1241,19 @@ mod tests {
             .check();
         assert!(!vacuous.ok());
         assert_eq!(vacuous.violations[0].kind, "vacuous");
+
+        // Empty initial states (or all rejected by constraint) must fail with config-error.
+        let empty_init = Model::<u8>::new_many("empty-init", vec![])
+            .eventually("anything", |&s| s == 1)
+            .strict(true)
+            .check();
+        assert!(!empty_init.ok());
+        assert_eq!(empty_init.violations[0].kind, "config-error");
+
+        let all_pruned = Model::new("all-pruned", 0u8)
+            .constraint(|&s| s > 0)
+            .check();
+        assert!(!all_pruned.ok());
+        assert_eq!(all_pruned.violations[0].kind, "config-error");
     }
 }

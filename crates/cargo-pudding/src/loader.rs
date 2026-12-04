@@ -3,8 +3,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use syn::{
-    Attribute, Expr, ExprLit, GenericArgument, Item, ItemConst, ItemEnum, ItemFn, ItemImpl,
-    ItemStruct, ItemType, Lit, Meta, PathArguments, Token, Type, UseTree,
+    Attribute, Expr, GenericArgument, Item, ItemConst, ItemEnum, ItemFn, ItemImpl, ItemStruct,
+    ItemType, Meta, PathArguments, Token, Type, UseTree,
 };
 
 #[derive(Debug, Clone)]
@@ -23,6 +23,7 @@ pub struct LawMeta {
 pub struct FnEntry {
     pub file: PathBuf,
     pub module_path: Vec<String>,
+    pub owner_type: Option<String>,
     pub item: ItemFn,
 }
 
@@ -323,38 +324,46 @@ impl CrateIndex {
                     }
                 }
                 Item::Fn(func) => {
-                    if let Some(law_attr) = parse_law_attr(&func.attrs) {
-                        if collect_laws {
-                            let fn_name = func.sig.ident.to_string();
-                            let display_name = law_attr.name.unwrap_or_else(|| fn_name.clone());
-                            let line = func.sig.ident.span().start().line;
-                            self.laws.push(LawMeta {
-                                fn_name,
-                                display_name,
-                                file: file.to_path_buf(),
-                                module_path: mod_path.to_vec(),
-                                line,
-                                proof: law_attr.proof,
-                                strict: law_attr.strict,
-                                item: func.clone(),
-                            });
-                        }
-                    } else {
-                        let name = func.sig.ident.to_string();
-                        let q = qualify(mod_path, &name);
-                        if self.ambiguous_fns.contains(&q) || self.fns_by_path.contains_key(&q) {
-                            self.fns_by_path.remove(&q);
-                            self.ambiguous_fns.insert(q);
-                        } else {
-                            self.fns_by_path.insert(
-                                q.clone(),
-                                FnEntry {
+                    match parse_law_attr(&func.attrs) {
+                        Ok(Some(law_attr)) => {
+                            if collect_laws {
+                                let fn_name = func.sig.ident.to_string();
+                                let display_name = law_attr.name.unwrap_or_else(|| fn_name.clone());
+                                let line = func.sig.ident.span().start().line;
+                                self.laws.push(LawMeta {
+                                    fn_name,
+                                    display_name,
                                     file: file.to_path_buf(),
                                     module_path: mod_path.to_vec(),
+                                    line,
+                                    proof: law_attr.proof,
+                                    strict: law_attr.strict,
                                     item: func.clone(),
-                                },
-                            );
-                            self.fns_by_name.entry(name).or_default().push(q);
+                                });
+                            }
+                        }
+                        Err(err) => {
+                            self.parse_errors.push(format!("{}: {err}", file.display()));
+                        }
+                        Ok(None) => {
+                            let name = func.sig.ident.to_string();
+                            let q = qualify(mod_path, &name);
+                            if self.ambiguous_fns.contains(&q) || self.fns_by_path.contains_key(&q)
+                            {
+                                self.fns_by_path.remove(&q);
+                                self.ambiguous_fns.insert(q);
+                            } else {
+                                self.fns_by_path.insert(
+                                    q.clone(),
+                                    FnEntry {
+                                        file: file.to_path_buf(),
+                                        module_path: mod_path.to_vec(),
+                                        owner_type: None,
+                                        item: func.clone(),
+                                    },
+                                );
+                                self.fns_by_name.entry(name).or_default().push(q);
+                            }
                         }
                     }
                 }
@@ -388,6 +397,7 @@ impl CrateIndex {
                                     let entry = FnEntry {
                                         file: file.to_path_buf(),
                                         module_path: mod_path.to_vec(),
+                                        owner_type: Some(q_ty.clone()),
                                         item: item_fn,
                                     };
                                     let mkey = format!("{q_ty}::{m_name}");
@@ -589,24 +599,39 @@ impl CrateIndex {
         // Check same module first for relative paths so crate root never shadows local fns.
         if !rooted {
             let local = qualify(mod_path, &key);
+            if self.ambiguous_fns.contains(&local) {
+                return None;
+            }
             if let Some(e) = self.fns_by_path.get(&local) {
                 return Some(e);
             }
         }
+        if self.ambiguous_fns.contains(&key) {
+            return None;
+        }
         if let Some(e) = self.fns_by_path.get(&key) {
             return Some(e);
         }
-        // Check inherent associated function `Type::fn`
+        // Check inherent associated function `Type::fn`, preserving rootedness of the type prefix.
         if cleaned.len() >= 2 {
             let ty_segs = &cleaned[..cleaned.len() - 1];
             let fn_name = &cleaned[cleaned.len() - 1];
-            if let Ok(Some(st_key)) = self.resolve_struct(file, mod_path, ty_segs)
-                && let Some(e) = self.resolve_method(&st_key, fn_name)
-            {
-                return Some(e);
-            }
-            if let Ok(Some(en_key)) = self.resolve_enum(file, mod_path, ty_segs)
-                && let Some(e) = self.resolve_method(&en_key, fn_name)
+            let resolved_ty = if rooted {
+                let ty_key = ty_segs.join("::");
+                if self.structs.contains_key(&ty_key) || self.enums.contains_key(&ty_key) {
+                    Some(ty_key)
+                } else {
+                    None
+                }
+            } else if let Ok(Some(st_key)) = self.resolve_struct(file, mod_path, ty_segs) {
+                Some(st_key)
+            } else if let Ok(Some(en_key)) = self.resolve_enum(file, mod_path, ty_segs) {
+                Some(en_key)
+            } else {
+                None
+            };
+            if let Some(ty_key) = resolved_ty
+                && let Some(e) = self.resolve_method(&ty_key, fn_name)
             {
                 return Some(e);
             }
@@ -652,9 +677,15 @@ impl CrateIndex {
         let key = cleaned.join("::");
         if !rooted {
             let local = qualify(mod_path, &key);
+            if self.ambiguous_consts.contains(&local) {
+                return None;
+            }
             if let Some(c) = self.consts.get(&local) {
                 return Some(c);
             }
+        }
+        if self.ambiguous_consts.contains(&key) {
+            return None;
         }
         if let Some(c) = self.consts.get(&key) {
             return Some(c);
@@ -668,6 +699,30 @@ impl CrateIndex {
         None
     }
 
+    /// Scope-only constant lookup for `Pat::Ident`: only resolves constants in the current
+    /// module or explicitly imported into it (never arbitrary unimported constants in other modules).
+    pub fn resolve_const_in_scope(
+        &self,
+        file: &Path,
+        mod_path: &[String],
+        name: &str,
+    ) -> Option<&ConstEntry> {
+        let segs = [name.to_string()];
+        let (cleaned, rooted) = self.normalize_path_flagged(file, mod_path, &segs);
+        let key = cleaned.join("::");
+        if !rooted {
+            let local = qualify(mod_path, &key);
+            if self.ambiguous_consts.contains(&local) {
+                return None;
+            }
+            return self.consts.get(&local);
+        }
+        if self.ambiguous_consts.contains(&key) {
+            return None;
+        }
+        self.consts.get(&key)
+    }
+
     fn normalize_path_flagged(
         &self,
         file: &Path,
@@ -677,10 +732,7 @@ impl CrateIndex {
         let first = segs[0].as_str();
         let file_prefix = self.file_crate.get(file).map(String::as_str).unwrap_or("");
         if first == "crate" {
-            let mut out = Vec::new();
-            if !file_prefix.is_empty() {
-                out.push(file_prefix.to_string());
-            }
+            let mut out = target_root(file_prefix, mod_path);
             out.extend_from_slice(&segs[1..]);
             return (out, true);
         }
@@ -708,10 +760,7 @@ impl CrateIndex {
             && let Some(target) = imps.get(first)
         {
             let mut out: Vec<String> = if let Some(rest) = target.strip_prefix("crate::") {
-                let mut v = Vec::new();
-                if !file_prefix.is_empty() {
-                    v.push(file_prefix.to_string());
-                }
+                let mut v = target_root(file_prefix, mod_path);
                 v.extend(rest.split("::").filter(|s| !s.is_empty()).map(String::from));
                 v
             } else {
@@ -727,6 +776,25 @@ impl CrateIndex {
         }
         (segs.to_vec(), false)
     }
+}
+
+fn target_root(file_prefix: &str, mod_path: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    if !file_prefix.is_empty() {
+        out.push(file_prefix.to_string());
+    }
+    let start = usize::from(!file_prefix.is_empty());
+    match mod_path.get(start).map(String::as_str) {
+        Some("__test" | "__example" | "__bench") if mod_path.len() >= start + 2 => {
+            out.push(mod_path[start].clone());
+            out.push(mod_path[start + 1].clone());
+        }
+        Some("__bin") => {
+            out.push(mod_path[start].clone());
+        }
+        _ => {}
+    }
+    out
 }
 
 fn discover_workspace_deps(root: &Path, primary_crate: &str) -> Vec<(String, PathBuf)> {
@@ -1007,7 +1075,43 @@ struct ParsedLawAttr {
     strict: bool,
 }
 
-fn parse_law_attr(attrs: &[Attribute]) -> Option<ParsedLawAttr> {
+impl syn::parse::Parse for ParsedLawAttr {
+    fn parse(input: syn::parse::ParseStream) -> syn::Result<Self> {
+        let mut parsed = ParsedLawAttr {
+            name: None,
+            proof: None,
+            strict: false,
+        };
+        while !input.is_empty() {
+            let ident: syn::Ident = input.parse()?;
+            match ident.to_string().as_str() {
+                "strict" => parsed.strict = true,
+                "name" => {
+                    let _eq: Token![=] = input.parse()?;
+                    let lit: syn::LitStr = input.parse()?;
+                    parsed.name = Some(lit.value());
+                }
+                "proof" => {
+                    let _eq: Token![=] = input.parse()?;
+                    let lit: syn::LitStr = input.parse()?;
+                    parsed.proof = Some(lit.value());
+                }
+                other => {
+                    return Err(syn::Error::new(
+                        ident.span(),
+                        format!("unknown #[pudding::law] option `{other}`"),
+                    ));
+                }
+            }
+            if input.peek(Token![,]) {
+                let _comma: Token![,] = input.parse()?;
+            }
+        }
+        Ok(parsed)
+    }
+}
+
+fn parse_law_attr(attrs: &[Attribute]) -> Result<Option<ParsedLawAttr>, String> {
     for attr in attrs {
         let segs: Vec<String> = attr
             .path()
@@ -1023,45 +1127,22 @@ fn parse_law_attr(attrs: &[Attribute]) -> Option<ParsedLawAttr> {
         if !is_law {
             continue;
         }
-        let mut parsed = ParsedLawAttr {
-            name: None,
-            proof: None,
-            strict: false,
+        let parsed = match &attr.meta {
+            Meta::Path(_) => ParsedLawAttr {
+                name: None,
+                proof: None,
+                strict: false,
+            },
+            Meta::List(list) => list
+                .parse_args::<ParsedLawAttr>()
+                .map_err(|e| format!("invalid #[pudding::law] attribute: {e}"))?,
+            Meta::NameValue(_) => {
+                return Err("invalid #[pudding::law] attribute syntax".to_string());
+            }
         };
-        if let Meta::List(list) = &attr.meta {
-            let _ = list.parse_nested_meta(|meta| {
-                if meta.path.is_ident("strict") {
-                    parsed.strict = true;
-                    return Ok(());
-                }
-                if meta.path.is_ident("name") {
-                    let _eq: Token![=] = meta.input.parse()?;
-                    let expr: Expr = meta.input.parse()?;
-                    if let Expr::Lit(ExprLit {
-                        lit: Lit::Str(s), ..
-                    }) = expr
-                    {
-                        parsed.name = Some(s.value());
-                    }
-                    return Ok(());
-                }
-                if meta.path.is_ident("proof") {
-                    let _eq: Token![=] = meta.input.parse()?;
-                    let expr: Expr = meta.input.parse()?;
-                    if let Expr::Lit(ExprLit {
-                        lit: Lit::Str(s), ..
-                    }) = expr
-                    {
-                        parsed.proof = Some(s.value());
-                    }
-                    return Ok(());
-                }
-                Ok(())
-            });
-        }
-        return Some(parsed);
+        return Ok(Some(parsed));
     }
-    None
+    Ok(None)
 }
 
 pub fn format_fields_debug(fields: &BTreeMap<String, String>) -> String {

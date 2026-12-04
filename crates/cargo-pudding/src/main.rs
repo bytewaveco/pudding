@@ -22,12 +22,23 @@ enum Reporter {
     Github,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum CargoTarget {
+    Lib,
+    Bin,
+    Test(String),
+    Example(String),
+    Bench(String),
+}
+
 #[derive(Debug, Serialize)]
 struct LawOutcomeReport {
     name: String,
     fn_name: String,
     #[serde(skip)]
     test_path: String,
+    #[serde(skip)]
+    cargo_target: CargoTarget,
     file: String,
     line: usize,
     status: Status,
@@ -44,6 +55,7 @@ struct RunReport {
     proved: usize,
     checked: usize,
     sampled: usize,
+    skipped: usize,
     failed: usize,
     theorems: usize,
     cases: usize,
@@ -211,14 +223,21 @@ fn main() -> ExitCode {
             check_cmd.arg("-p").arg(pkg);
         }
         check_cmd.current_dir(&cargo_dir);
-        if let Ok(out) = check_cmd.output()
-            && !out.status.success()
-        {
-            eprintln!(
-                "Rust type-check failed; fix compiler errors before proving laws:\n{}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-            return ExitCode::from(1);
+        match check_cmd.output() {
+            Ok(out) if !out.status.success() => {
+                eprintln!(
+                    "Rust type-check failed; fix compiler errors before proving laws:\n{}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                return ExitCode::from(1);
+            }
+            Err(e) => {
+                eprintln!(
+                    "failed to run `cargo check --tests` (pass --no-check to skip): {e}"
+                );
+                return ExitCode::from(1);
+            }
+            Ok(_) => {}
         }
     }
     let index = match CrateIndex::load(&root) {
@@ -310,11 +329,13 @@ fn main() -> ExitCode {
         None
     };
 
+    let mut emit_failed = false;
     if let (Some(out_file), Some(resp)) = (&emit_path, &batch_resp)
         && let Some(lean_src) = &resp.emitted_lean
         && let Err(e) = fs::write(out_file, lean_src)
     {
         eprintln!("failed to write {}: {e}", out_file.display());
+        emit_failed = true;
     }
 
     let lean_version = batch_resp
@@ -329,10 +350,12 @@ fn main() -> ExitCode {
         }
     }
 
+    let will_run_crosscheck = cross_check && cargo_dir_for(&root).is_some();
     let mut reports: Vec<LawOutcomeReport> = Vec::with_capacity(laws.len());
     for (idx, law) in laws.iter().enumerate() {
         let rel = rel_display(&index.root, &law.file);
         let test_path = cargo_test_path(&law.module_path, &law.fn_name);
+        let cargo_target = cargo_target_of(&law.module_path);
         match &prepared[idx] {
             Prepared::Translated => {
                 let res = prove_results.remove(&idx).unwrap();
@@ -340,6 +363,7 @@ fn main() -> ExitCode {
                     name: law.display_name.clone(),
                     fn_name: law.fn_name.clone(),
                     test_path,
+                    cargo_target,
                     file: rel,
                     line: law.line,
                     status: res.status,
@@ -352,8 +376,10 @@ fn main() -> ExitCode {
             Prepared::Refused(reason) => {
                 let status = if strict || law.strict {
                     Status::Failed
-                } else {
+                } else if will_run_crosscheck {
                     Status::Sampled
+                } else {
+                    Status::Skipped
                 };
                 let mut findings = Vec::new();
                 if status == Status::Failed {
@@ -372,6 +398,7 @@ fn main() -> ExitCode {
                     name: law.display_name.clone(),
                     fn_name: law.fn_name.clone(),
                     test_path,
+                    cargo_target,
                     file: rel,
                     line: law.line,
                     status,
@@ -392,6 +419,7 @@ fn main() -> ExitCode {
     let proved = reports.iter().filter(|r| r.status == Status::Proved).count();
     let checked = reports.iter().filter(|r| r.status == Status::Checked).count();
     let sampled = reports.iter().filter(|r| r.status == Status::Sampled).count();
+    let skipped = reports.iter().filter(|r| r.status == Status::Skipped).count();
     let failed = reports.iter().filter(|r| r.status == Status::Failed).count();
     let theorems: usize = reports.iter().map(|r| r.theorems).sum();
     let cases: usize = reports.iter().map(|r| r.cases).sum();
@@ -402,6 +430,7 @@ fn main() -> ExitCode {
         proved,
         checked,
         sampled,
+        skipped,
         failed,
         theorems,
         cases,
@@ -421,10 +450,20 @@ fn main() -> ExitCode {
         }
     }
 
-    if summary.failed > 0 || had_parse_errors {
+    if summary.failed > 0 || had_parse_errors || emit_failed {
         ExitCode::from(1)
     } else {
         ExitCode::SUCCESS
+    }
+}
+
+fn cargo_target_of(module_path: &[String]) -> CargoTarget {
+    match module_path.first().map(String::as_str) {
+        Some("__test") if module_path.len() >= 2 => CargoTarget::Test(module_path[1].clone()),
+        Some("__example") if module_path.len() >= 2 => CargoTarget::Example(module_path[1].clone()),
+        Some("__bench") if module_path.len() >= 2 => CargoTarget::Bench(module_path[1].clone()),
+        Some("__bin") => CargoTarget::Bin,
+        _ => CargoTarget::Lib,
     }
 }
 
@@ -471,24 +510,6 @@ fn escape_tsv(s: &str) -> String {
     out
 }
 
-fn matches_test_set(
-    set: &std::collections::HashSet<String>,
-    all_seen: &std::collections::HashSet<String>,
-    test_path: &str,
-    fn_name: &str,
-) -> bool {
-    if set.contains(test_path) {
-        return true;
-    }
-    // If an exact module-qualified test name exists anywhere in the output, don't
-    // fall back to an ambiguous bare fn_name match from a different module.
-    if all_seen.contains(test_path) {
-        return false;
-    }
-    let suffix = format!("::{fn_name}");
-    set.iter().any(|name| name == fn_name || name.ends_with(&suffix))
-}
-
 fn run_cargo_crosscheck(root: &Path, package: Option<&str>, reports: &mut [LawOutcomeReport]) {
     let to_check: Vec<usize> = reports
         .iter()
@@ -520,116 +541,173 @@ fn run_cargo_crosscheck(root: &Path, package: Option<&str>, reports: &mut [LawOu
             verdict_file,
             "{status_str}\t{}\t{}\t{detail}",
             escape_tsv(&r.file),
-            escape_tsv(&r.name)
+            escape_tsv(&r.test_path)
         );
     }
     let _ = verdict_file.flush();
 
-    // Run a single batched `cargo test --no-fail-fast` instead of spawning once per law.
-    let mut cmd = Command::new("cargo");
-    cmd.arg("test").arg("--no-fail-fast");
-    if let Some(pkg) = package {
-        cmd.arg("-p").arg(pkg);
+    // If two checked laws share the same test_path across distinct Cargo targets (e.g.
+    // `tests/a.rs::check` and `tests/b.rs::check`), invoke `cargo test` per target so
+    // results cannot cross-match; otherwise run a single batched `cargo test --no-fail-fast`.
+    let mut seen_paths: std::collections::HashMap<&str, &CargoTarget> =
+        std::collections::HashMap::new();
+    let mut has_target_collision = false;
+    for &idx in &to_check {
+        let r = &reports[idx];
+        if let Some(prev) = seen_paths.insert(r.test_path.as_str(), &r.cargo_target)
+            && *prev != r.cargo_target
+        {
+            has_target_collision = true;
+            break;
+        }
     }
-    cmd.current_dir(root);
-    cmd.env("PUDDING_VERDICTS_FILE", verdict_file.path());
 
-    match cmd.output() {
-        Ok(out) => {
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let mut failed_tests: std::collections::HashSet<String> =
-                std::collections::HashSet::new();
-            let mut passed_tests: std::collections::HashSet<String> =
-                std::collections::HashSet::new();
-
-            for line in stdout.lines() {
-                let trimmed = line.trim();
-                if let Some(rest) = trimmed.strip_prefix("test ") {
-                    if let Some(name) = rest.strip_suffix(" ... FAILED") {
-                        failed_tests.insert(name.trim().to_string());
-                    } else if let Some(name) = rest.strip_suffix(" ... ok") {
-                        passed_tests.insert(name.trim().to_string());
-                    }
-                }
+    let groups: Vec<(Option<CargoTarget>, Vec<usize>)> = if has_target_collision {
+        let mut by_target: Vec<(CargoTarget, Vec<usize>)> = Vec::new();
+        for idx in to_check {
+            let tgt = reports[idx].cargo_target.clone();
+            if let Some((_, list)) = by_target.iter_mut().find(|(t, _)| *t == tgt) {
+                list.push(idx);
+            } else {
+                by_target.push((tgt, vec![idx]));
             }
-            let all_seen: std::collections::HashSet<String> =
-                failed_tests.union(&passed_tests).cloned().collect();
+        }
+        by_target
+            .into_iter()
+            .map(|(t, idxs)| (Some(t), idxs))
+            .collect()
+    } else {
+        vec![(None, to_check)]
+    };
 
-            if !out.status.success() && failed_tests.is_empty() && passed_tests.is_empty() {
-                let detail = format!("{stdout}\n{stderr}");
-                for idx in to_check {
-                    let r = &mut reports[idx];
-                    let kind = if r.status == Status::Proved {
-                        FindingKind::Mismatch
-                    } else {
-                        FindingKind::Counterexample
-                    };
-                    r.status = Status::Failed;
-                    r.findings.push(Finding {
-                        kind,
-                        message: "cross-check failed: `cargo test` exited abnormally".to_string(),
-                        file: r.file.clone(),
-                        line: r.line,
-                        column: 1,
-                        text: None,
-                        inputs: None,
-                        detail: Some(detail.trim().chars().take(1200).collect()),
-                    });
+    for (target_scope, idxs) in groups {
+        let mut cmd = Command::new("cargo");
+        cmd.arg("test").arg("--no-fail-fast");
+        if let Some(pkg) = package {
+            cmd.arg("-p").arg(pkg);
+        }
+        if let Some(ref scope) = target_scope {
+            match scope {
+                CargoTarget::Lib => {
+                    cmd.arg("--lib");
                 }
-                return;
-            }
-
-            for idx in to_check {
-                let r = &mut reports[idx];
-                if matches_test_set(&failed_tests, &all_seen, &r.test_path, &r.fn_name) {
-                    let kind = if r.status == Status::Proved {
-                        FindingKind::Mismatch
-                    } else {
-                        FindingKind::Counterexample
-                    };
-                    let msg = if r.status == Status::Proved {
-                        "cross-check failed: Lean proved this law, but Rust execution panicked"
-                    } else {
-                        "law failed during runtime execution"
-                    };
-                    r.status = Status::Failed;
-                    r.findings.push(Finding {
-                        kind,
-                        message: msg.to_string(),
-                        file: r.file.clone(),
-                        line: r.line,
-                        column: 1,
-                        text: None,
-                        inputs: None,
-                        detail: Some(
-                            extract_test_failure(&stdout, &r.test_path, &r.fn_name)
-                                .unwrap_or_else(|| stdout.trim().chars().take(1000).collect()),
-                        ),
-                    });
-                } else if r.status == Status::Sampled
-                    && !matches_test_set(&passed_tests, &all_seen, &r.test_path, &r.fn_name)
-                {
-                    r.status = Status::Failed;
-                    r.findings.push(Finding {
-                        kind: FindingKind::Unsupported,
-                        message: "law was not proved by Lean and did not execute under `cargo test`"
-                            .to_string(),
-                        file: r.file.clone(),
-                        line: r.line,
-                        column: 1,
-                        text: None,
-                        inputs: None,
-                        detail: None,
-                    });
+                CargoTarget::Bin => {
+                    cmd.arg("--bins");
+                }
+                CargoTarget::Test(name) => {
+                    cmd.arg("--test").arg(name);
+                }
+                CargoTarget::Example(name) => {
+                    cmd.arg("--example").arg(name);
+                }
+                CargoTarget::Bench(name) => {
+                    cmd.arg("--bench").arg(name);
                 }
             }
         }
-        Err(e) => {
-            for idx in to_check {
-                reports[idx]
-                    .notes
-                    .push(format!("cross-check skipped: could not run `cargo test`: {e}"));
+        cmd.current_dir(root);
+        cmd.env("PUDDING_VERDICTS_FILE", verdict_file.path());
+
+        match cmd.output() {
+            Ok(out) => {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                let mut failed_tests: std::collections::HashSet<String> =
+                    std::collections::HashSet::new();
+                let mut passed_tests: std::collections::HashSet<String> =
+                    std::collections::HashSet::new();
+
+                for line in stdout.lines() {
+                    let trimmed = line.trim();
+                    if let Some(rest) = trimmed.strip_prefix("test ") {
+                        if let Some(name) = rest.strip_suffix(" ... FAILED") {
+                            failed_tests.insert(name.trim().to_string());
+                        } else if let Some(name) = rest.strip_suffix(" ... ok") {
+                            passed_tests.insert(name.trim().to_string());
+                        }
+                    }
+                }
+
+                if !out.status.success() && failed_tests.is_empty() && passed_tests.is_empty() {
+                    let detail = format!("{stdout}\n{stderr}");
+                    for idx in idxs {
+                        let r = &mut reports[idx];
+                        let kind = if r.status == Status::Proved {
+                            FindingKind::Mismatch
+                        } else {
+                            FindingKind::Counterexample
+                        };
+                        r.status = Status::Failed;
+                        r.findings.push(Finding {
+                            kind,
+                            message: "cross-check failed: `cargo test` exited abnormally"
+                                .to_string(),
+                            file: r.file.clone(),
+                            line: r.line,
+                            column: 1,
+                            text: None,
+                            inputs: None,
+                            detail: Some(detail.trim().chars().take(1200).collect()),
+                        });
+                    }
+                    continue;
+                }
+
+                for idx in idxs {
+                    let r = &mut reports[idx];
+                    if failed_tests.contains(&r.test_path) {
+                        let kind = if r.status == Status::Proved {
+                            FindingKind::Mismatch
+                        } else {
+                            FindingKind::Counterexample
+                        };
+                        let msg = if r.status == Status::Proved {
+                            "cross-check failed: Lean proved this law, but Rust execution panicked"
+                        } else {
+                            "law failed during runtime execution"
+                        };
+                        r.status = Status::Failed;
+                        r.findings.push(Finding {
+                            kind,
+                            message: msg.to_string(),
+                            file: r.file.clone(),
+                            line: r.line,
+                            column: 1,
+                            text: None,
+                            inputs: None,
+                            detail: Some(
+                                extract_test_failure(&stdout, &r.test_path, &r.fn_name)
+                                    .unwrap_or_else(|| stdout.trim().chars().take(1000).collect()),
+                            ),
+                        });
+                    } else if r.status == Status::Sampled
+                        && !passed_tests.contains(&r.test_path)
+                    {
+                        r.status = Status::Failed;
+                        r.findings.push(Finding {
+                            kind: FindingKind::Unsupported,
+                            message:
+                                "law was not proved by Lean and did not execute under `cargo test`"
+                                    .to_string(),
+                            file: r.file.clone(),
+                            line: r.line,
+                            column: 1,
+                            text: None,
+                            inputs: None,
+                            detail: None,
+                        });
+                    }
+                }
+            }
+            Err(e) => {
+                for idx in idxs {
+                    if reports[idx].status == Status::Sampled {
+                        reports[idx].status = Status::Skipped;
+                    }
+                    reports[idx]
+                        .notes
+                        .push(format!("cross-check skipped: could not run `cargo test`: {e}"));
+                }
             }
         }
     }
@@ -721,6 +799,7 @@ fn print_report(summary: &RunReport, verbose: bool) {
             let suffix = match law.status {
                 Status::Checked => "  executed on all finite inputs, not proved",
                 Status::Sampled => "  executed on sampled inputs, not proved",
+                Status::Skipped => "  not proved (runtime check skipped)",
                 _ => "",
             };
             println!("   {sym} {}{suffix}", law.name);
@@ -757,6 +836,9 @@ fn print_report(summary: &RunReport, verbose: bool) {
     }
     if summary.sampled > 0 {
         counts.push(format!("{} sampled only", summary.sampled));
+    }
+    if summary.skipped > 0 {
+        counts.push(format!("{} skipped", summary.skipped));
     }
     if summary.failed > 0 {
         counts.push(format!("{} failed", summary.failed));

@@ -53,7 +53,16 @@ fn is_path_suffix(longer: &str, shorter: &str) -> bool {
     false
 }
 
-fn load_verdict(file: &str, name: &str) -> Option<ExternalVerdict> {
+fn canonical_fn_id(full_fn_path: &str) -> &str {
+    // `concat!(module_path!(), "::", stringify!(fn))` starts with the crate name;
+    // strip the leading crate segment so it matches `cargo_test_path`.
+    full_fn_path
+        .split_once("::")
+        .map(|(_, rest)| rest)
+        .unwrap_or(full_fn_path)
+}
+
+fn load_verdict(file: &str, fn_path: &str) -> Option<ExternalVerdict> {
     let path = env::var("PUDDING_VERDICTS_FILE").ok()?;
     let text = fs::read_to_string(path).ok()?;
     let mut map: HashMap<(String, String), ExternalVerdict> = HashMap::new();
@@ -68,7 +77,7 @@ fn load_verdict(file: &str, name: &str) -> Option<ExternalVerdict> {
         let Some(f) = parts.next() else {
             continue;
         };
-        let Some(n) = parts.next() else {
+        let Some(id) = parts.next() else {
             continue;
         };
         let detail = unescape_tsv(parts.next().unwrap_or(""));
@@ -79,16 +88,17 @@ fn load_verdict(file: &str, name: &str) -> Option<ExternalVerdict> {
             "failed" => ExternalVerdict::Failed(detail),
             _ => continue,
         };
-        map.insert((normalize_path(&unescape_tsv(f)), unescape_tsv(n)), v);
+        map.insert((normalize_path(&unescape_tsv(f)), unescape_tsv(id)), v);
     }
     let norm_file = normalize_path(file);
-    if let Some(v) = map.get(&(norm_file.clone(), name.to_string())) {
+    let key_id = canonical_fn_id(fn_path);
+    if let Some(v) = map.get(&(norm_file.clone(), key_id.to_string())) {
         return Some(v.clone());
     }
     // Component-boundary suffix match for relative vs absolute paths, preferring longest match.
     let mut best: Option<(usize, &ExternalVerdict)> = None;
-    for ((f, n), v) in &map {
-        if n == name && (is_path_suffix(f, &norm_file) || is_path_suffix(&norm_file, f)) {
+    for ((f, id), v) in &map {
+        if id == key_id && (is_path_suffix(f, &norm_file) || is_path_suffix(&norm_file, f)) {
             let score = f.len().min(norm_file.len());
             if best.is_none_or(|(b, _)| score > b) {
                 best = Some((score, v));
@@ -117,6 +127,7 @@ fn is_strict(attr_strict: bool) -> bool {
 
 pub fn run_unit_law<F>(
     name: &str,
+    fn_path: &str,
     file: &str,
     line: u32,
     strict: bool,
@@ -125,7 +136,7 @@ pub fn run_unit_law<F>(
 ) where
     F: Fn() + std::panic::RefUnwindSafe,
 {
-    let verdict = load_verdict(file, name);
+    let verdict = load_verdict(file, fn_path);
     if let Some(ExternalVerdict::Failed(msg)) = &verdict {
         panic!("Pudding law `{name}` failed proof ({file}:{line}):\n{msg}");
     }
@@ -147,6 +158,7 @@ pub fn run_unit_law<F>(
 
 pub fn run_law<T, F>(
     name: &str,
+    fn_path: &str,
     file: &str,
     line: u32,
     strict: bool,
@@ -157,7 +169,7 @@ pub fn run_law<T, F>(
     T: Domain,
     F: Fn(T),
 {
-    let verdict = load_verdict(file, name);
+    let verdict = load_verdict(file, fn_path);
     if let Some(ExternalVerdict::Failed(msg)) = &verdict {
         panic!("Pudding law `{name}` failed proof ({file}:{line}):\n{msg}");
     }
