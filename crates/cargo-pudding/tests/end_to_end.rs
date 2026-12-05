@@ -1549,3 +1549,206 @@ fn false_second_any_reused_iter() {
         "expected overflow (inexact) finding for rec_ov: {rec_ov}"
     );
 }
+
+#[test]
+fn proves_cidr_bitmask_and_bitvec_identities() {
+    if pudding_core::lean::find_lean(Some(&workspace_root())).is_none() {
+        eprintln!("skipping CIDR/bitmask test: Lean not installed");
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let src_dir = dir.path().join("src");
+    fs::create_dir_all(&src_dir).unwrap();
+
+    fs::write(
+        src_dir.join("lib.rs"),
+        r#"
+pub(crate) fn prefix_mask(length: u8) -> u32 {
+    if length == 0 {
+        0
+    } else if length >= 32 {
+        u32::MAX
+    } else {
+        u32::MAX << (32 - u32::from(length))
+    }
+}
+
+pub(crate) fn prefix_contains_u32(prefix_addr: u32, length: u8, addr: u32) -> bool {
+    let m = prefix_mask(length);
+    (addr & m) == (prefix_addr & m)
+}
+
+pub(crate) fn prefix_mask_alt(length: u8) -> u32 {
+    if length == 0 {
+        0
+    } else if length >= 32 {
+        u32::MAX
+    } else {
+        !(u32::MAX >> u32::from(length))
+    }
+}
+
+#[pudding::law(name = "PROVED: host_route_matches_exact_address_only")]
+fn host_route_matches_exact_address_only(prefix_addr: u32, addr: u32, length: u8) {
+    if length < 32 {
+        return;
+    }
+    assert_eq!(prefix_contains_u32(prefix_addr, length, addr), addr == prefix_addr);
+}
+
+#[pudding::law(name = "PROVED: shorter_prefix_contains_longer_prefix_matches")]
+fn shorter_prefix_contains_longer_prefix_matches(
+    prefix_addr: u32,
+    addr: u32,
+    shorter: u8,
+    longer: u8,
+) {
+    if shorter > longer || longer > 32 {
+        return;
+    }
+    if prefix_contains_u32(prefix_addr, longer, addr) {
+        assert!(prefix_contains_u32(prefix_addr, shorter, addr));
+    }
+}
+
+#[pudding::law(name = "PROVED: prefix_mask monotonicity")]
+fn prefix_mask_monotonicity(shorter: u8, longer: u8) {
+    if shorter > longer || longer > 32 {
+        return;
+    }
+    let m_short = prefix_mask(shorter);
+    let m_long = prefix_mask(longer);
+    assert_eq!(m_short & m_long, m_short);
+    assert_eq!(m_short | m_long, m_long);
+}
+
+#[pudding::law(name = "PROVED: general submask congruence")]
+fn general_submask_congruence(a: u32, b: u32, m1: u32, m2: u32) {
+    if (m1 & m2) == m1 && (a & m2) == (b & m2) {
+        assert_eq!(a & m1, b & m1);
+    }
+}
+
+#[pudding::law(name = "PROVED: general unsigned and signed bitmask identities")]
+fn general_bitmask_identities(x: u32, y: u64, m: u32, k: u8, s: i32) {
+    assert_eq!(x & u32::MAX, x);
+    assert_eq!(u32::MAX & x, x);
+    assert_eq!(x | 0, x);
+    assert_eq!(0 | x, x);
+    assert_eq!(x | u32::MAX, u32::MAX);
+    assert_eq!(u32::MAX | x, u32::MAX);
+    assert_eq!(x ^ 0, x);
+    assert_eq!(0 ^ x, x);
+    assert_eq!(x ^ x, 0);
+    assert_eq!(x ^ u32::MAX, !x);
+    assert_eq!(y & u64::MAX, y);
+    assert_eq!(s & -1, s);
+    assert_eq!(-1 & s, s);
+    assert_eq!(s | -1, -1);
+    assert_eq!(-1 | s, -1);
+    assert_eq!(s ^ -1, !s);
+    assert!((x & m) <= x);
+    assert!((x & m) <= m);
+    assert!((x | m) >= x);
+    if k < 32 {
+        assert!((x >> u32::from(k)) <= x);
+    }
+}
+
+#[pudding::law(name = "PROVED: BitVec bridge De Morgan, merge, shifts, and alt CIDR")]
+fn bitvec_bridge_identities(a: u32, b: u32, m: u32, k: u8, s1: i32, s2: i32, sm: i32) {
+    assert_eq!(!(a & b), (!a) | (!b));
+    assert_eq!(!(a | b), (!a) & (!b));
+    assert_eq!(((a & m) | (b & !m)) & m, a & m);
+    assert_eq!((a & m) | (a & !m), a);
+    assert_eq!((a & m) == (b & m), ((a ^ b) & m) == 0);
+    assert_eq!(!(s1 & s2), (!s1) | (!s2));
+    assert_eq!(((s1 & sm) | (s2 & !sm)) & sm, s1 & sm);
+    if k > 0 && k < 32 {
+        assert_eq!((a >> u32::from(k)) << u32::from(k), a & (u32::MAX << u32::from(k)));
+        assert_eq!((a << u32::from(k)) >> u32::from(k), a & (u32::MAX >> u32::from(k)));
+        assert_eq!(!(u32::MAX >> u32::from(k)), u32::MAX << (32 - u32::from(k)));
+        assert_eq!((1u32 << u32::from(k)) - 1, u32::MAX >> (32 - u32::from(k)));
+    }
+}
+
+#[pudding::law(name = "PROVED: alt CIDR prefix monotonicity via BitVec bridge")]
+fn alt_cidr_prefix_monotonicity(prefix_addr: u32, addr: u32, shorter: u8, longer: u8) {
+    if shorter > longer || longer > 32 {
+        return;
+    }
+    let m_long = prefix_mask_alt(longer);
+    let m_short = prefix_mask_alt(shorter);
+    if (addr & m_long) == (prefix_addr & m_long) {
+        assert_eq!(addr & m_short, prefix_addr & m_short);
+    }
+}
+
+#[pudding::law(name = "FALSE: longer prefix does not follow from shorter prefix")]
+fn false_shorter_implies_longer(prefix_addr: u32, addr: u32, shorter: u8, longer: u8) {
+    if shorter > longer || longer > 32 {
+        return;
+    }
+    if prefix_contains_u32(prefix_addr, shorter, addr) {
+        assert!(prefix_contains_u32(prefix_addr, longer, addr));
+    }
+}
+
+#[pudding::law(name = "FALSE: reversed submask congruence does not hold")]
+fn false_reversed_submask(a: u32, b: u32, m1: u32, m2: u32) {
+    if (m1 & m2) == m1 && (a & m1) == (b & m1) {
+        assert_eq!(a & m2, b & m2);
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    let out = Command::new(bin())
+        .arg("--no-cross-check")
+        .arg("--no-cache")
+        .arg("--reporter")
+        .arg("json")
+        .arg(dir.path())
+        .output()
+        .expect("run cargo-pudding on CIDR/bitmask fixtures");
+
+    assert!(!out.status.success(), "fixtures contain FALSE laws");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let report: serde_json::Value = serde_json::from_str(&stdout)
+        .unwrap_or_else(|e| panic!("valid JSON ({e}); stdout={stdout:?}; stderr={stderr:?}"));
+    let laws = report["laws"].as_array().unwrap();
+
+    let find = |prefix: &str| {
+        laws.iter()
+            .find(|l| l["name"].as_str().unwrap().starts_with(prefix))
+            .unwrap_or_else(|| panic!("missing law {prefix} in {stdout}"))
+    };
+
+    for name in [
+        "PROVED: host_route_matches_exact_address_only",
+        "PROVED: shorter_prefix_contains_longer_prefix_matches",
+        "PROVED: prefix_mask monotonicity",
+        "PROVED: general submask congruence",
+        "PROVED: general unsigned and signed bitmask identities",
+        "PROVED: BitVec bridge De Morgan",
+        "PROVED: alt CIDR prefix monotonicity",
+    ] {
+        let l = find(name);
+        assert_eq!(l["status"], "proved", "expected proved for {name}: {l}");
+    }
+
+    for name in [
+        "FALSE: longer prefix does not follow",
+        "FALSE: reversed submask congruence",
+    ] {
+        let l = find(name);
+        assert_eq!(l["status"], "failed", "expected failed for {name}: {l}");
+        assert_eq!(
+            l["findings"][0]["kind"], "counterexample",
+            "expected counterexample for {name}: {l}"
+        );
+    }
+}

@@ -262,4 +262,197 @@ mod tests {
         let res3 = protocol::prove_law(&req3).expect("prove_law should succeed");
         assert_eq!(res3.status, Status::Proved, "findings: {:?}", res3.findings);
     }
+
+    #[test]
+    fn with_bitwise_triggers_only_for_bitwise_automatic_statements() {
+        let x = ir::variable("x0", Ty::Int);
+        let y = ir::variable("x1", Ty::Int);
+
+        // Non-bitwise obligation -> None
+        let plain_claim = ir::eq(ir::add(x.clone(), y.clone()), ir::add(y.clone(), x.clone()));
+        let stmt = " (x0 : Int) (x1 : Int) : true = true := by grind";
+        assert!(lean::with_bitwise(stmt, &ir::true_expr(), &plain_claim).is_none());
+
+        // Bitwise obligation with automatic tactic -> Some(...) containing BitVec bridge
+        let bit_claim = ir::eq(
+            ir::bit_and(32, false, x.clone(), ir::lit_int(u32::MAX)),
+            x.clone(),
+        );
+        let bw = lean::with_bitwise(stmt, &ir::true_expr(), &bit_claim)
+            .expect("expected bitwise fallback");
+        assert!(bw.contains("_p_bv_eq_iff_getLsbD"), "bw: {bw}");
+        assert!(bw.contains("4294967295"), "bw: {bw}");
+
+        // Authored tactic script -> None
+        let authored = " (x0 : Int) : true = true := by (omega)";
+        assert!(lean::with_bitwise(authored, &ir::true_expr(), &bit_claim).is_none());
+    }
+
+    #[test]
+    fn proves_bitmask_identities_and_refutes_false_bitmask_law_with_lean() {
+        let Some(lean_bin) = lean::find_lean(None) else {
+            eprintln!("skipping Lean bitmask integration test: Lean not installed");
+            return;
+        };
+
+        let u32_max = BigInt::from(u32::MAX);
+        let i32_min = BigInt::from(i32::MIN);
+        let i32_max = BigInt::from(i32::MAX);
+        let u32_binder = |name: &str, label: &str| Binder {
+            name: name.into(),
+            label: label.into(),
+            ty: Ty::Int,
+            domain: None,
+            num: true,
+            range: Some((BigInt::from(0), u32_max.clone())),
+        };
+        let i32_binder = |name: &str, label: &str| Binder {
+            name: name.into(),
+            label: label.into(),
+            ty: Ty::Int,
+            domain: None,
+            num: true,
+            range: Some((i32_min.clone(), i32_max.clone())),
+        };
+
+        // 1. Unsigned all-ones identity: x & u32::MAX == x
+        let x0 = ir::variable("x0", Ty::Int);
+        let u32_guard = ir::in_int_range(x0.clone(), BigInt::from(0), u32_max.clone());
+        let req_ones_u = ProveLawRequest {
+            name: "u32 all-ones identity".into(),
+            file: "bitmask.rs".into(),
+            line: 1,
+            binders: vec![u32_binder("x0", "x")],
+            obligations: vec![Obligation {
+                kind: ObligationKind::Expect,
+                guard: u32_guard.clone(),
+                claim: ir::eq(ir::bit_and(32, false, x0.clone(), ir::lit_int(u32::MAX)), x0.clone()),
+                file: "bitmask.rs".into(),
+                line: 2,
+                column: 5,
+                text: "assert_eq!(x & u32::MAX, x)".into(),
+                sides: None,
+                extra_binders: Vec::new(),
+            }],
+            fn_defs: Vec::new(),
+            proof: None,
+            use_cache: false,
+            lean_path: Some(lean_bin.to_string_lossy().into_owned()),
+            cwd: None,
+        };
+        let res = protocol::prove_law(&req_ones_u).expect("prove_law should succeed");
+        assert_eq!(res.status, Status::Proved, "findings: {:?}", res.findings);
+
+        // 2. Signed all-ones identity: s & -1 == s
+        let i32_guard = ir::in_int_range(x0.clone(), i32_min.clone(), i32_max.clone());
+        let req_ones_s = ProveLawRequest {
+            name: "i32 all-ones identity".into(),
+            file: "bitmask.rs".into(),
+            line: 10,
+            binders: vec![i32_binder("x0", "s")],
+            obligations: vec![Obligation {
+                kind: ObligationKind::Expect,
+                guard: i32_guard,
+                claim: ir::eq(ir::bit_and(32, true, x0.clone(), ir::lit_int(-1)), x0.clone()),
+                file: "bitmask.rs".into(),
+                line: 11,
+                column: 5,
+                text: "assert_eq!(s & -1, s)".into(),
+                sides: None,
+                extra_binders: Vec::new(),
+            }],
+            fn_defs: Vec::new(),
+            proof: None,
+            use_cache: false,
+            lean_path: Some(lean_bin.to_string_lossy().into_owned()),
+            cwd: None,
+        };
+        let res_s = protocol::prove_law(&req_ones_s).expect("prove_law should succeed");
+        assert_eq!(res_s.status, Status::Proved, "findings: {:?}", res_s.findings);
+
+        // 3. De Morgan via BitVec bridge fallback: !(a & b) == (!a) | (!b)
+        let x1 = ir::variable("x1", Ty::Int);
+        let ab_guard = ir::and(
+            u32_guard.clone(),
+            ir::in_int_range(x1.clone(), BigInt::from(0), u32_max.clone()),
+        );
+        let not_u32 = |e: ir::Expr| ir::sub(ir::lit_int(u32::MAX), e);
+        let demorgan_claim = ir::eq(
+            not_u32(ir::bit_and(32, false, x0.clone(), x1.clone())),
+            ir::bit_or(32, false, not_u32(x0.clone()), not_u32(x1.clone())),
+        );
+        let req_dm = ProveLawRequest {
+            name: "u32 De Morgan via BitVec bridge".into(),
+            file: "bitmask.rs".into(),
+            line: 20,
+            binders: vec![u32_binder("x0", "a"), u32_binder("x1", "b")],
+            obligations: vec![Obligation {
+                kind: ObligationKind::Expect,
+                guard: ab_guard,
+                claim: demorgan_claim,
+                file: "bitmask.rs".into(),
+                line: 21,
+                column: 5,
+                text: "assert_eq!(!(a & b), (!a) | (!b))".into(),
+                sides: None,
+                extra_binders: Vec::new(),
+            }],
+            fn_defs: Vec::new(),
+            proof: None,
+            use_cache: false,
+            lean_path: Some(lean_bin.to_string_lossy().into_owned()),
+            cwd: None,
+        };
+        let res_dm = protocol::prove_law(&req_dm).expect("prove_law should succeed");
+        assert_eq!(res_dm.status, Status::Proved, "findings: {:?}", res_dm.findings);
+
+        // 4. False bitmask law must be refuted with a counterexample (soundness)
+        let m1 = ir::variable("x2", Ty::Int);
+        let m2 = ir::variable("x3", Ty::Int);
+        let false_guard = ir::all([
+            ir::in_int_range(x0.clone(), BigInt::from(0), u32_max.clone()),
+            ir::in_int_range(x1.clone(), BigInt::from(0), u32_max.clone()),
+            ir::in_int_range(m1.clone(), BigInt::from(0), u32_max.clone()),
+            ir::in_int_range(m2.clone(), BigInt::from(0), u32_max.clone()),
+            ir::eq(ir::bit_and(32, false, m1.clone(), m2.clone()), m1.clone()),
+            ir::eq(
+                ir::bit_and(32, false, x0.clone(), m1.clone()),
+                ir::bit_and(32, false, x1.clone(), m1.clone()),
+            ),
+        ]);
+        let false_claim = ir::eq(
+            ir::bit_and(32, false, x0.clone(), m2.clone()),
+            ir::bit_and(32, false, x1.clone(), m2.clone()),
+        );
+        let req_false = ProveLawRequest {
+            name: "FALSE: submask congruence reversed".into(),
+            file: "bitmask.rs".into(),
+            line: 30,
+            binders: vec![
+                u32_binder("x0", "a"),
+                u32_binder("x1", "b"),
+                u32_binder("x2", "m1"),
+                u32_binder("x3", "m2"),
+            ],
+            obligations: vec![Obligation {
+                kind: ObligationKind::Expect,
+                guard: false_guard,
+                claim: false_claim,
+                file: "bitmask.rs".into(),
+                line: 31,
+                column: 5,
+                text: "assert_eq!(a & m2, b & m2)".into(),
+                sides: None,
+                extra_binders: Vec::new(),
+            }],
+            fn_defs: Vec::new(),
+            proof: None,
+            use_cache: false,
+            lean_path: Some(lean_bin.to_string_lossy().into_owned()),
+            cwd: None,
+        };
+        let res_false = protocol::prove_law(&req_false).expect("prove_law should succeed");
+        assert_eq!(res_false.status, Status::Failed);
+        assert_eq!(res_false.findings[0].kind, FindingKind::Counterexample);
+    }
 }

@@ -413,10 +413,75 @@ theorem _p_ofInt_zero (w : Nat) : BitVec.ofInt w 0 = 0#w := by
   apply BitVec.eq_of_toNat_eq
   simp
 
+theorem _p_ofInt_allOnes_u (w : Nat) (m : Int) (hm : m = ((2 ^ w : Nat) : Int) - 1) :
+    BitVec.ofInt w m = BitVec.allOnes w := by
+  subst hm
+  apply BitVec.eq_of_toNat_eq
+  rw [BitVec.toNat_ofInt, BitVec.toNat_allOnes]
+  have hpos : (1 : Nat) ≤ 2 ^ w := Nat.one_le_two_pow
+  rw [Int.emod_eq_of_lt (by omega) (by omega)]
+  omega
+
+theorem _p_ofInt_neg_one (w : Nat) : BitVec.ofInt w (-1) = BitVec.allOnes w := by
+  apply BitVec.eq_of_toNat_eq
+  rw [BitVec.toNat_ofInt, BitVec.toNat_allOnes]
+  have hpos : (1 : Nat) ≤ 2 ^ w := Nat.one_le_two_pow
+  have hmod : (-1 : Int) % ((2 ^ w : Nat) : Int) = ((2 ^ w : Nat) : Int) - 1 := by
+    rw [← Int.add_emod_right (-1) ((2 ^ w : Nat) : Int), Int.emod_eq_of_lt (by omega) (by omega)]
+    omega
+  rw [hmod]
+  omega
+
 theorem _p_bv_eq_zero_iff_toNat {w : Nat} (bv : BitVec w) : (bv.toNat : Int) = 0 ↔ bv = 0#w := by
   constructor
   · intro h; apply BitVec.eq_of_toNat_eq; simp; omega
   · intro h; subst h; simp
+
+theorem _p_bv_eq_zero_iff_toInt {w : Nat} (bv : BitVec w) : bv.toInt = 0 ↔ bv = 0#w := by
+  constructor
+  · intro h
+    have := congrArg (BitVec.ofInt w) h
+    rw [BitVec.ofInt_toInt, _p_ofInt_zero] at this
+    exact this
+  · intro h; subst h; simp
+
+theorem _p_bv_toNat_eq_iff {w : Nat} (x y : BitVec w) : (x.toNat : Int) = (y.toNat : Int) ↔ x = y := by
+  constructor
+  · intro h; apply BitVec.eq_of_toNat_eq; omega
+  · intro h; rw [h]
+
+theorem _p_bv_toInt_eq_iff {w : Nat} (x y : BitVec w) : x.toInt = y.toInt ↔ x = y := by
+  constructor
+  · intro h
+    have := congrArg (BitVec.ofInt w) h
+    rwa [BitVec.ofInt_toInt, BitVec.ofInt_toInt] at this
+  · intro h; rw [h]
+
+theorem _p_bv_toNat_allOnes_eq_iff (w : Nat) (m : Int) (hm : m = ((2 ^ w : Nat) : Int) - 1) (bv : BitVec w) :
+    (bv.toNat : Int) = m ↔ bv = BitVec.allOnes w := by
+  subst hm
+  constructor
+  · intro h
+    apply BitVec.eq_of_toNat_eq
+    rw [BitVec.toNat_allOnes]
+    have hpos : (1 : Nat) ≤ 2 ^ w := Nat.one_le_two_pow
+    omega
+  · intro h; subst h; rw [BitVec.toNat_allOnes]
+    have hpos : (1 : Nat) ≤ 2 ^ w := Nat.one_le_two_pow
+    omega
+
+theorem _p_bv_toInt_neg_one_iff (w : Nat) (hw : 0 < w) (bv : BitVec w) :
+    bv.toInt = -1 ↔ bv = BitVec.allOnes w := by
+  constructor
+  · intro h
+    have := congrArg (BitVec.ofInt w) h
+    rw [BitVec.ofInt_toInt, _p_ofInt_neg_one] at this
+    exact this
+  · intro h; subst h; rw [BitVec.toInt_allOnes]; simp [hw]
+
+theorem _p_bv_eq_iff_getLsbD {w : Nat} (x y : BitVec w) :
+    x = y ↔ ∀ (i : Nat), i < w → x.getLsbD i = y.getLsbD i :=
+  ⟨fun h _ _ => by rw [h], BitVec.eq_of_getLsbD_eq⟩
 
 theorem _p_bv_or_eq_zero {w : Nat} (x y : BitVec w) : (x ||| y) = 0#w ↔ x = 0#w ∧ y = 0#w := by
   constructor
@@ -449,6 +514,146 @@ theorem _p_ofInt_eq_self_s {w : Nat} {a : Int} (hw : 0 < w)
     rw [hmod]
     dsimp only; split <;> omega
 
+theorem _p_bv_toInt_range {w : Nat} (_hw : 0 < w) (bv : BitVec w) :
+    -((2 ^ (w - 1) : Nat) : Int) ≤ bv.toInt ∧ bv.toInt < ((2 ^ (w - 1) : Nat) : Int) :=
+  ⟨BitVec.le_toInt bv, BitVec.toInt_lt⟩
+
+theorem _p_ofInt_band (w : Nat) (s : Bool) (a b : Int) :
+    BitVec.ofInt w (_p_band w s a b) = BitVec.ofInt w a &&& BitVec.ofInt w b := by
+  unfold _p_band; cases s <;> simp only [Bool.false_eq_true, ↓reduceIte, _p_ofInt_toNat, BitVec.ofInt_toInt]
+
+theorem _p_ofInt_bor (w : Nat) (s : Bool) (a b : Int) :
+    BitVec.ofInt w (_p_bor w s a b) = BitVec.ofInt w a ||| BitVec.ofInt w b := by
+  unfold _p_bor; cases s <;> simp only [Bool.false_eq_true, ↓reduceIte, _p_ofInt_toNat, BitVec.ofInt_toInt]
+
+theorem _p_ofInt_bxor (w : Nat) (s : Bool) (a b : Int) :
+    BitVec.ofInt w (_p_bxor w s a b) = BitVec.ofInt w a ^^^ BitVec.ofInt w b := by
+  unfold _p_bxor; cases s <;> simp only [Bool.false_eq_true, ↓reduceIte, _p_ofInt_toNat, BitVec.ofInt_toInt]
+
+theorem _p_ofInt_shl (w : Nat) (s : Bool) (a k : Int) :
+    BitVec.ofInt w (_p_shl w s a k) = BitVec.ofInt w a <<< k.toNat := by
+  unfold _p_shl; cases s <;> simp only [Bool.false_eq_true, ↓reduceIte, _p_ofInt_toNat, BitVec.ofInt_toInt]
+
+theorem _p_ofInt_shr_u (w : Nat) (a k : Int) :
+    BitVec.ofInt w (_p_shr w false a k) = BitVec.ofInt w a >>> k.toNat := by
+  unfold _p_shr; simp only [Bool.false_eq_true, ↓reduceIte, _p_ofInt_toNat]
+
+theorem _p_ofInt_shr_s (w : Nat) (a k : Int) :
+    BitVec.ofInt w (_p_shr w true a k) = BitVec.sshiftRight (BitVec.ofInt w a) k.toNat := by
+  unfold _p_shr; simp only [↓reduceIte, BitVec.ofInt_toInt]
+
+theorem _p_ofInt_ite (w : Nat) (c : Prop) [Decidable c] (a b : Int) :
+    BitVec.ofInt w (if c then a else b) = if c then BitVec.ofInt w a else BitVec.ofInt w b := by
+  split <;> rfl
+
+theorem _p_getLsbD_ite {w : Nat} (c : Prop) [Decidable c] (a b : BitVec w) (i : Nat) :
+    (if c then a else b).getLsbD i = if c then a.getLsbD i else b.getLsbD i := by
+  split <;> rfl
+
+theorem _p_ofInt_sub_allOnes (w : Nat) (m : Int) (hm : m = ((2 ^ w : Nat) : Int) - 1) (a : Int) :
+    BitVec.ofInt w (m - a) = ~~~(BitVec.ofInt w a) := by
+  subst hm
+  apply BitVec.eq_of_toNat_eq
+  rw [BitVec.toNat_ofInt, BitVec.toNat_not, BitVec.toNat_ofInt]
+  have hpos : (1 : Nat) ≤ 2 ^ w := Nat.one_le_two_pow
+  have hmod : ((((2 ^ w : Nat) : Int) - 1 - a) % ((2 ^ w : Nat) : Int)) =
+      ((2 ^ w : Nat) : Int) - 1 - (a % ((2 ^ w : Nat) : Int)) := by
+    have ha0 : 0 ≤ a % ((2 ^ w : Nat) : Int) := Int.emod_nonneg a (by omega)
+    have ha1 : a % ((2 ^ w : Nat) : Int) < ((2 ^ w : Nat) : Int) := Int.emod_lt_of_pos a (by omega)
+    have hdiv := Int.mul_ediv_add_emod a ((2 ^ w : Nat) : Int)
+    have hrew : ((2 ^ w : Nat) : Int) - 1 - a =
+        (((2 ^ w : Nat) : Int) - 1 - a % ((2 ^ w : Nat) : Int)) + ((2 ^ w : Nat) : Int) * (-(a / ((2 ^ w : Nat) : Int))) := by
+      grind
+    rw [hrew, Int.add_mul_emod_self_left, Int.emod_eq_of_lt (by omega) (by omega)]
+  rw [hmod]
+  have ha0 : 0 ≤ a % ((2 ^ w : Nat) : Int) := Int.emod_nonneg a (by omega)
+  have ha1 : a % ((2 ^ w : Nat) : Int) < ((2 ^ w : Nat) : Int) := Int.emod_lt_of_pos a (by omega)
+  omega
+
+theorem _p_ofInt_neg_sub_one (w : Nat) (a : Int) :
+    BitVec.ofInt w (-a - 1) = ~~~(BitVec.ofInt w a) := by
+  have h := _p_ofInt_sub_allOnes w (((2 ^ w : Nat) : Int) - 1) rfl a
+  rw [← h]
+  apply BitVec.eq_of_toNat_eq
+  rw [BitVec.toNat_ofInt, BitVec.toNat_ofInt]
+  have hrew : ((2 ^ w : Nat) : Int) - 1 - a = (-a - 1) + ((2 ^ w : Nat) : Int) := by omega
+  rw [hrew, Int.add_emod_right]
+
+theorem _p_ofInt_sub_one_neg (w : Nat) (a : Int) :
+    BitVec.ofInt w (-1 - a) = ~~~(BitVec.ofInt w a) := by
+  have hrew : (-1 : Int) - a = -a - 1 := by omega
+  rw [hrew, _p_ofInt_neg_sub_one]
+
+theorem _p_sub_allOnes_toNat (w : Nat) (m : Int) (hm : m = ((2 ^ w : Nat) : Int) - 1) (bv : BitVec w) :
+    m - (bv.toNat : Int) = ((~~~bv).toNat : Int) := by
+  subst hm
+  rw [BitVec.toNat_not]
+  have hlt := BitVec.isLt bv
+  omega
+
+theorem _p_neg_toInt_sub_one (w : Nat) (hw : 0 < w) (bv : BitVec w) :
+    -(bv.toInt) - 1 = (~~~bv).toInt := by
+  have h := _p_ofInt_neg_sub_one w bv.toInt
+  rw [BitVec.ofInt_toInt] at h
+  have hrange := _p_bv_toInt_range hw bv
+  have hself := _p_ofInt_eq_self_s hw (a := -(bv.toInt) - 1) (by omega) (by omega)
+  rw [h] at hself
+  exact hself.symm
+
+theorem _p_eq_of_ofInt_eq_u (w : Nat) {a b : Int}
+    (ha0 : 0 ≤ a) (ha1 : a < ((2 ^ w : Nat) : Int))
+    (hb0 : 0 ≤ b) (hb1 : b < ((2 ^ w : Nat) : Int))
+    (h : BitVec.ofInt w a = BitVec.ofInt w b) : a = b := by
+  have := congrArg (fun v => (v.toNat : Int)) h
+  rw [_p_ofInt_eq_self_u ha0 ha1, _p_ofInt_eq_self_u hb0 hb1] at this
+  exact this
+
+theorem _p_eq_of_ofInt_eq_s (w : Nat) (hw : 0 < w) {a b : Int}
+    (ha0 : -((2 ^ (w - 1) : Nat) : Int) ≤ a) (ha1 : a < ((2 ^ (w - 1) : Nat) : Int))
+    (hb0 : -((2 ^ (w - 1) : Nat) : Int) ≤ b) (hb1 : b < ((2 ^ (w - 1) : Nat) : Int))
+    (h : BitVec.ofInt w a = BitVec.ofInt w b) : a = b := by
+  have := congrArg BitVec.toInt h
+  rw [_p_ofInt_eq_self_s hw ha0 ha1, _p_ofInt_eq_self_s hw hb0 hb1] at this
+  exact this
+
+theorem _p_band_u_def (w : Nat) (a b : Int) : _p_band w false a b = (((BitVec.ofInt w a) &&& (BitVec.ofInt w b)).toNat : Int) := rfl
+theorem _p_bor_u_def (w : Nat) (a b : Int) : _p_bor w false a b = (((BitVec.ofInt w a) ||| (BitVec.ofInt w b)).toNat : Int) := rfl
+theorem _p_bxor_u_def (w : Nat) (a b : Int) : _p_bxor w false a b = (((BitVec.ofInt w a) ^^^ (BitVec.ofInt w b)).toNat : Int) := rfl
+theorem _p_shl_u_def (w : Nat) (a b : Int) : _p_shl w false a b = (((BitVec.ofInt w a) <<< b.toNat).toNat : Int) := rfl
+theorem _p_shr_u_def (w : Nat) (a b : Int) : _p_shr w false a b = (((BitVec.ofInt w a) >>> b.toNat).toNat : Int) := rfl
+theorem _p_band_s_def (w : Nat) (a b : Int) : _p_band w true a b = ((BitVec.ofInt w a) &&& (BitVec.ofInt w b)).toInt := rfl
+theorem _p_bor_s_def (w : Nat) (a b : Int) : _p_bor w true a b = ((BitVec.ofInt w a) ||| (BitVec.ofInt w b)).toInt := rfl
+theorem _p_bxor_s_def (w : Nat) (a b : Int) : _p_bxor w true a b = ((BitVec.ofInt w a) ^^^ (BitVec.ofInt w b)).toInt := rfl
+theorem _p_shl_s_def (w : Nat) (a b : Int) : _p_shl w true a b = ((BitVec.ofInt w a) <<< b.toNat).toInt := rfl
+theorem _p_shr_s_def (w : Nat) (a b : Int) : _p_shr w true a b = (BitVec.sshiftRight (BitVec.ofInt w a) b.toNat).toInt := rfl
+
+theorem _p_shl_one_sub_one_u (w : Nat) (k : Int) (hk0 : 0 ≤ k) (hk1 : k < (w : Int)) :
+    _p_shl w false 1 k - 1 = _p_shr w false (((2 ^ w : Nat) : Int) - 1) ((w : Int) - k) := by
+  have hklt : k.toNat < w := by omega
+  have h1 : (BitVec.ofInt w 1 <<< k.toNat).toNat = 2 ^ k.toNat := by
+    rw [BitVec.toNat_shiftLeft, BitVec.toNat_ofInt]
+    have h1lt : (1 : Int) < ((2 ^ w : Nat) : Int) := Int.ofNat_lt.mpr (Nat.one_lt_two_pow (by omega))
+    rw [Int.emod_eq_of_lt (by omega) h1lt]
+    have hpow : 2 ^ k.toNat < 2 ^ w := Nat.pow_lt_pow_right (by omega) hklt
+    have hshl : (1 : Nat) <<< k.toNat = 2 ^ k.toNat := by rw [Nat.shiftLeft_eq, Nat.one_mul]
+    simp only [Int.toNat_one, hshl, Nat.mod_eq_of_lt hpow]
+  have hpow_pos : 1 ≤ 2 ^ k.toNat := Nat.one_le_two_pow
+  have hpow_lt : 2 ^ k.toNat < 2 ^ w := Nat.pow_lt_pow_right (by omega) hklt
+  have hlhs : _p_shl w false 1 k - 1 = ((BitVec.ofNat w (2 ^ k.toNat - 1)).toNat : Int) := by
+    unfold _p_shl
+    simp only [Bool.false_eq_true, ↓reduceIte, h1, BitVec.toNat_ofNat]
+    rw [Nat.mod_eq_of_lt (by omega)]
+    omega
+  rw [hlhs]
+  unfold _p_shr
+  simp only [Bool.false_eq_true, ↓reduceIte, _p_ofInt_allOnes_u w (((2 ^ w : Nat) : Int) - 1) rfl]
+  rw [_p_bv_toNat_eq_iff]
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  rw [BitVec.getLsbD_ofNat, Nat.testBit_two_pow_sub_one, BitVec.getLsbD_ushiftRight, BitVec.getLsbD_allOnes]
+  grind
+grind_pattern _p_shl_one_sub_one_u => _p_shl w false 1 k
+
 @[grind =, simp] theorem _p_band_zero_left (w : Nat) (s : Bool) (x : Int) : _p_band w s 0 x = 0 := by
   unfold _p_band; cases s <;> simp
 
@@ -476,6 +681,26 @@ theorem _p_bxor_comm (w : Nat) (s : Bool) (a b : Int) : _p_bxor w s a b = _p_bxo
   unfold _p_bxor; rw [BitVec.xor_comm]
 grind_pattern _p_bxor_comm => _p_bxor w s a b
 
+@[simp] theorem _p_band_assoc (w : Nat) (s : Bool) (a b c : Int) :
+    _p_band w s (_p_band w s a b) c = _p_band w s a (_p_band w s b c) := by
+  unfold _p_band; cases s <;> simp only [Bool.false_eq_true, ↓reduceIte, _p_ofInt_toNat, BitVec.ofInt_toInt, BitVec.and_assoc]
+
+@[simp] theorem _p_bor_assoc (w : Nat) (s : Bool) (a b c : Int) :
+    _p_bor w s (_p_bor w s a b) c = _p_bor w s a (_p_bor w s b c) := by
+  unfold _p_bor; cases s <;> simp only [Bool.false_eq_true, ↓reduceIte, _p_ofInt_toNat, BitVec.ofInt_toInt, BitVec.or_assoc]
+
+@[simp] theorem _p_bxor_assoc (w : Nat) (s : Bool) (a b c : Int) :
+    _p_bxor w s (_p_bxor w s a b) c = _p_bxor w s a (_p_bxor w s b c) := by
+  unfold _p_bxor; cases s <;> simp only [Bool.false_eq_true, ↓reduceIte, _p_ofInt_toNat, BitVec.ofInt_toInt, BitVec.xor_assoc]
+
+@[grind =, simp] theorem _p_band_band_right (w : Nat) (s : Bool) (a b : Int) :
+    _p_band w s (_p_band w s a b) b = _p_band w s a b := by
+  unfold _p_band; cases s <;> simp only [Bool.false_eq_true, ↓reduceIte, _p_ofInt_toNat, BitVec.ofInt_toInt, BitVec.and_assoc, BitVec.and_self]
+
+@[grind =, simp] theorem _p_bor_bor_right (w : Nat) (s : Bool) (a b : Int) :
+    _p_bor w s (_p_bor w s a b) b = _p_bor w s a b := by
+  unfold _p_bor; cases s <;> simp only [Bool.false_eq_true, ↓reduceIte, _p_ofInt_toNat, BitVec.ofInt_toInt, BitVec.or_assoc, BitVec.or_self]
+
 theorem _p_band_u_range (w : Nat) (a b : Int) : 0 ≤ _p_band w false a b ∧ _p_band w false a b < ((2 ^ w : Nat) : Int) := by
   unfold _p_band; simp only [Bool.false_eq_true, ↓reduceIte]
   exact ⟨Int.natCast_nonneg _, Int.ofNat_lt.mpr (BitVec.isLt _)⟩
@@ -500,6 +725,276 @@ theorem _p_shr_u_range (w : Nat) (a b : Int) : 0 ≤ _p_shr w false a b ∧ _p_s
   unfold _p_shr; simp only [Bool.false_eq_true, ↓reduceIte]
   exact ⟨Int.natCast_nonneg _, Int.ofNat_lt.mpr (BitVec.isLt _)⟩
 grind_pattern _p_shr_u_range => _p_shr w false a b
+
+theorem _p_band_s_range (w : Nat) (a b : Int) (hw : 0 < w) :
+    -((2 ^ (w - 1) : Nat) : Int) ≤ _p_band w true a b ∧ _p_band w true a b < ((2 ^ (w - 1) : Nat) : Int) := by
+  unfold _p_band; simp only [↓reduceIte]; exact _p_bv_toInt_range hw _
+grind_pattern _p_band_s_range => _p_band w true a b
+
+theorem _p_bor_s_range (w : Nat) (a b : Int) (hw : 0 < w) :
+    -((2 ^ (w - 1) : Nat) : Int) ≤ _p_bor w true a b ∧ _p_bor w true a b < ((2 ^ (w - 1) : Nat) : Int) := by
+  unfold _p_bor; simp only [↓reduceIte]; exact _p_bv_toInt_range hw _
+grind_pattern _p_bor_s_range => _p_bor w true a b
+
+theorem _p_bxor_s_range (w : Nat) (a b : Int) (hw : 0 < w) :
+    -((2 ^ (w - 1) : Nat) : Int) ≤ _p_bxor w true a b ∧ _p_bxor w true a b < ((2 ^ (w - 1) : Nat) : Int) := by
+  unfold _p_bxor; simp only [↓reduceIte]; exact _p_bv_toInt_range hw _
+grind_pattern _p_bxor_s_range => _p_bxor w true a b
+
+theorem _p_shl_s_range (w : Nat) (a b : Int) (hw : 0 < w) :
+    -((2 ^ (w - 1) : Nat) : Int) ≤ _p_shl w true a b ∧ _p_shl w true a b < ((2 ^ (w - 1) : Nat) : Int) := by
+  unfold _p_shl; simp only [↓reduceIte]; exact _p_bv_toInt_range hw _
+grind_pattern _p_shl_s_range => _p_shl w true a b
+
+theorem _p_shr_s_range (w : Nat) (a b : Int) (hw : 0 < w) :
+    -((2 ^ (w - 1) : Nat) : Int) ≤ _p_shr w true a b ∧ _p_shr w true a b < ((2 ^ (w - 1) : Nat) : Int) := by
+  unfold _p_shr; simp only [↓reduceIte]; exact _p_bv_toInt_range hw _
+grind_pattern _p_shr_s_range => _p_shr w true a b
+
+theorem _p_band_ones_left_u (w : Nat) (m x : Int) (hm : m = ((2 ^ w : Nat) : Int) - 1)
+    (h0 : 0 ≤ x) (h1 : x < ((2 ^ w : Nat) : Int)) : _p_band w false m x = x := by
+  unfold _p_band; simp only [Bool.false_eq_true, ↓reduceIte, _p_ofInt_allOnes_u w m hm, BitVec.allOnes_and]
+  exact _p_ofInt_eq_self_u h0 h1
+grind_pattern _p_band_ones_left_u => _p_band w false m x
+
+theorem _p_band_ones_right_u (w : Nat) (x m : Int) (hm : m = ((2 ^ w : Nat) : Int) - 1)
+    (h0 : 0 ≤ x) (h1 : x < ((2 ^ w : Nat) : Int)) : _p_band w false x m = x := by
+  unfold _p_band; simp only [Bool.false_eq_true, ↓reduceIte, _p_ofInt_allOnes_u w m hm, BitVec.and_allOnes]
+  exact _p_ofInt_eq_self_u h0 h1
+grind_pattern _p_band_ones_right_u => _p_band w false x m
+
+@[grind =, simp] theorem _p_band_ones_left_s (w : Nat) (x : Int) (hw : 0 < w)
+    (h0 : -((2 ^ (w - 1) : Nat) : Int) ≤ x) (h1 : x < ((2 ^ (w - 1) : Nat) : Int)) :
+    _p_band w true (-1) x = x := by
+  unfold _p_band; simp only [↓reduceIte, _p_ofInt_neg_one, BitVec.allOnes_and]
+  exact _p_ofInt_eq_self_s hw h0 h1
+
+@[grind =, simp] theorem _p_band_ones_right_s (w : Nat) (x : Int) (hw : 0 < w)
+    (h0 : -((2 ^ (w - 1) : Nat) : Int) ≤ x) (h1 : x < ((2 ^ (w - 1) : Nat) : Int)) :
+    _p_band w true x (-1) = x := by
+  unfold _p_band; simp only [↓reduceIte, _p_ofInt_neg_one, BitVec.and_allOnes]
+  exact _p_ofInt_eq_self_s hw h0 h1
+
+theorem _p_bor_ones_left_u (w : Nat) (m x : Int) (hm : m = ((2 ^ w : Nat) : Int) - 1) :
+    _p_bor w false m x = m := by
+  unfold _p_bor; simp only [Bool.false_eq_true, ↓reduceIte, _p_ofInt_allOnes_u w m hm, BitVec.allOnes_or]
+  rw [BitVec.toNat_allOnes]; have hpos : (1 : Nat) ≤ 2 ^ w := Nat.one_le_two_pow; omega
+grind_pattern _p_bor_ones_left_u => _p_bor w false m x
+
+theorem _p_bor_ones_right_u (w : Nat) (x m : Int) (hm : m = ((2 ^ w : Nat) : Int) - 1) :
+    _p_bor w false x m = m := by
+  unfold _p_bor; simp only [Bool.false_eq_true, ↓reduceIte, _p_ofInt_allOnes_u w m hm, BitVec.or_allOnes]
+  rw [BitVec.toNat_allOnes]; have hpos : (1 : Nat) ≤ 2 ^ w := Nat.one_le_two_pow; omega
+grind_pattern _p_bor_ones_right_u => _p_bor w false x m
+
+@[grind =, simp] theorem _p_bor_ones_left_s (w : Nat) (x : Int) (hw : 0 < w) :
+    _p_bor w true (-1) x = -1 := by
+  unfold _p_bor; simp only [↓reduceIte, _p_ofInt_neg_one, BitVec.allOnes_or, BitVec.toInt_allOnes, hw]
+
+@[grind =, simp] theorem _p_bor_ones_right_s (w : Nat) (x : Int) (hw : 0 < w) :
+    _p_bor w true x (-1) = -1 := by
+  unfold _p_bor; simp only [↓reduceIte, _p_ofInt_neg_one, BitVec.or_allOnes, BitVec.toInt_allOnes, hw]
+
+theorem _p_bxor_ones_left_u (w : Nat) (m x : Int) (hm : m = ((2 ^ w : Nat) : Int) - 1)
+    (h0 : 0 ≤ x) (h1 : x < ((2 ^ w : Nat) : Int)) : _p_bxor w false m x = m - x := by
+  unfold _p_bxor; simp only [Bool.false_eq_true, ↓reduceIte, _p_ofInt_allOnes_u w m hm, BitVec.allOnes_xor]
+  rw [← _p_sub_allOnes_toNat w m hm, _p_ofInt_eq_self_u h0 h1]
+grind_pattern _p_bxor_ones_left_u => _p_bxor w false m x
+
+theorem _p_bxor_ones_right_u (w : Nat) (x m : Int) (hm : m = ((2 ^ w : Nat) : Int) - 1)
+    (h0 : 0 ≤ x) (h1 : x < ((2 ^ w : Nat) : Int)) : _p_bxor w false x m = m - x := by
+  rw [_p_bxor_comm]; exact _p_bxor_ones_left_u w m x hm h0 h1
+grind_pattern _p_bxor_ones_right_u => _p_bxor w false x m
+
+@[grind =, simp] theorem _p_bxor_ones_left_s (w : Nat) (x : Int) (hw : 0 < w)
+    (h0 : -((2 ^ (w - 1) : Nat) : Int) ≤ x) (h1 : x < ((2 ^ (w - 1) : Nat) : Int)) :
+    _p_bxor w true (-1) x = -x - 1 := by
+  unfold _p_bxor; simp only [↓reduceIte, _p_ofInt_neg_one, BitVec.allOnes_xor]
+  rw [← _p_neg_toInt_sub_one w hw, _p_ofInt_eq_self_s hw h0 h1]
+
+@[grind =, simp] theorem _p_bxor_ones_right_s (w : Nat) (x : Int) (hw : 0 < w)
+    (h0 : -((2 ^ (w - 1) : Nat) : Int) ≤ x) (h1 : x < ((2 ^ (w - 1) : Nat) : Int)) :
+    _p_bxor w true x (-1) = -x - 1 := by
+  rw [_p_bxor_comm]; exact _p_bxor_ones_left_s w x hw h0 h1
+
+theorem _p_band_le_left_u (w : Nat) (a b : Int) (h0 : 0 ≤ a) (h1 : a < ((2 ^ w : Nat) : Int)) :
+    _p_band w false a b ≤ a := by
+  unfold _p_band; simp only [Bool.false_eq_true, ↓reduceIte, BitVec.toNat_and]
+  have hle : ((BitVec.ofInt w a).toNat &&& (BitVec.ofInt w b).toNat) ≤ (BitVec.ofInt w a).toNat := Nat.and_le_left
+  have hself := _p_ofInt_eq_self_u h0 h1
+  omega
+grind_pattern _p_band_le_left_u => _p_band w false a b
+
+theorem _p_band_le_right_u (w : Nat) (a b : Int) (h0 : 0 ≤ b) (h1 : b < ((2 ^ w : Nat) : Int)) :
+    _p_band w false a b ≤ b := by
+  rw [_p_band_comm]; exact _p_band_le_left_u w b a h0 h1
+grind_pattern _p_band_le_right_u => _p_band w false a b
+
+theorem _p_le_bor_left_u (w : Nat) (a b : Int) (h0 : 0 ≤ a) (h1 : a < ((2 ^ w : Nat) : Int)) :
+    a ≤ _p_bor w false a b := by
+  unfold _p_bor; simp only [Bool.false_eq_true, ↓reduceIte, BitVec.toNat_or]
+  have hle : (BitVec.ofInt w a).toNat ≤ ((BitVec.ofInt w a).toNat ||| (BitVec.ofInt w b).toNat) := Nat.left_le_or
+  have hself := _p_ofInt_eq_self_u h0 h1
+  omega
+grind_pattern _p_le_bor_left_u => _p_bor w false a b
+
+theorem _p_le_bor_right_u (w : Nat) (a b : Int) (h0 : 0 ≤ b) (h1 : b < ((2 ^ w : Nat) : Int)) :
+    b ≤ _p_bor w false a b := by
+  rw [_p_bor_comm]; exact _p_le_bor_left_u w b a h0 h1
+grind_pattern _p_le_bor_right_u => _p_bor w false a b
+
+theorem _p_shr_le_u (w : Nat) (a k : Int) (h0 : 0 ≤ a) (h1 : a < ((2 ^ w : Nat) : Int)) :
+    _p_shr w false a k ≤ a := by
+  unfold _p_shr; simp only [Bool.false_eq_true, ↓reduceIte, BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow]
+  have hle : (BitVec.ofInt w a).toNat / 2 ^ k.toNat ≤ (BitVec.ofInt w a).toNat := Nat.div_le_self _ _
+  have hself := _p_ofInt_eq_self_u h0 h1
+  omega
+grind_pattern _p_shr_le_u => _p_shr w false a k
+
+theorem _p_band_eq_of_submask (w : Nat) (s : Bool) (a b m1 m2 : Int)
+    (hsub : _p_band w s m1 m2 = m1)
+    (heq : _p_band w s a m2 = _p_band w s b m2) :
+    _p_band w s a m1 = _p_band w s b m1 := by
+  unfold _p_band at hsub heq ⊢
+  cases s
+  · simp only [Bool.false_eq_true, ↓reduceIte] at hsub heq ⊢
+    have hm : BitVec.ofInt w m1 &&& BitVec.ofInt w m2 = BitVec.ofInt w m1 := by
+      have h := congrArg (BitVec.ofInt w) hsub
+      rw [_p_ofInt_toNat] at h; exact h
+    have hab : BitVec.ofInt w a &&& BitVec.ofInt w m2 = BitVec.ofInt w b &&& BitVec.ofInt w m2 := by
+      have h := congrArg (BitVec.ofInt w) heq
+      rw [_p_ofInt_toNat, _p_ofInt_toNat] at h; exact h
+    have hgoal : BitVec.ofInt w a &&& BitVec.ofInt w m1 = BitVec.ofInt w b &&& BitVec.ofInt w m1 := by
+      calc BitVec.ofInt w a &&& BitVec.ofInt w m1
+          = BitVec.ofInt w a &&& (BitVec.ofInt w m1 &&& BitVec.ofInt w m2) := by rw [hm]
+        _ = (BitVec.ofInt w a &&& BitVec.ofInt w m2) &&& BitVec.ofInt w m1 := by
+            rw [BitVec.and_comm (BitVec.ofInt w m1), ← BitVec.and_assoc]
+        _ = (BitVec.ofInt w b &&& BitVec.ofInt w m2) &&& BitVec.ofInt w m1 := by rw [hab]
+        _ = BitVec.ofInt w b &&& (BitVec.ofInt w m1 &&& BitVec.ofInt w m2) := by
+            rw [BitVec.and_assoc, BitVec.and_comm (BitVec.ofInt w m2)]
+        _ = BitVec.ofInt w b &&& BitVec.ofInt w m1 := by rw [hm]
+    rw [hgoal]
+  · simp only [↓reduceIte] at hsub heq ⊢
+    have hm : BitVec.ofInt w m1 &&& BitVec.ofInt w m2 = BitVec.ofInt w m1 := by
+      have h := congrArg (BitVec.ofInt w) hsub
+      rw [BitVec.ofInt_toInt] at h; exact h
+    have hab : BitVec.ofInt w a &&& BitVec.ofInt w m2 = BitVec.ofInt w b &&& BitVec.ofInt w m2 := by
+      have h := congrArg (BitVec.ofInt w) heq
+      rw [BitVec.ofInt_toInt, BitVec.ofInt_toInt] at h; exact h
+    have hgoal : BitVec.ofInt w a &&& BitVec.ofInt w m1 = BitVec.ofInt w b &&& BitVec.ofInt w m1 := by
+      calc BitVec.ofInt w a &&& BitVec.ofInt w m1
+          = BitVec.ofInt w a &&& (BitVec.ofInt w m1 &&& BitVec.ofInt w m2) := by rw [hm]
+        _ = (BitVec.ofInt w a &&& BitVec.ofInt w m2) &&& BitVec.ofInt w m1 := by
+            rw [BitVec.and_comm (BitVec.ofInt w m1), ← BitVec.and_assoc]
+        _ = (BitVec.ofInt w b &&& BitVec.ofInt w m2) &&& BitVec.ofInt w m1 := by rw [hab]
+        _ = BitVec.ofInt w b &&& (BitVec.ofInt w m1 &&& BitVec.ofInt w m2) := by
+            rw [BitVec.and_assoc, BitVec.and_comm (BitVec.ofInt w m2)]
+        _ = BitVec.ofInt w b &&& BitVec.ofInt w m1 := by rw [hm]
+    rw [hgoal]
+grind_pattern _p_band_eq_of_submask => _p_band w s a m2, _p_band w s b m2, _p_band w s a m1
+
+theorem _p_band_shl_allOnes_ge_u (w : Nat) (m k1 k2 : Int)
+    (hm : m = ((2 ^ w : Nat) : Int) - 1)
+    (hk1 : 0 ≤ k1) (_hk2 : 0 ≤ k2) (hle : k2 ≤ k1) :
+    _p_band w false (_p_shl w false m k1) (_p_shl w false m k2) = _p_shl w false m k1 := by
+  unfold _p_band _p_shl
+  simp only [Bool.false_eq_true, ↓reduceIte, _p_ofInt_allOnes_u w m hm, _p_ofInt_toNat]
+  have hbv : (BitVec.allOnes w <<< k1.toNat) &&& (BitVec.allOnes w <<< k2.toNat) = BitVec.allOnes w <<< k1.toNat := by
+    apply BitVec.eq_of_getLsbD_eq
+    intro i hi
+    simp only [BitVec.getLsbD_and, BitVec.getLsbD_shiftLeft, BitVec.getLsbD_allOnes]
+    grind
+  rw [hbv]
+grind_pattern _p_band_shl_allOnes_ge_u => _p_band w false (_p_shl w false m k1) (_p_shl w false m k2)
+
+theorem _p_band_shl_allOnes_le_u (w : Nat) (m k1 k2 : Int)
+    (hm : m = ((2 ^ w : Nat) : Int) - 1)
+    (hk1 : 0 ≤ k1) (hk2 : 0 ≤ k2) (hle : k1 ≤ k2) :
+    _p_band w false (_p_shl w false m k1) (_p_shl w false m k2) = _p_shl w false m k2 := by
+  rw [_p_band_comm]; exact _p_band_shl_allOnes_ge_u w m k2 k1 hm hk2 hk1 hle
+grind_pattern _p_band_shl_allOnes_le_u => _p_band w false (_p_shl w false m k1) (_p_shl w false m k2)
+
+theorem _p_band_shl_allOnes_ge_s (w : Nat) (k1 k2 : Int)
+    (hk1 : 0 ≤ k1) (_hk2 : 0 ≤ k2) (hle : k2 ≤ k1) :
+    _p_band w true (_p_shl w true (-1) k1) (_p_shl w true (-1) k2) = _p_shl w true (-1) k1 := by
+  unfold _p_band _p_shl
+  simp only [↓reduceIte, _p_ofInt_neg_one, BitVec.ofInt_toInt]
+  have hbv : (BitVec.allOnes w <<< k1.toNat) &&& (BitVec.allOnes w <<< k2.toNat) = BitVec.allOnes w <<< k1.toNat := by
+    apply BitVec.eq_of_getLsbD_eq
+    intro i hi
+    simp only [BitVec.getLsbD_and, BitVec.getLsbD_shiftLeft, BitVec.getLsbD_allOnes]
+    grind
+  rw [hbv]
+grind_pattern _p_band_shl_allOnes_ge_s => _p_band w true (_p_shl w true (-1) k1) (_p_shl w true (-1) k2)
+
+theorem _p_band_shl_allOnes_le_s (w : Nat) (k1 k2 : Int)
+    (hk1 : 0 ≤ k1) (hk2 : 0 ≤ k2) (hle : k1 ≤ k2) :
+    _p_band w true (_p_shl w true (-1) k1) (_p_shl w true (-1) k2) = _p_shl w true (-1) k2 := by
+  rw [_p_band_comm]; exact _p_band_shl_allOnes_ge_s w k2 k1 hk2 hk1 hle
+grind_pattern _p_band_shl_allOnes_le_s => _p_band w true (_p_shl w true (-1) k1) (_p_shl w true (-1) k2)
+
+theorem _p_band_shr_allOnes_ge_u (w : Nat) (m k1 k2 : Int)
+    (hm : m = ((2 ^ w : Nat) : Int) - 1)
+    (hk1 : 0 ≤ k1) (_hk2 : 0 ≤ k2) (hle : k2 ≤ k1) :
+    _p_band w false (_p_shr w false m k1) (_p_shr w false m k2) = _p_shr w false m k1 := by
+  unfold _p_band _p_shr
+  simp only [Bool.false_eq_true, ↓reduceIte, _p_ofInt_allOnes_u w m hm, _p_ofInt_toNat]
+  have hbv : (BitVec.allOnes w >>> k1.toNat) &&& (BitVec.allOnes w >>> k2.toNat) = BitVec.allOnes w >>> k1.toNat := by
+    apply BitVec.eq_of_getLsbD_eq
+    intro i hi
+    simp only [BitVec.getLsbD_and, BitVec.getLsbD_ushiftRight, BitVec.getLsbD_allOnes]
+    grind
+  rw [hbv]
+grind_pattern _p_band_shr_allOnes_ge_u => _p_band w false (_p_shr w false m k1) (_p_shr w false m k2)
+
+theorem _p_band_shr_allOnes_le_u (w : Nat) (m k1 k2 : Int)
+    (hm : m = ((2 ^ w : Nat) : Int) - 1)
+    (hk1 : 0 ≤ k1) (hk2 : 0 ≤ k2) (hle : k1 ≤ k2) :
+    _p_band w false (_p_shr w false m k1) (_p_shr w false m k2) = _p_shr w false m k2 := by
+  rw [_p_band_comm]; exact _p_band_shr_allOnes_ge_u w m k2 k1 hm hk2 hk1 hle
+grind_pattern _p_band_shr_allOnes_le_u => _p_band w false (_p_shr w false m k1) (_p_shr w false m k2)
+
+theorem _p_bor_shl_allOnes_ge_u (w : Nat) (m k1 k2 : Int)
+    (hm : m = ((2 ^ w : Nat) : Int) - 1)
+    (hk1 : 0 ≤ k1) (_hk2 : 0 ≤ k2) (hle : k2 ≤ k1) :
+    _p_bor w false (_p_shl w false m k1) (_p_shl w false m k2) = _p_shl w false m k2 := by
+  unfold _p_bor _p_shl
+  simp only [Bool.false_eq_true, ↓reduceIte, _p_ofInt_allOnes_u w m hm, _p_ofInt_toNat]
+  have hbv : (BitVec.allOnes w <<< k1.toNat) ||| (BitVec.allOnes w <<< k2.toNat) = BitVec.allOnes w <<< k2.toNat := by
+    apply BitVec.eq_of_getLsbD_eq
+    intro i hi
+    simp only [BitVec.getLsbD_or, BitVec.getLsbD_shiftLeft, BitVec.getLsbD_allOnes]
+    grind
+  rw [hbv]
+grind_pattern _p_bor_shl_allOnes_ge_u => _p_bor w false (_p_shl w false m k1) (_p_shl w false m k2)
+
+theorem _p_bor_shl_allOnes_le_u (w : Nat) (m k1 k2 : Int)
+    (hm : m = ((2 ^ w : Nat) : Int) - 1)
+    (hk1 : 0 ≤ k1) (hk2 : 0 ≤ k2) (hle : k1 ≤ k2) :
+    _p_bor w false (_p_shl w false m k1) (_p_shl w false m k2) = _p_shl w false m k1 := by
+  rw [_p_bor_comm]; exact _p_bor_shl_allOnes_ge_u w m k2 k1 hm hk2 hk1 hle
+grind_pattern _p_bor_shl_allOnes_le_u => _p_bor w false (_p_shl w false m k1) (_p_shl w false m k2)
+
+theorem _p_bor_shr_allOnes_ge_u (w : Nat) (m k1 k2 : Int)
+    (hm : m = ((2 ^ w : Nat) : Int) - 1)
+    (hk1 : 0 ≤ k1) (_hk2 : 0 ≤ k2) (hle : k2 ≤ k1) :
+    _p_bor w false (_p_shr w false m k1) (_p_shr w false m k2) = _p_shr w false m k2 := by
+  unfold _p_bor _p_shr
+  simp only [Bool.false_eq_true, ↓reduceIte, _p_ofInt_allOnes_u w m hm, _p_ofInt_toNat]
+  have hbv : (BitVec.allOnes w >>> k1.toNat) ||| (BitVec.allOnes w >>> k2.toNat) = BitVec.allOnes w >>> k2.toNat := by
+    apply BitVec.eq_of_getLsbD_eq
+    intro i hi
+    simp only [BitVec.getLsbD_or, BitVec.getLsbD_ushiftRight, BitVec.getLsbD_allOnes]
+    grind
+  rw [hbv]
+grind_pattern _p_bor_shr_allOnes_ge_u => _p_bor w false (_p_shr w false m k1) (_p_shr w false m k2)
+
+theorem _p_bor_shr_allOnes_le_u (w : Nat) (m k1 k2 : Int)
+    (hm : m = ((2 ^ w : Nat) : Int) - 1)
+    (hk1 : 0 ≤ k1) (hk2 : 0 ≤ k2) (hle : k1 ≤ k2) :
+    _p_bor w false (_p_shr w false m k1) (_p_shr w false m k2) = _p_shr w false m k1 := by
+  rw [_p_bor_comm]; exact _p_bor_shr_allOnes_ge_u w m k2 k1 hm hk2 hk1 hle
+grind_pattern _p_bor_shr_allOnes_le_u => _p_bor w false (_p_shr w false m k1) (_p_shr w false m k2)
 
 @[grind =, simp] theorem _p_bor_zero_left_u (w : Nat) (x : Int) (h0 : 0 ≤ x) (h1 : x < ((2 ^ w : Nat) : Int)) :
     _p_bor w false 0 x = x := by
@@ -1765,6 +2260,115 @@ pub fn with_non_linear(statement: &str, guard: &Expr, claim: &Expr) -> Option<St
         ]
         .join("; ");
         branches.push(format!("({div_tactic})"));
+    }
+
+    let prefix = &statement[..statement.len() - DEFAULT_TACTIC.len()];
+    Some(format!("{prefix}(first | {})", branches.join(" | ")))
+}
+
+fn collect_bit_widths(root: &Expr) -> BTreeSet<(u32, bool)> {
+    let mut widths = BTreeSet::new();
+    let mut visited = HashSet::new();
+    let mut stack = vec![root.clone()];
+    while let Some(e) = stack.pop() {
+        let addr = std::sync::Arc::as_ptr(&e) as usize;
+        let ExprNode::Op { op, args, .. } = e.as_ref() else {
+            continue;
+        };
+        if !visited.insert(addr) {
+            continue;
+        }
+        if matches!(
+            op,
+            Op::BitAnd | Op::BitOr | Op::BitXor | Op::BitShl | Op::BitShr
+        ) && let Some(Scalar::Int(w)) = args.first().and_then(|a| a.as_lit())
+            && let Some(Scalar::Bool(signed)) = args.get(1).and_then(|a| a.as_lit())
+            && let Some(w_u32) = num_traits::ToPrimitive::to_u32(w)
+            && (1..=128).contains(&w_u32)
+        {
+            widths.insert((w_u32, *signed));
+        }
+        for arg in args {
+            stack.push(arg.clone());
+        }
+    }
+    widths
+}
+
+/// Builds a sound, kernel-checked BitVec bit-extensionality fallback tactic for
+/// obligations involving fixed-width bitwise ops when `grind` alone stalls.
+/// Only uses `BitVec` lemmas already in Pudding's trimmed runtime (`Init.Grind`)
+/// and only depends on standard Lean axioms (`propext`, `Classical.choice`, `Quot.sound`).
+pub fn with_bitwise(statement: &str, guard: &Expr, claim: &Expr) -> Option<String> {
+    let suffix = format!(" := by {DEFAULT_TACTIC}");
+    if !statement.ends_with(&suffix) {
+        return None;
+    }
+    let imp = implication(guard.clone(), claim.clone());
+    let widths = collect_bit_widths(&imp);
+    if widths.is_empty() {
+        return None;
+    }
+
+    let distinct_w: Vec<u32> = widths
+        .iter()
+        .map(|(w, _)| *w)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .take(3)
+        .collect();
+
+    let mut width_specific_rules = Vec::new();
+    for &w in &distinct_w {
+        let max_u = (BigInt::from(1u8) << w) - 1;
+        width_specific_rules.push(format!("(_p_sub_allOnes_toNat {w} {max_u} rfl)"));
+        width_specific_rules.push(format!("(_p_neg_toInt_sub_one {w} (by omega))"));
+        width_specific_rules.push(format!("(_p_bv_toNat_allOnes_eq_iff {w} {max_u} rfl)"));
+        width_specific_rules.push(format!("(_p_bv_toInt_neg_one_iff {w} (by omega))"));
+        width_specific_rules.push(format!("(_p_ofInt_sub_allOnes {w} {max_u} rfl)"));
+        width_specific_rules.push(format!("(_p_ofInt_allOnes_u {w} {max_u} rfl)"));
+    }
+    let width_rules = width_specific_rules.join(", ");
+
+    let bv_simp_all = format!(
+        "simp only [Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', \
+         beq_iff_eq, decide_eq_true_eq, decide_eq_false_iff_not, \
+         _p_band_u_def, _p_bor_u_def, _p_bxor_u_def, _p_shl_u_def, _p_shr_u_def, \
+         _p_band_s_def, _p_bor_s_def, _p_bxor_s_def, _p_shl_s_def, _p_shr_s_def, \
+         _p_bv_toNat_eq_iff, _p_bv_toInt_eq_iff, \
+         _p_bv_eq_zero_iff_toNat, _p_bv_eq_zero_iff_toInt, \
+         _p_ofInt_toNat, BitVec.ofInt_toInt, \
+         _p_ofInt_ite, _p_ofInt_band, _p_ofInt_bor, _p_ofInt_bxor, _p_ofInt_shl, _p_ofInt_shr_u, _p_ofInt_shr_s, \
+         _p_ofInt_zero, _p_ofInt_neg_one, _p_ofInt_neg_sub_one, _p_ofInt_sub_one_neg, \
+         {width_rules}, \
+         _p_bv_eq_iff_getLsbD, _p_getLsbD_ite, \
+         BitVec.getLsbD_and, BitVec.getLsbD_or, BitVec.getLsbD_xor, BitVec.getLsbD_not, \
+         BitVec.getLsbD_zero, BitVec.getLsbD_allOnes, BitVec.getLsbD_shiftLeft, \
+         BitVec.getLsbD_ushiftRight, BitVec.getLsbD_sshiftRight] at *"
+    );
+
+    let mut branches = Vec::new();
+    // Branch 1: rewrite bitwise equalities (and boolean biconditionals over them)
+    // directly into BitVec.getLsbD bit equations across goal & hypotheses.
+    branches.push(format!(
+        "(intros; (try dsimp only at *); (try simp only [beq_iff_eq]); (try apply Bool.eq_iff_iff.mpr); {bv_simp_all}; grind)"
+    ));
+
+    // Branch 2: inject Int equality goals (`op = var`, `!(op) = ...`, `(1 << k) - 1 = ...`) into BitVec w.
+    for &(w, signed) in widths.iter().take(3) {
+        let inject = if signed {
+            format!(
+                "apply _p_eq_of_ofInt_eq_s {w} (by omega) (by grind) (by grind) (by grind) (by grind)"
+            )
+        } else {
+            format!("apply _p_eq_of_ofInt_eq_u {w} (by grind) (by grind) (by grind) (by grind)")
+        };
+        branches.push(format!(
+            "(intros; (try dsimp only at *); \
+             (try simp only [Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', \
+               beq_iff_eq, decide_eq_true_eq, decide_eq_false_iff_not] at *); \
+             {inject}; {bv_simp_all}; grind)"
+        ));
     }
 
     let prefix = &statement[..statement.len() - DEFAULT_TACTIC.len()];

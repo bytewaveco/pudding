@@ -371,6 +371,20 @@ fn prove_single_law(
             if nl_res[0].ok {
                 newly_proved.push(p.cache_key.clone());
                 outcomes[idx] = Some(nl_res.into_iter().next().unwrap());
+                continue;
+            }
+        }
+        if let Some(bw_stmt) = lean::with_bitwise(&p.statement, &ob.guard, &ob.claim) {
+            let (bw_res, _) = lean::prove(
+                lean_bin,
+                &fallback_hdr,
+                std::slice::from_ref(&bw_stmt),
+                false,
+                p.defs.as_deref(),
+            )?;
+            if bw_res[0].ok {
+                newly_proved.push(p.cache_key.clone());
+                outcomes[idx] = Some(bw_res.into_iter().next().unwrap());
             }
         }
     }
