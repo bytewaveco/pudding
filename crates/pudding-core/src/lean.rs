@@ -2239,7 +2239,7 @@ pub fn find_lean(cwd: Option<&Path>) -> Option<PathBuf> {
         }
     }
 
-    // 3. Check elan (`ELAN_HOME` or `~/.elan`)
+    // 3. Check pinned elan toolchain (`ELAN_HOME` or `~/.elan`) before shims or PATH
     let mut elan_homes: Vec<PathBuf> = Vec::new();
     if let Ok(eh) = env::var("ELAN_HOME")
         && !eh.is_empty()
@@ -2251,11 +2251,7 @@ pub fn find_lean(cwd: Option<&Path>) -> Option<PathBuf> {
     {
         elan_homes.push(PathBuf::from(home).join(".elan"));
     }
-    for elan_home in elan_homes {
-        let elan_bin = elan_home.join("bin").join(bin_name);
-        if elan_bin.is_file() {
-            return Some(elan_bin);
-        }
+    for elan_home in &elan_homes {
         let tc_bin = elan_home
             .join("toolchains")
             .join(format!("leanprover--lean4---v{LEAN_VERSION}"))
@@ -2273,6 +2269,14 @@ pub fn find_lean(cwd: Option<&Path>) -> Option<PathBuf> {
             if cand.is_file() {
                 return Some(cand);
             }
+        }
+    }
+
+    // 5. Fallback to elan shim when no pinned toolchain or PATH entry is available
+    for elan_home in elan_homes {
+        let elan_bin = elan_home.join("bin").join(bin_name);
+        if elan_bin.is_file() {
+            return Some(elan_bin);
         }
     }
 

@@ -66,6 +66,29 @@ mod tests {
     }
 
     #[test]
+    fn bitwise_rebuild_preserves_wide_width() {
+        let x = ir::variable("x0", Ty::Int);
+        let wide_or = std::sync::Arc::new(ir::ExprNode::Op {
+            op: ir::Op::BitOr,
+            ty: Ty::Int,
+            args: vec![
+                ir::lit_int(256u32),
+                ir::lit_bool(false),
+                x,
+                ir::lit_int(0),
+            ],
+            param: None,
+            acc: None,
+            fn_name: None,
+        });
+        let two_pow_64: BigInt = BigInt::from(1u8) << 64u32;
+        let mut subst = std::collections::HashMap::new();
+        subst.insert("x0".to_string(), ir::lit_int(two_pow_64.clone()));
+        let rebuilt = ir::substitute(&wide_or, &subst);
+        assert_eq!(rebuilt.as_lit(), Some(&Scalar::Int(two_pow_64)));
+    }
+
+    #[test]
     fn missing_lean_message_mentions_cargo_install_and_env() {
         let msg = lean::missing_lean_message();
         assert!(msg.contains("cargo pudding install-lean"), "msg: {msg}");
