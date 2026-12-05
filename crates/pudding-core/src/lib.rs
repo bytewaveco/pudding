@@ -30,6 +30,46 @@ mod tests {
             ir::str_len_utf8(ir::lit_str("😀")).as_lit(),
             Some(&Scalar::Int(BigInt::from(4)))
         );
+
+        // Bitwise IR folding & evaluation matches Rust two's-complement semantics
+        assert_eq!(
+            ir::bit_shl(8, false, ir::lit_int(200), ir::lit_int(1)).as_lit(),
+            Some(&Scalar::Int(BigInt::from(144)))
+        );
+        assert_eq!(
+            ir::bit_shl(8, true, ir::lit_int(1), ir::lit_int(7)).as_lit(),
+            Some(&Scalar::Int(BigInt::from(-128)))
+        );
+        assert_eq!(
+            ir::bit_shr(8, true, ir::lit_int(-5), ir::lit_int(1)).as_lit(),
+            Some(&Scalar::Int(BigInt::from(-3)))
+        );
+        assert_eq!(
+            ir::bit_shr(8, false, ir::lit_int(255), ir::lit_int(1)).as_lit(),
+            Some(&Scalar::Int(BigInt::from(127)))
+        );
+        assert_eq!(
+            ir::bit_and(64, false, ir::lit_int(0b1010), ir::lit_int(0b1100)).as_lit(),
+            Some(&Scalar::Int(BigInt::from(0b1000)))
+        );
+        assert_eq!(
+            ir::bit_or(64, false, ir::lit_int(0b1010), ir::lit_int(0b0101)).as_lit(),
+            Some(&Scalar::Int(BigInt::from(0b1111)))
+        );
+        assert_eq!(
+            ir::bit_xor(8, true, ir::lit_int(-1), ir::lit_int(5)).as_lit(),
+            Some(&Scalar::Int(BigInt::from(-6)))
+        );
+        assert!(ir::bit_xor(64, false, x.clone(), x.clone()).as_lit() == Some(&Scalar::Int(BigInt::from(0))));
+        assert!(ir::bit_and(64, false, ir::lit_int(0), x.clone()).as_lit() == Some(&Scalar::Int(BigInt::from(0))));
+        assert!(ir::bit_shl(64, false, ir::lit_int(0), x.clone()).as_lit() == Some(&Scalar::Int(BigInt::from(0))));
+    }
+
+    #[test]
+    fn missing_lean_message_mentions_cargo_install_and_env() {
+        let msg = lean::missing_lean_message();
+        assert!(msg.contains("cargo pudding install-lean"), "msg: {msg}");
+        assert!(msg.contains("PUDDING_LEAN"), "msg: {msg}");
     }
 
     #[test]

@@ -345,7 +345,7 @@ fn main() -> ExitCode {
 
     let mut prove_results: BTreeMap<usize, protocol::ProveLawResponse> = BTreeMap::new();
     if let Some(resp) = batch_resp {
-        for (idx, res) in prove_indices.into_iter().zip(resp.results.into_iter()) {
+        for (idx, res) in prove_indices.into_iter().zip(resp.results) {
             prove_results.insert(idx, res);
         }
     }

@@ -103,6 +103,10 @@ pub fn prelude_digest() -> &'static str {
         h.update(KERNEL_LIST_DEFS.as_bytes());
         h.update(b"\0");
         h.update(LIST_PRELUDE_EXTRA.as_bytes());
+        h.update(b"\0");
+        h.update(KERNEL_BIT_DEFS.as_bytes());
+        h.update(b"\0");
+        h.update(BIT_PRELUDE_EXTRA.as_bytes());
         format!("{:x}", h.finalize())[..16].to_string()
     })
 }
@@ -375,6 +379,341 @@ fn uses_string_prelude(s: &str) -> bool {
 
 fn uses_list_prelude(s: &str) -> bool {
     s.contains("_p_listLen")
+}
+
+const KERNEL_BIT_DEFS: &str = "\
+def _p_band (w : Nat) (signed : Bool) (a b : Int) : Int :=
+  let r := (BitVec.ofInt w a) &&& (BitVec.ofInt w b)
+  if signed then r.toInt else (r.toNat : Int)
+
+def _p_bor (w : Nat) (signed : Bool) (a b : Int) : Int :=
+  let r := (BitVec.ofInt w a) ||| (BitVec.ofInt w b)
+  if signed then r.toInt else (r.toNat : Int)
+
+def _p_bxor (w : Nat) (signed : Bool) (a b : Int) : Int :=
+  let r := (BitVec.ofInt w a) ^^^ (BitVec.ofInt w b)
+  if signed then r.toInt else (r.toNat : Int)
+
+def _p_shl (w : Nat) (signed : Bool) (a b : Int) : Int :=
+  let r := (BitVec.ofInt w a) <<< b.toNat
+  if signed then r.toInt else (r.toNat : Int)
+
+def _p_shr (w : Nat) (signed : Bool) (a b : Int) : Int :=
+  let bv := BitVec.ofInt w a
+  let r := if signed then BitVec.sshiftRight bv b.toNat else bv >>> b.toNat
+  if signed then r.toInt else (r.toNat : Int)";
+
+const BIT_PRELUDE_EXTRA: &str = "\
+theorem _p_ofInt_toNat {w : Nat} (bv : BitVec w) : BitVec.ofInt w (bv.toNat : Int) = bv := by
+  rw [BitVec.ofInt_natCast]
+  apply BitVec.eq_of_toNat_eq
+  simp
+
+theorem _p_ofInt_zero (w : Nat) : BitVec.ofInt w 0 = 0#w := by
+  apply BitVec.eq_of_toNat_eq
+  simp
+
+theorem _p_bv_eq_zero_iff_toNat {w : Nat} (bv : BitVec w) : (bv.toNat : Int) = 0 ↔ bv = 0#w := by
+  constructor
+  · intro h; apply BitVec.eq_of_toNat_eq; simp; omega
+  · intro h; subst h; simp
+
+theorem _p_bv_or_eq_zero {w : Nat} (x y : BitVec w) : (x ||| y) = 0#w ↔ x = 0#w ∧ y = 0#w := by
+  constructor
+  · intro h
+    constructor <;> apply BitVec.eq_of_getElem_eq <;> intro i hi
+    · have := congrArg (fun v => v[i]'hi) h; simp [BitVec.getElem_or] at this; simp [this.1]
+    · have := congrArg (fun v => v[i]'hi) h; simp [BitVec.getElem_or] at this; simp [this.2]
+  · rintro ⟨rfl, rfl⟩; simp
+
+theorem _p_ofInt_eq_self_u {w : Nat} {a : Int} (h0 : 0 ≤ a) (h1 : a < ((2 ^ w : Nat) : Int)) :
+    ((BitVec.ofInt w a).toNat : Int) = a := by
+  rw [BitVec.toNat_ofInt, Int.emod_eq_of_lt h0 h1]
+  omega
+
+theorem _p_ofInt_eq_self_s {w : Nat} {a : Int} (hw : 0 < w)
+    (h0 : -((2 ^ (w - 1) : Nat) : Int) ≤ a) (h1 : a < ((2 ^ (w - 1) : Nat) : Int)) :
+    (BitVec.ofInt w a).toInt = a := by
+  have h2 : (2 ^ w : Nat) = 2 * 2 ^ (w - 1) := by
+    conv => lhs; rw [show w = (w - 1) + 1 by omega, Nat.pow_succ, Nat.mul_comm]
+  rw [BitVec.toInt_ofInt]
+  unfold Int.bmod
+  by_cases ha : 0 ≤ a
+  · have hlt : a < ((2 ^ w : Nat) : Int) := by omega
+    rw [Int.emod_eq_of_lt ha hlt]
+    dsimp only; split <;> omega
+  · have hadd0 : 0 ≤ a + ((2 ^ w : Nat) : Int) := by omega
+    have hadd1 : a + ((2 ^ w : Nat) : Int) < ((2 ^ w : Nat) : Int) := by omega
+    have hmod : a % ((2 ^ w : Nat) : Int) = a + ((2 ^ w : Nat) : Int) := by
+      rw [← Int.add_emod_right a ((2 ^ w : Nat) : Int), Int.emod_eq_of_lt hadd0 hadd1]
+    rw [hmod]
+    dsimp only; split <;> omega
+
+@[grind =, simp] theorem _p_band_zero_left (w : Nat) (s : Bool) (x : Int) : _p_band w s 0 x = 0 := by
+  unfold _p_band; cases s <;> simp
+
+@[grind =, simp] theorem _p_band_zero_right (w : Nat) (s : Bool) (x : Int) : _p_band w s x 0 = 0 := by
+  unfold _p_band; cases s <;> simp
+
+@[grind =, simp] theorem _p_shl_zero_left (w : Nat) (s : Bool) (k : Int) : _p_shl w s 0 k = 0 := by
+  unfold _p_shl; cases s <;> simp
+
+@[grind =, simp] theorem _p_shr_zero_left (w : Nat) (s : Bool) (k : Int) : _p_shr w s 0 k = 0 := by
+  unfold _p_shr; cases s <;> simp
+
+@[grind =, simp] theorem _p_bxor_self (w : Nat) (s : Bool) (x : Int) : _p_bxor w s x x = 0 := by
+  unfold _p_bxor; cases s <;> simp
+
+theorem _p_band_comm (w : Nat) (s : Bool) (a b : Int) : _p_band w s a b = _p_band w s b a := by
+  unfold _p_band; rw [BitVec.and_comm]
+grind_pattern _p_band_comm => _p_band w s a b
+
+theorem _p_bor_comm (w : Nat) (s : Bool) (a b : Int) : _p_bor w s a b = _p_bor w s b a := by
+  unfold _p_bor; rw [BitVec.or_comm]
+grind_pattern _p_bor_comm => _p_bor w s a b
+
+theorem _p_bxor_comm (w : Nat) (s : Bool) (a b : Int) : _p_bxor w s a b = _p_bxor w s b a := by
+  unfold _p_bxor; rw [BitVec.xor_comm]
+grind_pattern _p_bxor_comm => _p_bxor w s a b
+
+theorem _p_band_u_range (w : Nat) (a b : Int) : 0 ≤ _p_band w false a b ∧ _p_band w false a b < ((2 ^ w : Nat) : Int) := by
+  unfold _p_band; simp only [Bool.false_eq_true, ↓reduceIte]
+  exact ⟨Int.natCast_nonneg _, Int.ofNat_lt.mpr (BitVec.isLt _)⟩
+grind_pattern _p_band_u_range => _p_band w false a b
+
+theorem _p_bor_u_range (w : Nat) (a b : Int) : 0 ≤ _p_bor w false a b ∧ _p_bor w false a b < ((2 ^ w : Nat) : Int) := by
+  unfold _p_bor; simp only [Bool.false_eq_true, ↓reduceIte]
+  exact ⟨Int.natCast_nonneg _, Int.ofNat_lt.mpr (BitVec.isLt _)⟩
+grind_pattern _p_bor_u_range => _p_bor w false a b
+
+theorem _p_bxor_u_range (w : Nat) (a b : Int) : 0 ≤ _p_bxor w false a b ∧ _p_bxor w false a b < ((2 ^ w : Nat) : Int) := by
+  unfold _p_bxor; simp only [Bool.false_eq_true, ↓reduceIte]
+  exact ⟨Int.natCast_nonneg _, Int.ofNat_lt.mpr (BitVec.isLt _)⟩
+grind_pattern _p_bxor_u_range => _p_bxor w false a b
+
+theorem _p_shl_u_range (w : Nat) (a b : Int) : 0 ≤ _p_shl w false a b ∧ _p_shl w false a b < ((2 ^ w : Nat) : Int) := by
+  unfold _p_shl; simp only [Bool.false_eq_true, ↓reduceIte]
+  exact ⟨Int.natCast_nonneg _, Int.ofNat_lt.mpr (BitVec.isLt _)⟩
+grind_pattern _p_shl_u_range => _p_shl w false a b
+
+theorem _p_shr_u_range (w : Nat) (a b : Int) : 0 ≤ _p_shr w false a b ∧ _p_shr w false a b < ((2 ^ w : Nat) : Int) := by
+  unfold _p_shr; simp only [Bool.false_eq_true, ↓reduceIte]
+  exact ⟨Int.natCast_nonneg _, Int.ofNat_lt.mpr (BitVec.isLt _)⟩
+grind_pattern _p_shr_u_range => _p_shr w false a b
+
+@[grind =, simp] theorem _p_bor_zero_left_u (w : Nat) (x : Int) (h0 : 0 ≤ x) (h1 : x < ((2 ^ w : Nat) : Int)) :
+    _p_bor w false 0 x = x := by
+  unfold _p_bor; simp only [Bool.false_eq_true, ↓reduceIte, _p_ofInt_zero, BitVec.zero_or]
+  exact _p_ofInt_eq_self_u h0 h1
+
+@[grind =, simp] theorem _p_bor_zero_right_u (w : Nat) (x : Int) (h0 : 0 ≤ x) (h1 : x < ((2 ^ w : Nat) : Int)) :
+    _p_bor w false x 0 = x := by
+  unfold _p_bor; simp only [Bool.false_eq_true, ↓reduceIte, _p_ofInt_zero, BitVec.or_zero]
+  exact _p_ofInt_eq_self_u h0 h1
+
+@[grind =, simp] theorem _p_bxor_zero_left_u (w : Nat) (x : Int) (h0 : 0 ≤ x) (h1 : x < ((2 ^ w : Nat) : Int)) :
+    _p_bxor w false 0 x = x := by
+  unfold _p_bxor; simp only [Bool.false_eq_true, ↓reduceIte, _p_ofInt_zero, BitVec.zero_xor]
+  exact _p_ofInt_eq_self_u h0 h1
+
+@[grind =, simp] theorem _p_bxor_zero_right_u (w : Nat) (x : Int) (h0 : 0 ≤ x) (h1 : x < ((2 ^ w : Nat) : Int)) :
+    _p_bxor w false x 0 = x := by
+  unfold _p_bxor; simp only [Bool.false_eq_true, ↓reduceIte, _p_ofInt_zero, BitVec.xor_zero]
+  exact _p_ofInt_eq_self_u h0 h1
+
+@[grind =, simp] theorem _p_band_self_u (w : Nat) (x : Int) (h0 : 0 ≤ x) (h1 : x < ((2 ^ w : Nat) : Int)) :
+    _p_band w false x x = x := by
+  unfold _p_band; simp only [Bool.false_eq_true, ↓reduceIte, BitVec.and_self]
+  exact _p_ofInt_eq_self_u h0 h1
+
+@[grind =, simp] theorem _p_bor_self_u (w : Nat) (x : Int) (h0 : 0 ≤ x) (h1 : x < ((2 ^ w : Nat) : Int)) :
+    _p_bor w false x x = x := by
+  unfold _p_bor; simp only [Bool.false_eq_true, ↓reduceIte, BitVec.or_self]
+  exact _p_ofInt_eq_self_u h0 h1
+
+@[grind =, simp] theorem _p_shl_zero_right_u (w : Nat) (x : Int) (h0 : 0 ≤ x) (h1 : x < ((2 ^ w : Nat) : Int)) :
+    _p_shl w false x 0 = x := by
+  unfold _p_shl; simp only [Bool.false_eq_true, ↓reduceIte, Int.toNat_zero, BitVec.shiftLeft_zero]
+  exact _p_ofInt_eq_self_u h0 h1
+
+@[grind =, simp] theorem _p_shr_zero_right_u (w : Nat) (x : Int) (h0 : 0 ≤ x) (h1 : x < ((2 ^ w : Nat) : Int)) :
+    _p_shr w false x 0 = x := by
+  unfold _p_shr; simp only [Bool.false_eq_true, ↓reduceIte, Int.toNat_zero, BitVec.ushiftRight_zero]
+  exact _p_ofInt_eq_self_u h0 h1
+
+@[grind =, simp] theorem _p_bor_zero_left_s (w : Nat) (x : Int) (hw : 0 < w)
+    (h0 : -((2 ^ (w - 1) : Nat) : Int) ≤ x) (h1 : x < ((2 ^ (w - 1) : Nat) : Int)) :
+    _p_bor w true 0 x = x := by
+  unfold _p_bor; simp only [↓reduceIte, _p_ofInt_zero, BitVec.zero_or]
+  exact _p_ofInt_eq_self_s hw h0 h1
+
+@[grind =, simp] theorem _p_bor_zero_right_s (w : Nat) (x : Int) (hw : 0 < w)
+    (h0 : -((2 ^ (w - 1) : Nat) : Int) ≤ x) (h1 : x < ((2 ^ (w - 1) : Nat) : Int)) :
+    _p_bor w true x 0 = x := by
+  unfold _p_bor; simp only [↓reduceIte, _p_ofInt_zero, BitVec.or_zero]
+  exact _p_ofInt_eq_self_s hw h0 h1
+
+@[grind =, simp] theorem _p_bxor_zero_left_s (w : Nat) (x : Int) (hw : 0 < w)
+    (h0 : -((2 ^ (w - 1) : Nat) : Int) ≤ x) (h1 : x < ((2 ^ (w - 1) : Nat) : Int)) :
+    _p_bxor w true 0 x = x := by
+  unfold _p_bxor; simp only [↓reduceIte, _p_ofInt_zero, BitVec.zero_xor]
+  exact _p_ofInt_eq_self_s hw h0 h1
+
+@[grind =, simp] theorem _p_bxor_zero_right_s (w : Nat) (x : Int) (hw : 0 < w)
+    (h0 : -((2 ^ (w - 1) : Nat) : Int) ≤ x) (h1 : x < ((2 ^ (w - 1) : Nat) : Int)) :
+    _p_bxor w true x 0 = x := by
+  unfold _p_bxor; simp only [↓reduceIte, _p_ofInt_zero, BitVec.xor_zero]
+  exact _p_ofInt_eq_self_s hw h0 h1
+
+@[grind =, simp] theorem _p_band_self_s (w : Nat) (x : Int) (hw : 0 < w)
+    (h0 : -((2 ^ (w - 1) : Nat) : Int) ≤ x) (h1 : x < ((2 ^ (w - 1) : Nat) : Int)) :
+    _p_band w true x x = x := by
+  unfold _p_band; simp only [↓reduceIte, BitVec.and_self]
+  exact _p_ofInt_eq_self_s hw h0 h1
+
+@[grind =, simp] theorem _p_bor_self_s (w : Nat) (x : Int) (hw : 0 < w)
+    (h0 : -((2 ^ (w - 1) : Nat) : Int) ≤ x) (h1 : x < ((2 ^ (w - 1) : Nat) : Int)) :
+    _p_bor w true x x = x := by
+  unfold _p_bor; simp only [↓reduceIte, BitVec.or_self]
+  exact _p_ofInt_eq_self_s hw h0 h1
+
+@[grind =, simp] theorem _p_shl_zero_right_s (w : Nat) (x : Int) (hw : 0 < w)
+    (h0 : -((2 ^ (w - 1) : Nat) : Int) ≤ x) (h1 : x < ((2 ^ (w - 1) : Nat) : Int)) :
+    _p_shl w true x 0 = x := by
+  unfold _p_shl; simp only [↓reduceIte, Int.toNat_zero, BitVec.shiftLeft_zero]
+  exact _p_ofInt_eq_self_s hw h0 h1
+
+@[grind =, simp] theorem _p_shr_zero_right_s (w : Nat) (x : Int) (hw : 0 < w)
+    (h0 : -((2 ^ (w - 1) : Nat) : Int) ≤ x) (h1 : x < ((2 ^ (w - 1) : Nat) : Int)) :
+    _p_shr w true x 0 = x := by
+  unfold _p_shr; simp only [↓reduceIte, Int.toNat_zero, BitVec.sshiftRight_zero]
+  exact _p_ofInt_eq_self_s hw h0 h1
+
+theorem _p_shl_one_ne_zero (w : Nat) (k : Int) (h0 : 0 ≤ k) (hk : k < (w : Int)) :
+    _p_shl w false 1 k ≠ 0 := by
+  unfold _p_shl
+  simp only [Bool.false_eq_true, ↓reduceIte]
+  intro h
+  have hbv : (BitVec.ofInt w 1 <<< k.toNat) = 0#w := (_p_bv_eq_zero_iff_toNat _).mp h
+  have hlt : k.toNat < w := by omega
+  have hbit := congrArg (fun v => v[k.toNat]'hlt) hbv
+  rw [BitVec.getElem_shiftLeft, BitVec.getElem_zero] at hbit
+  have h0w : 0 < w := by omega
+  have h1 : (BitVec.ofInt w 1)[0]'h0w = true := by
+    rw [BitVec.getElem_eq_testBit_toNat, BitVec.toNat_ofInt]
+    have h2 : (1 : Int) < ((2 ^ w : Nat) : Int) := Int.ofNat_lt.mpr (Nat.one_lt_two_pow (by omega))
+    rw [Int.emod_eq_of_lt (by omega) h2]
+    decide +kernel
+  simp only [Nat.lt_irrefl, decide_false, Bool.not_false, Bool.true_and, Nat.sub_self, h1] at hbit
+  cases hbit
+grind_pattern _p_shl_one_ne_zero => _p_shl w false 1 k
+
+theorem _p_band_one_shl_one (w : Nat) (k : Int) (h0 : 0 < k) (_hk : k < (w : Int)) :
+    _p_band w false 1 (_p_shl w false 1 k) = 0 := by
+  unfold _p_band _p_shl
+  simp only [Bool.false_eq_true, ↓reduceIte]
+  rw [_p_ofInt_toNat, _p_bv_eq_zero_iff_toNat]
+  apply BitVec.eq_of_getElem_eq
+  intro i hi
+  rw [BitVec.getElem_and, BitVec.getElem_shiftLeft, BitVec.getElem_zero]
+  cases i with
+  | zero =>
+    have : 0 < k.toNat := by omega
+    simp [this]
+  | succ j =>
+    have h1 : (BitVec.ofInt w 1)[j + 1]'hi = false := by
+      rw [BitVec.getElem_eq_testBit_toNat, BitVec.toNat_ofInt]
+      have h2 : (1 : Int) < ((2 ^ w : Nat) : Int) := Int.ofNat_lt.mpr (Nat.one_lt_two_pow (by omega))
+      rw [Int.emod_eq_of_lt (by omega) h2]
+      simp [Nat.testBit_succ]
+    simp only [h1, Bool.false_and]
+grind_pattern _p_band_one_shl_one => _p_band w false 1 (_p_shl w false 1 k)
+
+theorem _p_band_shl_one_one (w : Nat) (k : Int) (h0 : 0 < k) (hk : k < (w : Int)) :
+    _p_band w false (_p_shl w false 1 k) 1 = 0 := by
+  rw [_p_band_comm]; exact _p_band_one_shl_one w k h0 hk
+grind_pattern _p_band_shl_one_one => _p_band w false (_p_shl w false 1 k) 1
+
+theorem _p_band_shl_one_shl_one (w : Nat) (i j : Int)
+    (hi0 : 0 ≤ i) (_hi1 : i < (w : Int)) (hj0 : 0 ≤ j) (_hj1 : j < (w : Int)) (hne : i ≠ j) :
+    _p_band w false (_p_shl w false 1 i) (_p_shl w false 1 j) = 0 := by
+  unfold _p_band _p_shl
+  simp only [Bool.false_eq_true, ↓reduceIte]
+  rw [_p_ofInt_toNat, _p_ofInt_toNat, _p_bv_eq_zero_iff_toNat]
+  apply BitVec.eq_of_getElem_eq
+  intro b hb
+  rw [BitVec.getElem_and, BitVec.getElem_shiftLeft, BitVec.getElem_shiftLeft, BitVec.getElem_zero]
+  have hbit1 : ∀ (m : Nat) (hm : m < w), (BitVec.ofInt w 1)[m]'hm = decide (m = 0) := by
+    intro m hm
+    rw [BitVec.getElem_eq_testBit_toNat, BitVec.toNat_ofInt]
+    have h2 : (1 : Int) < ((2 ^ w : Nat) : Int) := Int.ofNat_lt.mpr (Nat.one_lt_two_pow (by omega))
+    rw [Int.emod_eq_of_lt (by omega) h2]
+    cases m with
+    | zero => decide +kernel
+    | succ k => simp [Nat.testBit_succ]
+  by_cases hbi : b < i.toNat
+  · simp [hbi]
+  · by_cases hbj : b < j.toNat
+    · simp [hbj]
+    · simp only [hbi, hbj, decide_false, Bool.not_false, Bool.true_and]
+      rw [hbit1 _ (by omega), hbit1 _ (by omega)]
+      have : b - i.toNat ≠ 0 ∨ b - j.toNat ≠ 0 := by omega
+      rcases this with h | h <;> simp [h]
+grind_pattern _p_band_shl_one_shl_one => _p_band w false (_p_shl w false 1 i) (_p_shl w false 1 j)
+
+theorem _p_band_bor_left_u (w : Nat) (a b c : Int) :
+    _p_band w false (_p_bor w false a b) c = _p_bor w false (_p_band w false a c) (_p_band w false b c) := by
+  unfold _p_band _p_bor
+  simp only [Bool.false_eq_true, ↓reduceIte]
+  rw [_p_ofInt_toNat, _p_ofInt_toNat, _p_ofInt_toNat, BitVec.and_or_distrib_right]
+grind_pattern _p_band_bor_left_u => _p_band w false (_p_bor w false a b) c
+
+theorem _p_band_bor_right_u (w : Nat) (a b c : Int) :
+    _p_band w false a (_p_bor w false b c) = _p_bor w false (_p_band w false a b) (_p_band w false a c) := by
+  rw [_p_band_comm, _p_band_bor_left_u, _p_band_comm w false b a, _p_band_comm w false c a]
+grind_pattern _p_band_bor_right_u => _p_band w false a (_p_bor w false b c)
+
+theorem _p_bor_eq_zero_iff_u (w : Nat) (a b : Int)
+    (ha0 : 0 ≤ a) (ha1 : a < ((2 ^ w : Nat) : Int))
+    (hb0 : 0 ≤ b) (hb1 : b < ((2 ^ w : Nat) : Int)) :
+    _p_bor w false a b = 0 ↔ a = 0 ∧ b = 0 := by
+  unfold _p_bor
+  simp only [Bool.false_eq_true, ↓reduceIte]
+  rw [_p_bv_eq_zero_iff_toNat, _p_bv_or_eq_zero]
+  constructor
+  · rintro ⟨ha, hb⟩
+    have ha' := _p_ofInt_eq_self_u ha0 ha1
+    have hb' := _p_ofInt_eq_self_u hb0 hb1
+    rw [ha] at ha'; rw [hb] at hb'
+    simp at ha' hb'
+    exact ⟨ha'.symm, hb'.symm⟩
+  · rintro ⟨rfl, rfl⟩
+    simp
+grind_pattern _p_bor_eq_zero_iff_u => _p_bor w false a b
+
+theorem _p_bxor_invol_u (w : Nat) (a b : Int) (ha0 : 0 ≤ a) (ha1 : a < ((2 ^ w : Nat) : Int)) :
+    _p_bxor w false (_p_bxor w false a b) b = a := by
+  unfold _p_bxor
+  simp only [Bool.false_eq_true, ↓reduceIte]
+  rw [_p_ofInt_toNat, BitVec.xor_assoc, BitVec.xor_self, BitVec.xor_zero]
+  exact _p_ofInt_eq_self_u ha0 ha1
+grind_pattern _p_bxor_invol_u => _p_bxor w false (_p_bxor w false a b) b
+
+theorem _p_bxor_invol_s (w : Nat) (a b : Int) (hw : 0 < w)
+    (ha0 : -((2 ^ (w - 1) : Nat) : Int) ≤ a) (ha1 : a < ((2 ^ (w - 1) : Nat) : Int)) :
+    _p_bxor w true (_p_bxor w true a b) b = a := by
+  unfold _p_bxor
+  simp only [↓reduceIte]
+  rw [BitVec.ofInt_toInt, BitVec.xor_assoc, BitVec.xor_self, BitVec.xor_zero]
+  exact _p_ofInt_eq_self_s hw ha0 ha1
+grind_pattern _p_bxor_invol_s => _p_bxor w true (_p_bxor w true a b) b";
+
+fn uses_bit_prelude(s: &str) -> bool {
+    s.contains("_p_band")
+        || s.contains("_p_bor")
+        || s.contains("_p_bxor")
+        || s.contains("_p_shl")
+        || s.contains("_p_shr")
 }
 
 const FORBIDDEN_SCRIPT_KEYWORDS: &[&str] = &[
@@ -827,6 +1166,22 @@ fn print_op(node: &ExprNode, args: &[String]) -> String {
             let fn_op = if *op == Op::Div { "tdiv" } else { "tmod" };
             format!("(Int.{fn_op} {a} {b})")
         }
+        Op::BitAnd | Op::BitOr | Op::BitXor | Op::BitShl | Op::BitShr => {
+            let fn_name = match op {
+                Op::BitAnd => "_p_band",
+                Op::BitOr => "_p_bor",
+                Op::BitXor => "_p_bxor",
+                Op::BitShl => "_p_shl",
+                Op::BitShr => "_p_shr",
+                _ => unreachable!(),
+            };
+            let w_str = match raw_args[0].as_lit() {
+                Some(Scalar::Int(n)) => n.to_string(),
+                _ => format!("({a}.toNat)"),
+            };
+            let d = args.get(3).map(String::as_str).unwrap_or("");
+            format!("({fn_name} {w_str} {b} {c} {d})")
+        }
     }
 }
 
@@ -1155,6 +1510,7 @@ fn consecutive(binder: &Binder) -> Option<(BigInt, BigInt)> {
     Some((ints.first()?.clone(), ints.last()?.clone()))
 }
 
+#[allow(clippy::type_complexity)]
 fn collect_non_linear(root: &Expr) -> (Vec<(Expr, Expr)>, Vec<(Expr, Expr)>, Vec<Expr>) {
     let mut visited = HashSet::new();
     let mut divs = Vec::new();
@@ -1768,6 +2124,33 @@ fn toolchain_dir_name() -> Option<String> {
     Some(format!("lean-{LEAN_VERSION}-{suffix}"))
 }
 
+/// Candidate cache directories where Pudding may have installed a Lean toolchain.
+fn candidate_cache_directories() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut push_unique = |p: PathBuf| {
+        if !dirs.contains(&p) {
+            dirs.push(p);
+        }
+    };
+    push_unique(cache_directory());
+    if let Ok(xdg) = env::var("XDG_CACHE_HOME")
+        && !xdg.is_empty()
+    {
+        push_unique(PathBuf::from(xdg).join("pudding"));
+    }
+    if let Ok(home) = env::var("HOME").or_else(|_| env::var("USERPROFILE"))
+        && !home.is_empty()
+    {
+        let home_pb = PathBuf::from(home);
+        push_unique(home_pb.join(".cache").join("pudding"));
+        #[cfg(target_os = "macos")]
+        {
+            push_unique(home_pb.join("Library").join("Caches").join("pudding"));
+        }
+    }
+    dirs
+}
+
 /// Discovers the Lean 4 binary using Pudding's standard search order.
 pub fn find_lean(cwd: Option<&Path>) -> Option<PathBuf> {
     if let Ok(p) = env::var("PUDDING_LEAN")
@@ -1781,15 +2164,18 @@ pub fn find_lean(cwd: Option<&Path>) -> Option<PathBuf> {
 
     let bin_name = if cfg!(windows) { "lean.exe" } else { "lean" };
 
-    // 1. Check cache directory (`~/Library/Caches/pudding/lean-4.36.0-.../bin/lean`)
+    // 1. Check Pudding cache directories (`PUDDING_CACHE_DIR`, `~/Library/Caches/pudding`, `~/.cache/pudding`)
     if let Some(tc) = toolchain_dir_name() {
-        let cached = cache_directory().join(&tc).join("bin").join(bin_name);
-        if cached.is_file() {
-            return Some(cached);
+        for cache_dir in candidate_cache_directories() {
+            let cached = cache_dir.join(&tc).join("bin").join(bin_name);
+            if cached.is_file() {
+                return Some(cached);
+            }
         }
     }
 
-    // 2. Walk ancestors from `cwd` (and current_dir) looking for `.toolchain/` or `node_modules/@bytewaveco/pudding-lean-*`
+    // 2. Walk ancestors from `cwd`, `current_dir`, and the running executable's directory
+    // looking for `.toolchain/` or `node_modules/@bytewaveco/pudding-lean-*`.
     let mut roots: Vec<PathBuf> = Vec::new();
     if let Some(c) = cwd {
         roots.push(c.to_path_buf());
@@ -1797,21 +2183,31 @@ pub fn find_lean(cwd: Option<&Path>) -> Option<PathBuf> {
     if let Ok(cur) = env::current_dir() {
         roots.push(cur);
     }
+    if let Ok(exe) = env::current_exe()
+        && let Some(exe_dir) = exe.parent()
+    {
+        roots.push(exe_dir.to_path_buf());
+    }
 
     let mut search_dirs: Vec<PathBuf> = Vec::new();
+    let mut seen_dirs: HashSet<PathBuf> = HashSet::new();
     for root in roots {
         let mut dir = Some(root.as_path());
         while let Some(d) = dir {
-            search_dirs.push(d.to_path_buf());
+            if seen_dirs.insert(d.to_path_buf()) {
+                search_dirs.push(d.to_path_buf());
+            }
             // If this is a git worktree, also look in the main repository root!
             let git_file = d.join(".git");
             if git_file.is_file()
                 && let Ok(text) = fs::read_to_string(&git_file)
                 && let Some(gitdir) = text.trim().strip_prefix("gitdir:")
             {
-                let gitdir_path = PathBuf::from(gitdir.trim());
+                let raw = PathBuf::from(gitdir.trim());
+                let gitdir_path = if raw.is_absolute() { raw } else { d.join(raw) };
                 if let Some(main_git) = gitdir_path.parent().and_then(|p| p.parent())
                     && let Some(main_repo) = main_git.parent()
+                    && seen_dirs.insert(main_repo.to_path_buf())
                 {
                     search_dirs.push(main_repo.to_path_buf());
                 }
@@ -1843,11 +2239,30 @@ pub fn find_lean(cwd: Option<&Path>) -> Option<PathBuf> {
         }
     }
 
-    // 3. Check elan
-    if let Ok(home) = env::var("HOME") {
-        let elan_bin = PathBuf::from(home).join(".elan").join("bin").join(bin_name);
+    // 3. Check elan (`ELAN_HOME` or `~/.elan`)
+    let mut elan_homes: Vec<PathBuf> = Vec::new();
+    if let Ok(eh) = env::var("ELAN_HOME")
+        && !eh.is_empty()
+    {
+        elan_homes.push(PathBuf::from(eh));
+    }
+    if let Ok(home) = env::var("HOME").or_else(|_| env::var("USERPROFILE"))
+        && !home.is_empty()
+    {
+        elan_homes.push(PathBuf::from(home).join(".elan"));
+    }
+    for elan_home in elan_homes {
+        let elan_bin = elan_home.join("bin").join(bin_name);
         if elan_bin.is_file() {
             return Some(elan_bin);
+        }
+        let tc_bin = elan_home
+            .join("toolchains")
+            .join(format!("leanprover--lean4---v{LEAN_VERSION}"))
+            .join("bin")
+            .join(bin_name);
+        if tc_bin.is_file() {
+            return Some(tc_bin);
         }
     }
 
@@ -1862,6 +2277,25 @@ pub fn find_lean(cwd: Option<&Path>) -> Option<PathBuf> {
     }
 
     None
+}
+
+/// Formats an actionable error message when Lean 4 cannot be located.
+pub fn missing_lean_message() -> String {
+    let mut msg = String::from(
+        "could not find Lean 4; run `cargo pudding install-lean` (or `npx pudding install-lean`), install via elan, or set PUDDING_LEAN=/path/to/lean",
+    );
+    if let Ok(p) = env::var("PUDDING_LEAN")
+        && !p.is_empty()
+        && !Path::new(&p).is_file()
+    {
+        msg.push_str(&format!(" (note: PUDDING_LEAN is set to `{p}`, which does not exist)"));
+    }
+    let cache_hint = cache_directory();
+    msg.push_str(&format!(
+        " [checked cache dir {}, ~/.cache/pudding, .toolchain/, elan, and PATH]",
+        cache_hint.display()
+    ));
+    msg
 }
 
 pub fn lean_version(lean: &Path) -> Result<String, String> {
@@ -2207,6 +2641,15 @@ fn run_chunk(
         }
     }
 
+    if statements.iter().any(|s| uses_bit_prelude(s)) || defs.is_some_and(uses_bit_prelude) {
+        lines.push(String::new());
+        lines.extend(KERNEL_BIT_DEFS.lines().map(String::from));
+        if !kernel_only {
+            lines.push(String::new());
+            lines.extend(BIT_PRELUDE_EXTRA.lines().map(String::from));
+        }
+    }
+
     let defs_start = if let Some(d) = defs {
         let start = lines.len() + 1;
         lines.push(String::new());
@@ -2535,6 +2978,8 @@ pub fn render(
     let needs_strings = statements.iter().any(|s| uses_string_prelude(s))
         || uses_string_prelude(&all_defs);
     let needs_lists = !all_defs.is_empty() || statements.iter().any(|s| uses_list_prelude(s));
+    let needs_bits =
+        statements.iter().any(|s| uses_bit_prelude(s)) || uses_bit_prelude(&all_defs);
 
     let effective_header = if header == fast_header() {
         if all_finite {
@@ -2563,6 +3008,14 @@ pub fn render(
         if !all_finite {
             out.push(String::new());
             out.push(LIST_PRELUDE_EXTRA.to_string());
+        }
+    }
+    if needs_bits {
+        out.push(String::new());
+        out.push(KERNEL_BIT_DEFS.to_string());
+        if !all_finite {
+            out.push(String::new());
+            out.push(BIT_PRELUDE_EXTRA.to_string());
         }
     }
     if !all_defs.is_empty() {
