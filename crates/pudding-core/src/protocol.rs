@@ -122,10 +122,8 @@ pub fn prove_batch(req: &ProveBatchRequest) -> Result<ProveBatchResponse, String
     let lean_bin = if let Some(p) = &req.lean_path {
         PathBuf::from(p)
     } else {
-        lean::find_lean(req.cwd.as_deref().map(Path::new)).ok_or_else(|| {
-            "could not find Lean 4; install Lean (`npx pudding install-lean`) or set PUDDING_LEAN"
-                .to_string()
-        })?
+        lean::find_lean(req.cwd.as_deref().map(Path::new))
+            .ok_or_else(lean::missing_lean_message)?
     };
     let lean_ver = lean::lean_version(&lean_bin)?;
     let mut cache = if req.use_cache {
@@ -176,7 +174,7 @@ pub fn prove_batch(req: &ProveBatchRequest) -> Result<ProveBatchResponse, String
 fn prove_single_law(
     lean_bin: &Path,
     lean_ver: &str,
-    mut cache: Option<&mut ProofCache>,
+    cache: Option<&mut ProofCache>,
     law: &ProveLawRequest,
 ) -> Result<ProveLawResponse, String> {
     if let Some(script) = &law.proof
@@ -319,24 +317,22 @@ fn prove_single_law(
         let (mut res, _) = lean::prove(lean_bin, &fast_hdr, &stmts, authored, defs.as_deref())?;
         if authored {
             for (pos, out) in res.iter_mut().enumerate() {
-                if !out.ok {
-                    if let Ok((full_res, _)) = lean::prove(
+                if !out.ok
+                    && let Ok((full_res, _)) = lean::prove(
                         lean_bin,
                         lean::FULL_HEADER,
                         std::slice::from_ref(&stmts[pos]),
                         true,
                         defs.as_deref(),
-                    ) {
-                        if let Some(first) = full_res.into_iter().next() {
-                            if first.ok {
-                                *out = first;
-                            }
-                        }
-                    }
+                    )
+                    && let Some(first) = full_res.into_iter().next()
+                    && first.ok
+                {
+                    *out = first;
                 }
             }
         }
-        for (&idx, out) in indices.iter().zip(res.into_iter()) {
+        for (&idx, out) in indices.iter().zip(res) {
             if out.ok {
                 newly_proved.push(pending[idx].cache_key.clone());
             }
@@ -379,7 +375,7 @@ fn prove_single_law(
         }
     }
 
-    if let Some(c) = cache.as_deref_mut() {
+    if let Some(c) = cache {
         c.save_added(&newly_proved);
     }
 

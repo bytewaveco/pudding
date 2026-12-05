@@ -174,6 +174,11 @@ pub enum Op {
     Div,
     Mod,
     Fdiv,
+    BitAnd,
+    BitOr,
+    BitXor,
+    BitShl,
+    BitShr,
     Concat,
     Str,
     /// JavaScript UTF-16 code unit length (`String.prototype.length`).
@@ -739,6 +744,150 @@ pub fn mod_op(a: Expr, b: Expr) -> Expr {
     make_op(Op::Mod, Ty::Int, vec![a, b])
 }
 
+fn to_unsigned_bits(v: &BigInt, w: u32) -> BigInt {
+    if w == 0 {
+        return BigInt::zero();
+    }
+    let modulus = BigInt::from(1u8) << w;
+    let rem = v % &modulus;
+    if rem.is_negative() {
+        rem + modulus
+    } else {
+        rem
+    }
+}
+
+fn from_unsigned_bits(u: BigInt, w: u32, signed: bool) -> BigInt {
+    if !signed || w == 0 {
+        return u;
+    }
+    let half = BigInt::from(1u8) << (w - 1);
+    if u >= half {
+        let modulus = BigInt::from(1u8) << w;
+        u - modulus
+    } else {
+        u
+    }
+}
+
+pub fn eval_bit_and(w: u32, signed: bool, a: &BigInt, b: &BigInt) -> BigInt {
+    from_unsigned_bits(to_unsigned_bits(a, w) & to_unsigned_bits(b, w), w, signed)
+}
+
+pub fn eval_bit_or(w: u32, signed: bool, a: &BigInt, b: &BigInt) -> BigInt {
+    from_unsigned_bits(to_unsigned_bits(a, w) | to_unsigned_bits(b, w), w, signed)
+}
+
+pub fn eval_bit_xor(w: u32, signed: bool, a: &BigInt, b: &BigInt) -> BigInt {
+    from_unsigned_bits(to_unsigned_bits(a, w) ^ to_unsigned_bits(b, w), w, signed)
+}
+
+pub fn eval_bit_shl(w: u32, signed: bool, a: &BigInt, b: &BigInt) -> BigInt {
+    let shift = if b.is_negative() {
+        0
+    } else {
+        b.to_u32().unwrap_or(w)
+    };
+    if shift >= w {
+        return BigInt::zero();
+    }
+    let ua = to_unsigned_bits(a, w);
+    let shifted = to_unsigned_bits(&(ua << shift), w);
+    from_unsigned_bits(shifted, w, signed)
+}
+
+pub fn eval_bit_shr(w: u32, signed: bool, a: &BigInt, b: &BigInt) -> BigInt {
+    let shift = if b.is_negative() {
+        0
+    } else {
+        b.to_u32().unwrap_or(w)
+    };
+    if !signed {
+        if shift >= w {
+            return BigInt::zero();
+        }
+        to_unsigned_bits(a, w) >> shift
+    } else {
+        let sa = from_unsigned_bits(to_unsigned_bits(a, w), w, true);
+        if shift >= w {
+            return if sa.is_negative() {
+                BigInt::from(-1)
+            } else {
+                BigInt::zero()
+            };
+        }
+        let divisor = BigInt::from(1u8) << shift;
+        floor_divide(&sa, &divisor)
+    }
+}
+
+pub fn bit_and(bits: u8, signed: bool, a: Expr, b: Expr) -> Expr {
+    if let (Some(Scalar::Int(va)), Some(Scalar::Int(vb))) = (a.as_lit(), b.as_lit()) {
+        return lit_int(eval_bit_and(bits as u32, signed, va, vb));
+    }
+    if is_int(&a, 0) || is_int(&b, 0) {
+        return lit_int(0);
+    }
+    make_op(
+        Op::BitAnd,
+        Ty::Int,
+        vec![lit_int(bits), lit_bool(signed), a, b],
+    )
+}
+
+pub fn bit_or(bits: u8, signed: bool, a: Expr, b: Expr) -> Expr {
+    if let (Some(Scalar::Int(va)), Some(Scalar::Int(vb))) = (a.as_lit(), b.as_lit()) {
+        return lit_int(eval_bit_or(bits as u32, signed, va, vb));
+    }
+    make_op(
+        Op::BitOr,
+        Ty::Int,
+        vec![lit_int(bits), lit_bool(signed), a, b],
+    )
+}
+
+pub fn bit_xor(bits: u8, signed: bool, a: Expr, b: Expr) -> Expr {
+    if let (Some(Scalar::Int(va)), Some(Scalar::Int(vb))) = (a.as_lit(), b.as_lit()) {
+        return lit_int(eval_bit_xor(bits as u32, signed, va, vb));
+    }
+    if same(&a, &b) {
+        return lit_int(0);
+    }
+    make_op(
+        Op::BitXor,
+        Ty::Int,
+        vec![lit_int(bits), lit_bool(signed), a, b],
+    )
+}
+
+pub fn bit_shl(bits: u8, signed: bool, a: Expr, b: Expr) -> Expr {
+    if let (Some(Scalar::Int(va)), Some(Scalar::Int(vb))) = (a.as_lit(), b.as_lit()) {
+        return lit_int(eval_bit_shl(bits as u32, signed, va, vb));
+    }
+    if is_int(&a, 0) {
+        return lit_int(0);
+    }
+    make_op(
+        Op::BitShl,
+        Ty::Int,
+        vec![lit_int(bits), lit_bool(signed), a, b],
+    )
+}
+
+pub fn bit_shr(bits: u8, signed: bool, a: Expr, b: Expr) -> Expr {
+    if let (Some(Scalar::Int(va)), Some(Scalar::Int(vb))) = (a.as_lit(), b.as_lit()) {
+        return lit_int(eval_bit_shr(bits as u32, signed, va, vb));
+    }
+    if is_int(&a, 0) {
+        return lit_int(0);
+    }
+    make_op(
+        Op::BitShr,
+        Ty::Int,
+        vec![lit_int(bits), lit_bool(signed), a, b],
+    )
+}
+
 fn concat_parts(e: &Expr) -> Vec<Expr> {
     let mut parts = Vec::new();
     let mut stack = vec![e.clone()];
@@ -1157,6 +1306,25 @@ fn rebuild(node: &ExprNode, args: Vec<Expr>) -> Expr {
         Op::Div => div(args[0].clone(), args[1].clone()),
         Op::Mod => mod_op(args[0].clone(), args[1].clone()),
         Op::Fdiv => fdiv(args[0].clone(), args[1].clone()),
+        Op::BitAnd | Op::BitOr | Op::BitXor | Op::BitShl | Op::BitShr => {
+            let bits = args[0]
+                .as_lit()
+                .and_then(Scalar::as_int)
+                .and_then(ToPrimitive::to_u8)
+                .unwrap_or(64);
+            let signed = args[1]
+                .as_lit()
+                .and_then(Scalar::as_bool)
+                .unwrap_or(false);
+            match op {
+                Op::BitAnd => bit_and(bits, signed, args[2].clone(), args[3].clone()),
+                Op::BitOr => bit_or(bits, signed, args[2].clone(), args[3].clone()),
+                Op::BitXor => bit_xor(bits, signed, args[2].clone(), args[3].clone()),
+                Op::BitShl => bit_shl(bits, signed, args[2].clone(), args[3].clone()),
+                Op::BitShr => bit_shr(bits, signed, args[2].clone(), args[3].clone()),
+                _ => unreachable!(),
+            }
+        }
         Op::Concat => concat(args[0].clone(), args[1].clone()),
         Op::Str => to_str(args[0].clone()),
         Op::Strlen => str_len(args[0].clone()),
@@ -1714,6 +1882,30 @@ fn eval_depth(
                 }
                 Scalar::Int(floor_divide(a, b))
             }
+            Op::BitAnd | Op::BitOr | Op::BitXor | Op::BitShl | Op::BitShr => {
+                let w = vals[0]
+                    .as_int()
+                    .and_then(ToPrimitive::to_u32)
+                    .ok_or_else(|| EvalError::TypeMismatch("bit op width".into()))?;
+                let signed = vals[1]
+                    .as_bool()
+                    .ok_or_else(|| EvalError::TypeMismatch("bit op signed".into()))?;
+                let a = vals[2]
+                    .as_int()
+                    .ok_or_else(|| EvalError::TypeMismatch("bit op lhs".into()))?;
+                let b = vals[3]
+                    .as_int()
+                    .ok_or_else(|| EvalError::TypeMismatch("bit op rhs".into()))?;
+                let v = match op {
+                    Op::BitAnd => eval_bit_and(w, signed, a, b),
+                    Op::BitOr => eval_bit_or(w, signed, a, b),
+                    Op::BitXor => eval_bit_xor(w, signed, a, b),
+                    Op::BitShl => eval_bit_shl(w, signed, a, b),
+                    Op::BitShr => eval_bit_shr(w, signed, a, b),
+                    _ => unreachable!(),
+                };
+                Scalar::Int(v)
+            }
             Op::Concat => Scalar::Str(format!(
                 "{}{}",
                 vals[0]
@@ -1829,7 +2021,7 @@ fn eval_depth(
                     .and_then(|d| d.get(name))
                     .ok_or_else(|| EvalError::UnknownFunction(name.clone()))?;
                 let mut child = HashMap::new();
-                for (p, v) in def.params.iter().zip(vals.into_iter()) {
+                for (p, v) in def.params.iter().zip(vals) {
                     child.insert(p.name.clone(), v);
                 }
                 eval_depth(&def.body, &child, defs, depth + 1)?

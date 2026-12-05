@@ -507,3 +507,528 @@ fn false_fold_unwrapped_acc(xs: Vec<i64>) {
     let fold_acc = find("FALSE: fold does not inherit narrowed bounds from accumulator init");
     assert_eq!(fold_acc["status"], "failed", "fold_acc law: {fold_acc}");
 }
+
+#[test]
+fn proves_bitwise_ops_and_catches_shift_overflow() {
+    if pudding_core::lean::find_lean(Some(&workspace_root())).is_none() {
+        eprintln!("skipping bitwise test: Lean not installed");
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let src_dir = dir.path().join("src");
+    fs::create_dir_all(&src_dir).unwrap();
+
+    fs::write(
+        src_dir.join("lib.rs"),
+        r#"
+pub const WINDOW_BITS: u16 = 64;
+
+#[derive(Debug, Clone, Default)]
+pub struct MiniWindow {
+    highest: u32,
+    seen: u64,
+}
+
+impl MiniWindow {
+    pub fn new() -> Self {
+        Self { highest: 0, seen: 0 }
+    }
+
+    pub fn is_seen(&self, seq: u32) -> bool {
+        if seq == 0 || seq > self.highest {
+            return false;
+        }
+        let behind = self.highest - seq;
+        if behind >= u32::from(WINDOW_BITS) {
+            return true;
+        }
+        (self.seen & (1u64 << behind)) != 0
+    }
+
+    pub fn record(&mut self, seq: u32) {
+        if seq == 0 {
+            return;
+        }
+        if seq > self.highest {
+            let advance = seq - self.highest;
+            if advance >= u32::from(WINDOW_BITS) {
+                self.seen = 0;
+            } else {
+                self.seen <<= advance;
+            }
+            self.seen |= 1;
+            self.highest = seq;
+            return;
+        }
+        let behind = self.highest - seq;
+        if behind < u32::from(WINDOW_BITS) {
+            self.seen |= 1u64 << behind;
+        }
+    }
+}
+
+#[pudding::law(name = "PROVED: sliding bitmap preserves history across in-window slide")]
+fn proved_sliding_bitmap(first: u32, step: u32) {
+    if first == 0 || step == 0 || step >= 64 {
+        return;
+    }
+    if let Some(second) = first.checked_add(step) {
+        let mut w = MiniWindow::new();
+        w.record(first);
+        w.record(second);
+        assert!(w.is_seen(first));
+        assert!(w.is_seen(second));
+    }
+}
+
+#[pudding::law(name = "PROVED: xor involution and bitwise identities")]
+fn proved_xor_and_identities(a: u64, b: u64, s: i8) {
+    assert_eq!((a ^ b) ^ b, a);
+    assert_eq!(a & 0, 0);
+    assert_eq!(a | 0, a);
+    assert_eq!(a ^ a, 0);
+    assert_eq!((s ^ s), 0);
+    assert_eq!(!(!s), s);
+    assert_eq!(!(!a), a);
+}
+
+#[pudding::law(name = "PROVED: fixed-width shifts signed vs unsigned semantics")]
+fn proved_fixed_width_shifts() {
+    assert_eq!(200u8 << 1u32, 144u8);
+    assert_eq!(1i8 << 7u32, -128i8);
+    assert_eq!((-5i8) >> 1u32, -3i8);
+    assert_eq!((-128i8) >> 7u32, -1i8);
+    assert_eq!(255u8 >> 1u32, 127u8);
+    let mut x: u8 = 0b1010;
+    x &= 0b1100;
+    x |= 0b0001;
+    x ^= 0b0001;
+    x >>= 1u32;
+    assert_eq!(x, 0b0100);
+}
+
+#[pudding::law(name = "PROVED: bool bitwise operators")]
+fn proved_bool_bitwise(a: bool, b: bool) {
+    assert_eq!(a ^ b, a != b);
+    let mut c = a;
+    c &= b;
+    assert_eq!(c, a && b);
+    let mut d = a;
+    d |= b;
+    assert_eq!(d, a || b);
+    let mut e = a;
+    e ^= b;
+    assert_eq!(e, a != b);
+}
+
+#[pudding::law(name = "OVERFLOW: shift count equal to bit width panics")]
+fn overflow_shift_at_width(k: u32) {
+    if k <= 64 {
+        let v = 1u64 << k;
+        assert!(v >= 0);
+    }
+}
+
+#[pudding::law(name = "OVERFLOW: negative signed shift count panics")]
+fn overflow_negative_shift(k: i32) {
+    if k >= -1 && k < 64 {
+        let v = 1u64 << k;
+        assert!(v >= 0);
+    }
+}
+
+#[pudding::law(name = "FALSE: arithmetic right shift of negative i8 is negative")]
+fn false_signed_shr_nonneg(x: i8) {
+    assert!((x >> 1u32) >= 0);
+}
+"#,
+    )
+    .unwrap();
+
+    let out = Command::new(bin())
+        .arg("--no-cross-check")
+        .arg("--no-cache")
+        .arg("--reporter")
+        .arg("json")
+        .arg(dir.path())
+        .output()
+        .expect("run cargo-pudding on bitwise fixtures");
+
+    assert!(!out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let report: serde_json::Value = serde_json::from_str(&stdout).expect("valid JSON");
+    let laws = report["laws"].as_array().unwrap();
+
+    let find = |prefix: &str| {
+        laws.iter()
+            .find(|l| l["name"].as_str().unwrap().starts_with(prefix))
+            .unwrap_or_else(|| panic!("missing law {prefix} in {stdout}"))
+    };
+
+    for name in [
+        "PROVED: sliding bitmap",
+        "PROVED: xor involution",
+        "PROVED: fixed-width shifts",
+        "PROVED: bool bitwise",
+    ] {
+        let l = find(name);
+        assert_eq!(l["status"], "proved", "expected proved for {name}: {l}");
+    }
+
+    let ov_w = find("OVERFLOW: shift count equal to bit width");
+    assert_eq!(ov_w["status"], "failed", "ov_w: {ov_w}");
+    assert_eq!(ov_w["findings"][0]["kind"], "inexact", "ov_w: {ov_w}");
+    assert_eq!(ov_w["findings"][0]["inputs"]["k"], "64", "ov_w: {ov_w}");
+
+    let ov_neg = find("OVERFLOW: negative signed shift count");
+    assert_eq!(ov_neg["status"], "failed", "ov_neg: {ov_neg}");
+    assert_eq!(ov_neg["findings"][0]["kind"], "inexact", "ov_neg: {ov_neg}");
+    assert_eq!(ov_neg["findings"][0]["inputs"]["k"], "-1", "ov_neg: {ov_neg}");
+
+    let false_shr = find("FALSE: arithmetic right shift");
+    assert_eq!(false_shr["status"], "failed", "false_shr: {false_shr}");
+    assert_eq!(false_shr["findings"][0]["kind"], "counterexample", "false_shr: {false_shr}");
+}
+
+#[test]
+fn proves_pub_use_reexports_and_self_impls() {
+    if pudding_core::lean::find_lean(Some(&workspace_root())).is_none() {
+        eprintln!("skipping reexport/Self test: Lean not installed");
+        return;
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let pudding_path = workspace_root().join("crates/pudding");
+    fs::create_dir_all(tmp.path().join("src")).unwrap();
+    fs::create_dir_all(tmp.path().join("tests")).unwrap();
+    fs::write(
+        tmp.path().join("Cargo.toml"),
+        format!(
+            "[package]\nname = \"reexport-demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dev-dependencies]\npudding = {{ path = \"{}\" }}\n",
+            pudding_path.display()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        tmp.path().join("src/inner.rs"),
+        r#"
+pub mod consts {
+    pub const MAX_VAL: u16 = 100;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Empty,
+    Single(u32),
+    Pair { a: u32, b: u32 },
+}
+
+impl Kind {
+    pub fn empty() -> Self {
+        Self::Empty
+    }
+
+    pub fn pair(a: u32, b: u32) -> Self {
+        Self::Pair { a, b }
+    }
+
+    pub fn sum(&self) -> u64 {
+        match *self {
+            Self::Empty => 0,
+            Self::Single(x) => u64::from(x),
+            Self::Pair { a, b } => u64::from(a) + u64::from(b),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Counter {
+    pub value: u32,
+}
+
+impl Counter {
+    pub fn new() -> Self {
+        Self { value: 0 }
+    }
+
+    pub fn with_value(v: u32) -> Self {
+        let base: Self = Self::new();
+        Self { value: base.value.saturating_add(v) }
+    }
+
+    pub fn same_as(&self, other: &Self) -> bool {
+        self.value == other.value
+    }
+}
+
+impl From<u16> for Counter {
+    fn from(v: u16) -> Self {
+        Self { value: u32::from(v) }
+    }
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        tmp.path().join("src/mid.rs"),
+        r#"
+pub use crate::inner::{Counter, Kind as PublicKind};
+"#,
+    )
+    .unwrap();
+    fs::write(
+        tmp.path().join("src/lib.rs"),
+        r#"
+mod inner;
+mod mid;
+
+pub use inner::consts::*;
+pub use mid::{Counter, PublicKind};
+"#,
+    )
+    .unwrap();
+    fs::write(
+        tmp.path().join("tests/reexport_laws.rs"),
+        r#"
+use pudding::law;
+use reexport_demo::{Counter, PublicKind, MAX_VAL};
+
+#[law(name = "chained pub use + Self constructor + From<u16>")]
+fn reexported_counter_and_self(v: u16) {
+    let c1 = Counter::with_value(u32::from(v));
+    let c2 = Counter::from(v);
+    assert!(c1.same_as(&c2));
+    assert_eq!(u32::from(MAX_VAL), 100);
+}
+
+#[law(name = "renamed pub use enum + Self variants")]
+fn reexported_enum_and_self(a: u32, b: u32) {
+    assert_eq!(PublicKind::empty().sum(), 0);
+    let p = PublicKind::pair(a, b);
+    assert_eq!(p.sum(), u64::from(a) + u64::from(b));
+}
+"#,
+    )
+    .unwrap();
+
+    let out = Command::new(bin())
+        .arg("--reporter")
+        .arg("json")
+        .arg("--no-cache")
+        .arg("--strict")
+        .arg(tmp.path())
+        .output()
+        .expect("run cargo-pudding on reexport demo");
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "reexport/Self proof failed:\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+    );
+    let report: serde_json::Value = serde_json::from_str(&stdout).expect("valid JSON");
+    assert_eq!(report["proved"].as_u64(), Some(2), "report: {stdout}");
+    assert_eq!(report["failed"].as_u64(), Some(0), "report: {stdout}");
+}
+
+#[test]
+fn proves_conversions_int_methods_control_flow_local_use_and_non_scalar_vec() {
+    if pudding_core::lean::find_lean(Some(&workspace_root())).is_none() {
+        eprintln!("skipping ergonomics test: Lean not installed");
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let src_dir = dir.path().join("src");
+    fs::create_dir_all(&src_dir).unwrap();
+
+    fs::write(
+        src_dir.join("lib.rs"),
+        r#"
+pub mod policy {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Alg {
+        Aes { bits: u16 },
+        Sha384,
+        X25519,
+        MlKem,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Suite {
+        pub id: u8,
+        pub algs: Vec<Alg>,
+    }
+
+    pub fn classic() -> Suite {
+        Suite {
+            id: 1,
+            algs: vec![Alg::Aes { bits: 256 }, Alg::Sha384, Alg::X25519],
+        }
+    }
+
+    pub fn hybrid() -> Suite {
+        let mut s = classic();
+        s.algs.push(Alg::MlKem);
+        s
+    }
+
+    pub fn suite_for(is_hybrid: bool) -> Suite {
+        use crate::policy::Alg;
+        let _marker = Alg::Sha384;
+        if is_hybrid { hybrid() } else { classic() }
+    }
+
+    pub fn match_single_suite(suites: &[Suite], want_hybrid: bool) -> Option<u8> {
+        let expected = suite_for(want_hybrid);
+        match suites {
+            [s] if s.algs.len() == expected.algs.len()
+                && expected.algs.iter().all(|a| s.algs.contains(a)) =>
+            {
+                Some(s.id)
+            }
+            _ => None,
+        }
+    }
+}
+
+pub fn pick_nonzero(a: u32, b: u32) -> Option<u32> {
+    let p = if a == 0 {
+        b
+    } else if b == 0 {
+        a
+    } else {
+        return None;
+    };
+    Some(p)
+}
+
+pub fn double_some(opt: Option<u32>) -> u64 {
+    let Some(v) = opt else {
+        return 0;
+    };
+    u64::from(v) * 2
+}
+
+pub fn match_diverging(opt: Option<u32>) -> u64 {
+    let v = match opt {
+        Some(x) => x,
+        None => return 42,
+    };
+    let widened: u64 = v.into();
+    widened + 1
+}
+
+#[pudding::law(name = "PROVED: saturating, checked, wrapping integer methods")]
+fn proved_int_methods(a: u16, b: u16, flag: bool) {
+    assert!(a.saturating_mul(2) >= a);
+    assert_eq!(65535u16.saturating_mul(2), 65535u16);
+    assert_eq!((-100i8).saturating_mul(2), -128i8);
+    assert_eq!(100i8.saturating_mul(2), 127i8);
+    assert_eq!(u32::from(a) + u32::from(b), u32::from(a).saturating_add(u32::from(b)));
+    assert_eq!(usize::from(a), a as usize);
+    assert_eq!(u8::from(flag), if flag { 1 } else { 0 });
+    assert_eq!((-128i8).saturating_neg(), 127i8);
+    assert_eq!((-128i8).saturating_abs(), 127i8);
+    assert_eq!((-128i8).saturating_div(-1), 127i8);
+    assert_eq!((-128i8).checked_neg(), None);
+    assert_eq!((-128i8).checked_abs(), None);
+    assert_eq!(0u8.checked_neg(), Some(0));
+    assert_eq!(1u8.checked_neg(), None);
+    assert_eq!(10u8.checked_rem(3), Some(1));
+    assert_eq!(10u8.checked_rem(0), None);
+    assert_eq!(1u8.checked_shl(8), None);
+    assert_eq!(1u8.checked_shl(3), Some(8));
+    assert_eq!(8u8.checked_shr(3), Some(1));
+    assert_eq!(1u8.wrapping_shl(8), 1u8);
+    assert_eq!(100i8.wrapping_mul(2), -56i8);
+    assert_eq!((-128i8).wrapping_div(-1), -128i8);
+    assert_eq!((-128i8).wrapping_rem(-1), 0i8);
+    assert_eq!((-128i8).wrapping_abs(), -128i8);
+    assert_eq!(a.abs_diff(b), b.abs_diff(a));
+}
+
+#[pudding::law(name = "PROVED: let-else and diverging if/match")]
+fn proved_control_flow(a: u32, b: u32, opt: Option<u32>) {
+    if a == 0 {
+        assert_eq!(pick_nonzero(a, b), Some(b));
+    } else if b == 0 {
+        assert_eq!(pick_nonzero(a, b), Some(a));
+    } else {
+        assert_eq!(pick_nonzero(a, b), None);
+    }
+    match opt {
+        Some(v) => {
+            assert_eq!(double_some(opt), u64::from(v) * 2);
+            assert_eq!(match_diverging(opt), u64::from(v) + 1);
+        }
+        None => {
+            assert_eq!(double_some(opt), 0);
+            assert_eq!(match_diverging(opt), 42);
+        }
+    }
+}
+
+#[pudding::law(name = "PROVED: local use and non-scalar vec/slice/find/match")]
+fn proved_local_use_and_non_scalar_vec(is_hybrid: bool) {
+    use crate::policy::{classic, hybrid, match_single_suite, suite_for};
+    let s = suite_for(is_hybrid);
+    let offered = vec![s];
+    assert_eq!(match_single_suite(&offered, is_hybrid), Some(1));
+    assert_eq!(match_single_suite(&offered, !is_hybrid), None);
+    let both = vec![classic(), hybrid()];
+    assert_eq!(both.iter().find(|x| x.algs.len() == 4).map(|x| x.id), Some(1));
+}
+
+#[pudding::law(name = "THROWS: saturating_div by zero panics")]
+fn throws_saturating_div_zero(x: i8, d: i8) {
+    let _ = x.saturating_div(d);
+    assert!(true);
+}
+
+#[pudding::law(name = "SAMPLED: symbolic non-scalar Vec parameter refused")]
+fn sampled_symbolic_non_scalar_vec_param(xs: Vec<policy::Suite>) {
+    assert!(xs.len() >= 0);
+}
+"#,
+    )
+    .unwrap();
+
+    let out = Command::new(bin())
+        .arg("--no-cross-check")
+        .arg("--no-cache")
+        .arg("--reporter")
+        .arg("json")
+        .arg(dir.path())
+        .output()
+        .expect("run cargo-pudding on ergonomics fixtures");
+
+    assert!(!out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let report: serde_json::Value = serde_json::from_str(&stdout).expect("valid JSON");
+    let laws = report["laws"].as_array().unwrap();
+
+    let find = |prefix: &str| {
+        laws.iter()
+            .find(|l| l["name"].as_str().unwrap().starts_with(prefix))
+            .unwrap_or_else(|| panic!("missing law {prefix} in {stdout}"))
+    };
+
+    for name in [
+        "PROVED: saturating, checked, wrapping",
+        "PROVED: let-else and diverging",
+        "PROVED: local use and non-scalar vec",
+    ] {
+        let l = find(name);
+        assert_eq!(l["status"], "proved", "expected proved for {name}: {l}");
+    }
+
+    let div_zero = find("THROWS: saturating_div by zero panics");
+    assert_eq!(div_zero["status"], "failed", "div_zero: {div_zero}");
+    assert_eq!(div_zero["findings"][0]["kind"], "throws", "div_zero: {div_zero}");
+    assert_eq!(div_zero["findings"][0]["inputs"]["d"], "0", "div_zero: {div_zero}");
+
+    let non_scalar_param = find("SAMPLED: symbolic non-scalar Vec parameter refused");
+    assert_eq!(non_scalar_param["status"], "skipped", "non_scalar_param: {non_scalar_param}");
+}
