@@ -126,7 +126,7 @@ pub fn prove_batch(req: &ProveBatchRequest) -> Result<ProveBatchResponse, String
             .ok_or_else(lean::missing_lean_message)?
     };
     let lean_ver = lean::lean_version(&lean_bin)?;
-    let mut cache = if req.use_cache {
+    let mut cache = if req.use_cache && !req.emit_lean {
         Some(ProofCache::load())
     } else {
         None
@@ -278,7 +278,7 @@ fn prove_single_law(
         });
     }
 
-    let emitted_statements: Vec<String> = pending.iter().map(|p| p.statement.clone()).collect();
+    let mut emitted_statements: Vec<String> = pending.iter().map(|p| p.statement.clone()).collect();
     let emitted_defs: Vec<Option<String>> = pending.iter().map(|p| p.defs.clone()).collect();
     let theorems = pending.len();
 
@@ -340,52 +340,60 @@ fn prove_single_law(
         }
     }
 
-    // Retry automatic failures with fallback tactic, then nonlinear tactic
+    // Retry automatic failures with fallback, nonlinear, and BitVec extensionality tactics.
+    // Optional retries ignore Lean infrastructure errors so earlier proofs stay cached
+    // and failed obligations still reach counterexample search.
     for (idx, p) in pending.iter().enumerate() {
         let failed = outcomes[idx].as_ref().is_some_and(|o| !o.ok);
         if !failed || lean::proof_kind(&p.statement) != ProofKind::Automatic {
             continue;
         }
         let fb_stmt = lean::with_fallback(&p.statement);
-        let (fb_res, _) = lean::prove(
+        if let Ok((fb_res, _)) = lean::prove(
             lean_bin,
             &fallback_hdr,
             std::slice::from_ref(&fb_stmt),
             false,
             p.defs.as_deref(),
-        )?;
-        if fb_res[0].ok {
+        ) && let Some(first) = fb_res.into_iter().next()
+            && first.ok
+        {
             newly_proved.push(p.cache_key.clone());
-            outcomes[idx] = Some(fb_res.into_iter().next().unwrap());
+            emitted_statements[idx] = fb_stmt;
+            outcomes[idx] = Some(first);
             continue;
         }
         let ob = &law.obligations[p.ob_idx];
-        if let Some(nl_stmt) = lean::with_non_linear(&p.statement, &ob.guard, &ob.claim) {
-            let (nl_res, _) = lean::prove(
+        if let Some(nl_stmt) = lean::with_non_linear(&p.statement, &ob.guard, &ob.claim)
+            && let Ok((nl_res, _)) = lean::prove(
                 lean_bin,
                 &fallback_hdr,
                 std::slice::from_ref(&nl_stmt),
                 false,
                 p.defs.as_deref(),
-            )?;
-            if nl_res[0].ok {
-                newly_proved.push(p.cache_key.clone());
-                outcomes[idx] = Some(nl_res.into_iter().next().unwrap());
-                continue;
-            }
+            )
+            && let Some(first) = nl_res.into_iter().next()
+            && first.ok
+        {
+            newly_proved.push(p.cache_key.clone());
+            emitted_statements[idx] = nl_stmt;
+            outcomes[idx] = Some(first);
+            continue;
         }
-        if let Some(bw_stmt) = lean::with_bitwise(&p.statement, &ob.guard, &ob.claim) {
-            let (bw_res, _) = lean::prove(
+        if let Some(bw_stmt) = lean::with_bitwise(&p.statement, &ob.guard, &ob.claim)
+            && let Ok((bw_res, _)) = lean::prove(
                 lean_bin,
                 &fallback_hdr,
                 std::slice::from_ref(&bw_stmt),
                 false,
                 p.defs.as_deref(),
-            )?;
-            if bw_res[0].ok {
-                newly_proved.push(p.cache_key.clone());
-                outcomes[idx] = Some(bw_res.into_iter().next().unwrap());
-            }
+            )
+            && let Some(first) = bw_res.into_iter().next()
+            && first.ok
+        {
+            newly_proved.push(p.cache_key.clone());
+            emitted_statements[idx] = bw_stmt;
+            outcomes[idx] = Some(first);
         }
     }
 

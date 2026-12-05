@@ -405,6 +405,14 @@ mod tests {
         };
         let res_dm = protocol::prove_law(&req_dm).expect("prove_law should succeed");
         assert_eq!(res_dm.status, Status::Proved, "findings: {:?}", res_dm.findings);
+        assert!(
+            res_dm
+                .emitted_statements
+                .iter()
+                .any(|s| s.contains("_p_bv_eq_iff_getLsbD")),
+            "expected emitted statement to record accepted BitVec retry tactic: {:?}",
+            res_dm.emitted_statements
+        );
 
         // 4. False bitmask law must be refuted with a counterexample (soundness)
         let m1 = ir::variable("x2", Ty::Int);
