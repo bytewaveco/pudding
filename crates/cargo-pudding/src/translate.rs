@@ -2,7 +2,7 @@ use crate::loader::{
     self, CrateIndex, EnumEntry, EnumVariantFields, FnEntry, LawMeta,
 };
 use num_bigint::BigInt;
-use num_traits::Zero;
+use num_traits::{ToPrimitive, Zero};
 use pudding_core::ir::{
     self, Binder, Expr, FnDef, FnParam, Obligation, ObligationKind, ObligationSides, Scalar, Ty,
 };
@@ -164,6 +164,13 @@ pub enum EnumPayload {
 }
 
 #[derive(Debug, Clone)]
+pub struct DeferredMap {
+    closure: ExprClosure,
+    /// Snapshot of outer `frame.vars` at `.map(move |...| ...)` construction time.
+    move_snapshot: Option<HashMap<usize, SVal>>,
+}
+
+#[derive(Debug, Clone)]
 pub enum SVal {
     Unit,
     Never,
@@ -197,9 +204,11 @@ pub enum SVal {
         elem_ty: RType,
     },
     FixedIter {
+        offset: Expr,
         len: Expr,
         elems: Vec<SVal>,
         elem_ty: RType,
+        maps: Vec<DeferredMap>,
     },
     Enum {
         name: String,
@@ -487,12 +496,20 @@ fn same_sval(a: &SVal, b: &SVal) -> bool {
         (
             SVal::FixedList { len: la, elems: ea, elem_ty: ta },
             SVal::FixedList { len: lb, elems: eb, elem_ty: tb },
-        )
-        | (
-            SVal::FixedIter { len: la, elems: ea, elem_ty: ta },
-            SVal::FixedIter { len: lb, elems: eb, elem_ty: tb },
         ) => {
             types_compatible(ta, tb)
+                && ir::same(la, lb)
+                && ea.len() == eb.len()
+                && ea.iter().zip(eb.iter()).all(|(u, v)| same_sval(u, v))
+        }
+        (
+            SVal::FixedIter { offset: oa, len: la, elems: ea, elem_ty: ta, maps: ma },
+            SVal::FixedIter { offset: ob, len: lb, elems: eb, elem_ty: tb, maps: mb },
+        ) => {
+            ma.is_empty()
+                && mb.is_empty()
+                && types_compatible(ta, tb)
+                && ir::same(oa, ob)
                 && ir::same(la, lb)
                 && ea.len() == eb.len()
                 && ea.iter().zip(eb.iter()).all(|(u, v)| same_sval(u, v))
@@ -689,6 +706,43 @@ fn merge_sval(cond: &Expr, a: &SVal, b: &SVal) -> Option<SVal> {
                 elem_ty: ta.clone(),
             })
         }
+        (
+            SVal::FixedIter {
+                offset: oa,
+                len: la,
+                elems: ea,
+                elem_ty: ta,
+                maps: ma,
+            },
+            SVal::FixedIter {
+                offset: ob,
+                len: lb,
+                elems: eb,
+                elem_ty: tb,
+                maps: mb,
+            },
+        ) if ma.is_empty() && mb.is_empty() && types_compatible(ta, tb) => {
+            let max_n = ea.len().max(eb.len());
+            if max_n > 64 {
+                return None;
+            }
+            let mut merged = Vec::with_capacity(max_n);
+            for i in 0..max_n {
+                match (ea.get(i), eb.get(i)) {
+                    (Some(va), Some(vb)) => merged.push(merge_sval(cond, va, vb)?),
+                    (Some(va), None) => merged.push(va.clone()),
+                    (None, Some(vb)) => merged.push(vb.clone()),
+                    (None, None) => unreachable!(),
+                }
+            }
+            Some(SVal::FixedIter {
+                offset: ir::ite(cond.clone(), oa.clone(), ob.clone()),
+                len: ir::ite(cond.clone(), la.clone(), lb.clone()),
+                elems: merged,
+                elem_ty: ta.clone(),
+                maps: Vec::new(),
+            })
+        }
         (SVal::Tuple(xs), SVal::Tuple(ys)) if xs.len() == ys.len() => {
             let merged: Option<Vec<SVal>> = xs
                 .iter()
@@ -812,6 +866,20 @@ fn eq_sval(a: &SVal, b: &SVal, index: &CrateIndex) -> Option<Expr> {
             SVal::List { expr: ea, elem_ty: ta },
             SVal::List { expr: eb, elem_ty: tb },
         ) if types_compatible(ta, tb) => Some(ir::eq(ea.clone(), eb.clone())),
+        (
+            SVal::FixedList { len, elems, elem_ty: ta },
+            SVal::List { expr: eb, elem_ty: tb },
+        ) if types_compatible(ta, tb) => {
+            let ea = fixed_list_to_scalar_ir(&ir::lit_int(0), len, elems, ta)?;
+            Some(ir::eq(ea, eb.clone()))
+        }
+        (
+            SVal::List { expr: ea, elem_ty: ta },
+            SVal::FixedList { len, elems, elem_ty: tb },
+        ) if types_compatible(ta, tb) => {
+            let eb = fixed_list_to_scalar_ir(&ir::lit_int(0), len, elems, tb)?;
+            Some(ir::eq(ea.clone(), eb))
+        }
         (
             SVal::FixedList { len: la, elems: ea, elem_ty: ta },
             SVal::FixedList { len: lb, elems: eb, elem_ty: tb },
@@ -1599,6 +1667,51 @@ impl<'a> Translator<'a> {
         expected: Option<&RType>,
     ) -> Result<SVal, Unsupported> {
         frame.push_scope();
+        // Hoist block-local `use` declarations before evaluating statements, matching Rust scoping.
+        let mut hoisted_globs: Vec<(proc_macro2::Span, String)> = Vec::new();
+        for stmt in &block.stmts {
+            if let Stmt::Item(syn::Item::Use(u)) = stmt {
+                let mut pairs = Vec::new();
+                let mut globs = Vec::new();
+                loader::flatten_use_tree_with_globs(&u.tree, Vec::new(), &mut pairs, &mut globs);
+                for (alias, raw_path) in pairs {
+                    let resolved = loader::resolve_relative_use_path(&frame.mod_path, &raw_path);
+                    frame.add_local_import(alias, resolved);
+                }
+                for raw_glob in globs {
+                    hoisted_globs.push((u.span(), raw_glob));
+                }
+            }
+        }
+        for (span, raw_glob) in hoisted_globs {
+            let resolved = loader::resolve_relative_use_path(&frame.mod_path, &raw_glob);
+            let raw_segs: Vec<String> = resolved
+                .split("::")
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .collect();
+            let segs = frame.expand_path_segs(&raw_segs);
+            let en_key = match self.index.resolve_enum(&frame.file, &frame.mod_path, &segs) {
+                Ok(k) => k,
+                Err(m) => {
+                    frame.pop_scope();
+                    return Err(self.unsup(span, m));
+                }
+            };
+            if let Some(en_key) = en_key
+                && let Some(en) = self.index.enums.get(&en_key)
+            {
+                for v in &en.variants {
+                    frame.add_local_import(v.name.clone(), format!("{en_key}::{}", v.name));
+                }
+            } else {
+                frame.pop_scope();
+                return Err(self.unsup(
+                    span,
+                    "glob `use` inside function bodies is only supported for enum variants",
+                ));
+            }
+        }
         let mut last = SVal::Unit;
         let mut block_diverged = false;
         for (i, stmt) in block.stmts.iter().enumerate() {
@@ -1782,43 +1895,8 @@ impl<'a> Translator<'a> {
                         last = SVal::Unit;
                     }
                 }
-                Stmt::Item(syn::Item::Use(u)) => {
-                    let mut pairs = Vec::new();
-                    let mut globs = Vec::new();
-                    loader::flatten_use_tree_with_globs(&u.tree, Vec::new(), &mut pairs, &mut globs);
-                    for (alias, raw_path) in pairs {
-                        let resolved = loader::resolve_relative_use_path(&frame.mod_path, &raw_path);
-                        frame.add_local_import(alias, resolved);
-                    }
-                    for raw_glob in globs {
-                        let resolved = loader::resolve_relative_use_path(&frame.mod_path, &raw_glob);
-                        let raw_segs: Vec<String> = resolved
-                            .split("::")
-                            .filter(|s| !s.is_empty())
-                            .map(String::from)
-                            .collect();
-                        let segs = frame.expand_path_segs(&raw_segs);
-                        let en_key = self
-                            .index
-                            .resolve_enum(&frame.file, &frame.mod_path, &segs)
-                            .map_err(|m| self.unsup(u.span(), m))?;
-                        if let Some(en_key) = en_key
-                            && let Some(en) = self.index.enums.get(&en_key)
-                        {
-                            for v in &en.variants {
-                                frame.add_local_import(
-                                    v.name.clone(),
-                                    format!("{en_key}::{}", v.name),
-                                );
-                            }
-                        } else {
-                            frame.pop_scope();
-                            return Err(self.unsup(
-                                u.span(),
-                                "glob `use` inside function bodies is only supported for enum variants",
-                            ));
-                        }
-                    }
+                Stmt::Item(syn::Item::Use(_)) => {
+                    // Already hoisted on block entry.
                     last = SVal::Unit;
                 }
                 Stmt::Item(_) => {
@@ -1951,9 +2029,9 @@ impl<'a> Translator<'a> {
                 }
                 let lhs_e = &args[0];
                 let rhs_e = &args[1];
-                let lhs_is_lit = is_literal_like(lhs_e);
-                let rhs_is_lit = is_literal_like(rhs_e);
-                let (lhs, rhs) = if lhs_is_lit && !rhs_is_lit {
+                let lhs_needs_hint = is_untyped_literal_like(lhs_e) || expr_is_untyped_int(lhs_e);
+                let rhs_needs_hint = is_untyped_literal_like(rhs_e) || expr_is_untyped_int(rhs_e);
+                let (lhs, rhs) = if lhs_needs_hint && !rhs_needs_hint {
                     let rhs = self.eval_expr(rhs_e, frame, guard, None)?;
                     let lguard = ir::and(guard.clone(), ir::not(frame.returned.clone()));
                     let lhs_hint = Some(rhs.rtype());
@@ -2248,6 +2326,24 @@ impl<'a> Translator<'a> {
                     });
                 }
             }
+        }
+        // In-scope unit enum variant (including renamed `use crate::E::A as Pick;` or `pub use E::*;`)
+        if let Some((en_key, var_name)) =
+            self.index
+                .resolve_enum_variant_in_scope(&frame.file, &frame.mod_path, &segs)
+            && let Some(en) = self.index.enums.get(&en_key)
+            && let Some(tag_idx) = en.variants.iter().position(|v| {
+                v.name == var_name && matches!(v.fields, EnumVariantFields::Unit)
+            })
+        {
+            let payloads = default_enum_payloads(en, self.index, 0).ok_or_else(|| {
+                self.unsup(span, format!("could not construct payloads for enum `{en_key}`"))
+            })?;
+            return Ok(SVal::Enum {
+                name: en_key,
+                tag: ir::lit_int(tag_idx as u64),
+                payloads,
+            });
         }
         // Crate/module constant
         if let Some(c) = self
@@ -2545,23 +2641,36 @@ impl<'a> Translator<'a> {
         }
 
         // Shift operators (`<<`, `>>`) allow any integer type on RHS independently of LHS.
+        // Without an outer integer type hint, an unsuffixed LHS integer literal defaults to `i32` in Rust.
         let is_shift = matches!(b.op, BinOp::Shl(_) | BinOp::Shr(_));
+        let is_cmp = matches!(
+            b.op,
+            BinOp::Eq(_) | BinOp::Ne(_) | BinOp::Lt(_) | BinOp::Le(_) | BinOp::Gt(_) | BinOp::Ge(_)
+        );
+        let op_expected = if is_cmp { None } else { expected };
         let (lv, rv) = if is_shift {
-            let lv = self.eval_expr(&b.left, frame, guard, expected)?;
+            let lhint = match op_expected {
+                Some(RType::Int(_)) => op_expected.cloned(),
+                _ => Some(RType::Int(IntSpec::from_name("i32").unwrap())),
+            };
+            let lv = self.eval_expr(&b.left, frame, guard, lhint.as_ref())?;
             let rguard = ir::and(guard.clone(), ir::not(frame.returned.clone()));
             let rv = self.eval_expr(&b.right, frame, &rguard, None)?;
             (lv, rv)
         } else {
-            // Infer integer type from either side when one side is an unsuffixed literal
-            let left_is_lit = matches!(b.left.as_ref(), SynExpr::Lit(_));
-            if left_is_lit && !matches!(b.right.as_ref(), SynExpr::Lit(_)) {
-                let rv = self.eval_expr(&b.right, frame, guard, expected)?;
+            // Infer integer type from either side when one side is an unsuffixed literal/expression
+            let left_untyped =
+                is_untyped_literal_like(&b.left) || expr_is_untyped_int(&b.left);
+            let right_untyped =
+                is_untyped_literal_like(&b.right) || expr_is_untyped_int(&b.right);
+            if op_expected.is_none() && left_untyped && !right_untyped {
+                let rv = self.eval_expr(&b.right, frame, guard, None)?;
                 let lguard = ir::and(guard.clone(), ir::not(frame.returned.clone()));
                 let lhint = Some(rv.rtype());
                 let lv = self.eval_expr(&b.left, frame, &lguard, lhint.as_ref())?;
                 (lv, rv)
             } else {
-                let lv = self.eval_expr(&b.left, frame, guard, expected)?;
+                let lv = self.eval_expr(&b.left, frame, guard, op_expected)?;
                 let rguard = ir::and(guard.clone(), ir::not(frame.returned.clone()));
                 let rhint = Some(lv.rtype());
                 let rv = self.eval_expr(&b.right, frame, &rguard, rhint.as_ref())?;
@@ -3138,16 +3247,32 @@ impl<'a> Translator<'a> {
                 {
                     return Ok(ir::not(is_some.clone()));
                 }
-                if let SVal::Enum { name: en_name, tag, .. } = scrut
-                    && let Some(en) = self.index.enums.get(en_name)
-                    && let Some(idx) = en.variants.iter().position(|v| {
-                        v.name == name && matches!(v.fields, EnumVariantFields::Unit)
-                    })
-                {
-                    return Ok(ir::eq(tag.clone(), ir::lit_int(idx as u64)));
-                }
                 if pi.by_ref.is_none() && pi.mutability.is_none() {
                     let expanded = frame.expand_path_segs(std::slice::from_ref(&name));
+                    // Resolve imported/renamed unit enum variants (e.g. `use crate::E::A as Pick;`)
+                    // before raw-name checks or variable bindings.
+                    if let SVal::Enum { name: en_name, tag, .. } = scrut
+                        && let Some((en_key, var_name)) = self
+                            .index
+                            .resolve_enum_variant_in_scope(&frame.file, &frame.mod_path, &expanded)
+                        && en_key == *en_name
+                        && let Some(en) = self.index.enums.get(en_name)
+                        && let Some(idx) = en.variants.iter().position(|v| {
+                            v.name == var_name && matches!(v.fields, EnumVariantFields::Unit)
+                        })
+                    {
+                        return Ok(ir::eq(tag.clone(), ir::lit_int(idx as u64)));
+                    }
+                    if expanded.len() == 1
+                        && expanded[0] == name
+                        && let SVal::Enum { name: en_name, tag, .. } = scrut
+                        && let Some(en) = self.index.enums.get(en_name)
+                        && let Some(idx) = en.variants.iter().position(|v| {
+                            v.name == name && matches!(v.fields, EnumVariantFields::Unit)
+                        })
+                    {
+                        return Ok(ir::eq(tag.clone(), ir::lit_int(idx as u64)));
+                    }
                     let const_opt = if expanded.len() != 1 || expanded[0] != name {
                         self.index
                             .resolve_const(&frame.file, &frame.mod_path, &expanded)
@@ -3896,12 +4021,14 @@ impl<'a> Translator<'a> {
                     guard,
                     Some(&RType::Int(spec.unwrapped())),
                 )?;
+                let hi_guard = ir::and(guard.clone(), ir::not(frame.returned.clone()));
                 let hi_v = self.eval_expr(
                     &emc.args[1],
                     frame,
-                    guard,
+                    &hi_guard,
                     Some(&RType::Int(spec.unwrapped())),
                 )?;
+                let active_guard = ir::and(guard.clone(), ir::not(frame.returned.clone()));
                 let (lo, lo_spec) = lo_v.as_int(self, emc.args[0].span())?;
                 let (hi, hi_spec) = hi_v.as_int(self, emc.args[1].span())?;
                 if spec.name != lo_spec.name || spec.name != hi_spec.name {
@@ -3909,7 +4036,7 @@ impl<'a> Translator<'a> {
                 }
                 self.push_obligation(
                     ObligationKind::Nothrow,
-                    guard.clone(),
+                    active_guard,
                     ir::le(lo.clone(), hi.clone()),
                     emc.span(),
                     text,
@@ -3932,13 +4059,14 @@ impl<'a> Translator<'a> {
                     guard,
                     Some(&RType::Int(spec.unwrapped())),
                 )?;
+                let active_guard = ir::and(guard.clone(), ir::not(frame.returned.clone()));
                 let (d, dspec) = dv.as_int(self, emc.args[0].span())?;
                 if spec.name != dspec.name {
                     return Err(self.unsup(emc.span(), "mismatched integer types in `.div_ceil()`"));
                 }
                 self.push_obligation(
                     ObligationKind::Nothrow,
-                    guard.clone(),
+                    active_guard,
                     ir::not(ir::eq(d.clone(), ir::lit_int(0))),
                     emc.span(),
                     text,
@@ -4034,13 +4162,14 @@ impl<'a> Translator<'a> {
                     guard,
                     Some(&RType::Int(spec.unwrapped())),
                 )?;
+                let active_guard = ir::and(guard.clone(), ir::not(frame.returned.clone()));
                 let (o, ospec) = ov.as_int(self, emc.args[0].span())?;
                 if spec.name != ospec.name {
                     return Err(self.unsup(emc.span(), "mismatched integer types in `.saturating_div()`"));
                 }
                 self.push_obligation(
                     ObligationKind::Nothrow,
-                    guard.clone(),
+                    active_guard,
                     ir::not(ir::eq(o.clone(), ir::lit_int(0))),
                     emc.span(),
                     text,
@@ -4128,13 +4257,14 @@ impl<'a> Translator<'a> {
                     guard,
                     Some(&RType::Int(spec.unwrapped())),
                 )?;
+                let active_guard = ir::and(guard.clone(), ir::not(frame.returned.clone()));
                 let (o, ospec) = ov.as_int(self, emc.args[0].span())?;
                 if spec.name != ospec.name {
                     return Err(self.unsup(emc.span(), format!("mismatched integer types in `.{method}()`")));
                 }
                 self.push_obligation(
                     ObligationKind::Nothrow,
-                    guard.clone(),
+                    active_guard,
                     ir::not(ir::eq(o.clone(), ir::lit_int(0))),
                     emc.span(),
                     text,
@@ -4817,9 +4947,11 @@ impl<'a> Translator<'a> {
                 if emc.args.is_empty() =>
             {
                 Ok(SVal::FixedIter {
+                    offset: ir::lit_int(0),
                     len: len.clone(),
                     elems: elems.clone(),
                     elem_ty: elem_ty.clone(),
+                    maps: Vec::new(),
                 })
             }
             (SVal::FixedList { len, elems, elem_ty }, "as_slice" | "to_vec")
@@ -4906,153 +5038,102 @@ impl<'a> Translator<'a> {
                 )?;
                 Ok(SVal::Unit)
             }
-            (SVal::FixedIter { len, elems, elem_ty }, "copied" | "cloned")
+            (SVal::FixedIter { offset, len, elems, elem_ty, maps }, "copied" | "cloned")
                 if emc.args.is_empty() =>
             {
-                if method == "cloned" && !elems.iter().all(|e| self.sval_has_identity_clone(e)) {
-                    return Err(self.unsup(
-                        emc.span(),
-                        "`.cloned()` requires elements with `#[derive(Clone)]`",
-                    ));
+                if method == "cloned" {
+                    if maps.is_empty() {
+                        if !elems.iter().all(|e| self.sval_has_identity_clone(e)) {
+                            return Err(self.unsup(
+                                emc.span(),
+                                "`.cloned()` requires elements with `#[derive(Clone)]`",
+                            ));
+                        }
+                    } else {
+                        let probed = self.probe_fixed_iter_output(elem_ty, maps, frame, emc.span())?;
+                        if !self.sval_has_identity_clone(&probed) {
+                            return Err(self.unsup(
+                                emc.span(),
+                                "`.cloned()` requires elements with `#[derive(Clone)]`",
+                            ));
+                        }
+                    }
                 }
                 Ok(SVal::FixedIter {
+                    offset: offset.clone(),
                     len: len.clone(),
                     elems: elems.clone(),
                     elem_ty: elem_ty.clone(),
+                    maps: maps.clone(),
                 })
             }
-            (SVal::FixedIter { len, elems, elem_ty }, "rev") if emc.args.is_empty() => {
-                let is_exact_len = matches!(
-                    len.as_lit(),
-                    Some(Scalar::Int(n)) if *n == BigInt::from(elems.len())
-                );
-                if !is_exact_len {
+            (SVal::FixedIter { offset, len, elems, elem_ty, maps }, "rev") if emc.args.is_empty() => {
+                let exact_bounds = match (offset.as_lit(), len.as_lit()) {
+                    (Some(Scalar::Int(o)), Some(Scalar::Int(l))) => {
+                        match (o.to_usize(), l.to_usize()) {
+                            (Some(ou), Some(lu)) if ou <= lu && lu <= elems.len() => Some((ou, lu)),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                };
+                let Some((ou, lu)) = exact_bounds else {
                     return Err(self.unsup(
                         emc.span(),
                         "`.rev()` on variable-length non-scalar iterator is not supported",
                     ));
-                }
-                let mut rev = elems.clone();
+                };
+                let mut rev = elems[ou..lu].to_vec();
                 rev.reverse();
                 Ok(SVal::FixedIter {
-                    len: len.clone(),
+                    offset: ir::lit_int(0),
+                    len: ir::lit_int(rev.len() as u64),
                     elems: rev,
                     elem_ty: elem_ty.clone(),
+                    maps: maps.clone(),
                 })
             }
-            (SVal::FixedIter { len, elems, elem_ty }, "collect") if emc.args.is_empty() => {
-                Ok(SVal::FixedList {
-                    len: len.clone(),
-                    elems: elems.clone(),
-                    elem_ty: elem_ty.clone(),
-                })
-            }
-            (SVal::FixedIter { len, .. }, "count") if emc.args.is_empty() => Ok(SVal::Int {
-                expr: len.clone(),
-                spec: IntSpec::from_name("usize").unwrap(),
-            }),
-            (SVal::FixedIter { len, elems, .. }, "all") if emc.args.len() == 1 => {
-                let SynExpr::Closure(cl) = &emc.args[0] else {
-                    return Err(self.unsup(emc.args[0].span(), "`.all()` expects a closure"));
-                };
-                let mut running = ir::true_expr();
-                for (i, el) in elems.iter().enumerate() {
-                    let in_len = ir::lt(ir::lit_int(i as u64), len.clone());
-                    let cond_i = ir::and(running.clone(), in_len.clone());
-                    if ir::and(guard.clone(), cond_i.clone()).is_false() {
-                        continue;
+            (SVal::FixedIter { offset, len, elems, elem_ty, maps }, "collect") if emc.args.is_empty() => {
+                let turbo_elem_ty = emc.turbofish.as_ref().and_then(|tf| {
+                    let GenericArgument::Type(ty) = tf.args.first()? else {
+                        return None;
+                    };
+                    match frame.resolve_type(self.index, ty).ok()? {
+                        RType::List(inner) => Some(*inner),
+                        _ => None,
                     }
-                    let v = self.eval_combinator_closure(
-                        cl,
-                        Some(el.clone()),
-                        &cond_i,
-                        frame,
-                        guard,
-                        Some(&RType::Bool),
-                    )?;
-                    let pred_i = v.as_bool(self, cl.span())?;
-                    running = ir::and(running, ir::or(ir::not(in_len), pred_i));
-                }
-                Ok(SVal::Bool(running))
-            }
-            (SVal::FixedIter { len, elems, .. }, "any") if emc.args.len() == 1 => {
-                let SynExpr::Closure(cl) = &emc.args[0] else {
-                    return Err(self.unsup(emc.args[0].span(), "`.any()` expects a closure"));
-                };
-                let mut found = ir::false_expr();
-                for (i, el) in elems.iter().enumerate() {
-                    let in_len = ir::lt(ir::lit_int(i as u64), len.clone());
-                    let cond_i = ir::and(ir::not(found.clone()), in_len.clone());
-                    if ir::and(guard.clone(), cond_i.clone()).is_false() {
-                        continue;
-                    }
-                    let v = self.eval_combinator_closure(
-                        cl,
-                        Some(el.clone()),
-                        &cond_i,
-                        frame,
-                        guard,
-                        Some(&RType::Bool),
-                    )?;
-                    let pred_i = v.as_bool(self, cl.span())?;
-                    found = ir::or(found, ir::and(in_len, pred_i));
-                }
-                Ok(SVal::Bool(found))
-            }
-            (SVal::FixedIter { len, elems, elem_ty }, "find") if emc.args.len() == 1 => {
-                let SynExpr::Closure(cl) = &emc.args[0] else {
-                    return Err(self.unsup(emc.args[0].span(), "`.find()` expects a closure"));
-                };
-                let mut found = ir::false_expr();
-                let mut found_val = default_sval(elem_ty, self.index)
-                    .ok_or_else(|| self.unsup(emc.span(), "unsupported element type in `.find()`"))?;
-                for (i, el) in elems.iter().enumerate() {
-                    let in_len = ir::lt(ir::lit_int(i as u64), len.clone());
-                    let cond_i = ir::and(ir::not(found.clone()), in_len);
-                    if ir::and(guard.clone(), cond_i.clone()).is_false() {
-                        continue;
-                    }
-                    let v = self.eval_combinator_closure(
-                        cl,
-                        Some(el.clone()),
-                        &cond_i,
-                        frame,
-                        guard,
-                        Some(&RType::Bool),
-                    )?;
-                    let pred_i = v.as_bool(self, cl.span())?;
-                    let hit_i = ir::and(cond_i, pred_i);
-                    if !hit_i.is_false() {
-                        found_val = merge_sval(&hit_i, el, &found_val)
-                            .ok_or_else(|| self.unsup(emc.span(), "cannot merge `.find()` element"))?;
-                        found = ir::or(found, hit_i);
-                    }
-                }
-                Ok(SVal::Option {
-                    is_some: found,
-                    inner: Box::new(found_val),
-                    inner_ty: elem_ty.clone(),
-                })
-            }
-            (SVal::FixedIter { len, elems, elem_ty }, "map") if emc.args.len() == 1 => {
-                let SynExpr::Closure(cl) = &emc.args[0] else {
-                    return Err(self.unsup(emc.args[0].span(), "`.map()` expects a closure"));
-                };
-                if elems.is_empty() {
-                    return Ok(SVal::FixedIter {
-                        len: ir::lit_int(0),
-                        elems: Vec::new(),
-                        elem_ty: elem_ty.clone(),
-                    });
-                }
+                });
+                let collect_hint = turbo_elem_ty.or_else(|| match expected {
+                    Some(RType::List(inner)) => Some((**inner).clone()),
+                    _ => None,
+                });
+
                 let mut mapped = Vec::with_capacity(elems.len());
-                let mut out_ty: Option<RType> = None;
+                let mut out_ty: Option<RType> = collect_hint.clone();
                 for (i, el) in elems.iter().enumerate() {
-                    let in_len = ir::lt(ir::lit_int(i as u64), len.clone());
-                    let v = self.eval_combinator_closure(
-                        cl,
-                        Some(el.clone()),
-                        &in_len,
+                    let in_range = ir::and(
+                        ir::le(offset.clone(), ir::lit_int(i as u64)),
+                        ir::lt(ir::lit_int(i as u64), len.clone()),
+                    );
+                    if in_range.is_false() {
+                        if let Some(ref ty) = out_ty
+                            && let Some(def) = default_sval(ty, self.index)
+                        {
+                            mapped.push(def);
+                        } else if maps.is_empty() {
+                            mapped.push(el.clone());
+                        } else {
+                            let probed =
+                                self.probe_fixed_iter_output(elem_ty, maps, frame, emc.span())?;
+                            out_ty = Some(probed.rtype());
+                            mapped.push(probed);
+                        }
+                        continue;
+                    }
+                    let v = self.apply_deferred_maps(
+                        el.clone(),
+                        maps,
+                        &in_range,
                         frame,
                         guard,
                         out_ty.as_ref(),
@@ -5062,11 +5143,308 @@ impl<'a> Translator<'a> {
                     }
                     mapped.push(v);
                 }
-                let out_elem_ty = out_ty.unwrap();
+
+                let out_elem_ty = if let Some(ty) = out_ty {
+                    ty
+                } else if maps.is_empty() {
+                    elem_ty.clone()
+                } else {
+                    self.probe_fixed_iter_output(elem_ty, maps, frame, emc.span())?
+                        .rtype()
+                };
+
+                // Keep scalar results interoperable with ordinary `SVal::List` values.
+                if let Some(list_expr) =
+                    fixed_list_to_scalar_ir(offset, len, &mapped, &out_elem_ty)
+                {
+                    return Ok(SVal::List {
+                        expr: list_expr,
+                        elem_ty: out_elem_ty,
+                    });
+                }
+
+                if let Some(Scalar::Int(o)) = offset.as_lit()
+                    && let Some(ou) = o.to_usize()
+                    && ou <= mapped.len()
+                {
+                    let rem_elems = mapped[ou..].to_vec();
+                    let rem_len = if ou == 0 {
+                        len.clone()
+                    } else {
+                        ir::ite(
+                            ir::lt(offset.clone(), len.clone()),
+                            ir::sub(len.clone(), offset.clone()),
+                            ir::lit_int(0),
+                        )
+                    };
+                    return Ok(SVal::FixedList {
+                        len: rem_len,
+                        elems: rem_elems,
+                        elem_ty: out_elem_ty,
+                    });
+                }
+                Err(self.unsup(
+                    emc.span(),
+                    "collecting a non-scalar iterator after symbolic partial consumption is not supported",
+                ))
+            }
+            (SVal::FixedIter { offset, len, elems, maps, .. }, "count") if emc.args.is_empty() => {
+                if !maps.is_empty() {
+                    for (i, el) in elems.iter().enumerate() {
+                        let in_range = ir::and(
+                            ir::le(offset.clone(), ir::lit_int(i as u64)),
+                            ir::lt(ir::lit_int(i as u64), len.clone()),
+                        );
+                        if ir::and(guard.clone(), in_range.clone()).is_false() {
+                            continue;
+                        }
+                        let _ = self.apply_deferred_maps(
+                            el.clone(),
+                            maps,
+                            &in_range,
+                            frame,
+                            guard,
+                            None,
+                        )?;
+                    }
+                }
+                let rem = if matches!(offset.as_lit(), Some(Scalar::Int(o)) if o.is_zero()) {
+                    len.clone()
+                } else {
+                    ir::ite(
+                        ir::lt(offset.clone(), len.clone()),
+                        ir::sub(len.clone(), offset.clone()),
+                        ir::lit_int(0),
+                    )
+                };
+                Ok(SVal::Int {
+                    expr: rem,
+                    spec: IntSpec::from_name("usize").unwrap(),
+                })
+            }
+            (SVal::FixedIter { offset, len, elems, elem_ty, maps }, "all") if emc.args.len() == 1 => {
+                let SynExpr::Closure(cl) = &emc.args[0] else {
+                    return Err(self.unsup(emc.args[0].span(), "`.all()` expects a closure"));
+                };
+                let recv_target =
+                    self.parse_place_target(strip_mut_ref(&emc.receiver), frame, true);
+                if recv_target.is_none() && !is_fresh_iter_expr(&emc.receiver) {
+                    return Err(self.unsup(
+                        emc.span(),
+                        "calling `.all()` on a non-local iterator place is not supported",
+                    ));
+                }
+                let mut running = ir::true_expr();
+                let mut next_offset = len.clone();
+                for (i, el) in elems.iter().enumerate() {
+                    let in_range = ir::and(
+                        ir::le(offset.clone(), ir::lit_int(i as u64)),
+                        ir::lt(ir::lit_int(i as u64), len.clone()),
+                    );
+                    let cond_i = ir::and(running.clone(), in_range.clone());
+                    if ir::and(guard.clone(), cond_i.clone()).is_false() {
+                        continue;
+                    }
+                    let mapped_el = self.apply_deferred_maps(
+                        el.clone(),
+                        maps,
+                        &cond_i,
+                        frame,
+                        guard,
+                        None,
+                    )?;
+                    let v = self.eval_combinator_closure(
+                        cl,
+                        Some(mapped_el),
+                        &cond_i,
+                        frame,
+                        guard,
+                        Some(&RType::Bool),
+                    )?;
+                    let pred_i = v.as_bool(self, cl.span())?;
+                    let fail_i = ir::and(cond_i, ir::not(pred_i.clone()));
+                    if !fail_i.is_false() {
+                        next_offset =
+                            ir::ite(fail_i, ir::lit_int((i + 1) as u64), next_offset);
+                    }
+                    running = ir::and(running, ir::or(ir::not(in_range), pred_i));
+                }
+                if let Some(target) = recv_target {
+                    self.write_assign_target(
+                        &target,
+                        SVal::FixedIter {
+                            offset: next_offset,
+                            len: len.clone(),
+                            elems: elems.clone(),
+                            elem_ty: elem_ty.clone(),
+                            maps: maps.clone(),
+                        },
+                        frame,
+                        emc.span(),
+                    )?;
+                }
+                Ok(SVal::Bool(running))
+            }
+            (SVal::FixedIter { offset, len, elems, elem_ty, maps }, "any") if emc.args.len() == 1 => {
+                let SynExpr::Closure(cl) = &emc.args[0] else {
+                    return Err(self.unsup(emc.args[0].span(), "`.any()` expects a closure"));
+                };
+                let recv_target =
+                    self.parse_place_target(strip_mut_ref(&emc.receiver), frame, true);
+                if recv_target.is_none() && !is_fresh_iter_expr(&emc.receiver) {
+                    return Err(self.unsup(
+                        emc.span(),
+                        "calling `.any()` on a non-local iterator place is not supported",
+                    ));
+                }
+                let mut found = ir::false_expr();
+                let mut next_offset = len.clone();
+                for (i, el) in elems.iter().enumerate() {
+                    let in_range = ir::and(
+                        ir::le(offset.clone(), ir::lit_int(i as u64)),
+                        ir::lt(ir::lit_int(i as u64), len.clone()),
+                    );
+                    let cond_i = ir::and(ir::not(found.clone()), in_range.clone());
+                    if ir::and(guard.clone(), cond_i.clone()).is_false() {
+                        continue;
+                    }
+                    let mapped_el = self.apply_deferred_maps(
+                        el.clone(),
+                        maps,
+                        &cond_i,
+                        frame,
+                        guard,
+                        None,
+                    )?;
+                    let v = self.eval_combinator_closure(
+                        cl,
+                        Some(mapped_el),
+                        &cond_i,
+                        frame,
+                        guard,
+                        Some(&RType::Bool),
+                    )?;
+                    let pred_i = v.as_bool(self, cl.span())?;
+                    let hit_i = ir::and(cond_i, pred_i);
+                    if !hit_i.is_false() {
+                        next_offset =
+                            ir::ite(hit_i.clone(), ir::lit_int((i + 1) as u64), next_offset);
+                        found = ir::or(found, hit_i);
+                    }
+                }
+                if let Some(target) = recv_target {
+                    self.write_assign_target(
+                        &target,
+                        SVal::FixedIter {
+                            offset: next_offset,
+                            len: len.clone(),
+                            elems: elems.clone(),
+                            elem_ty: elem_ty.clone(),
+                            maps: maps.clone(),
+                        },
+                        frame,
+                        emc.span(),
+                    )?;
+                }
+                Ok(SVal::Bool(found))
+            }
+            (SVal::FixedIter { offset, len, elems, elem_ty, maps }, "find") if emc.args.len() == 1 => {
+                let SynExpr::Closure(cl) = &emc.args[0] else {
+                    return Err(self.unsup(emc.args[0].span(), "`.find()` expects a closure"));
+                };
+                let recv_target =
+                    self.parse_place_target(strip_mut_ref(&emc.receiver), frame, true);
+                if recv_target.is_none() && !is_fresh_iter_expr(&emc.receiver) {
+                    return Err(self.unsup(
+                        emc.span(),
+                        "calling `.find()` on a non-local iterator place is not supported",
+                    ));
+                }
+                let out_elem_ty = if maps.is_empty() {
+                    elem_ty.clone()
+                } else {
+                    self.probe_fixed_iter_output(elem_ty, maps, frame, emc.span())?
+                        .rtype()
+                };
+                let mut found = ir::false_expr();
+                let mut found_val = default_sval(&out_elem_ty, self.index)
+                    .ok_or_else(|| self.unsup(emc.span(), "unsupported element type in `.find()`"))?;
+                let mut next_offset = len.clone();
+                for (i, el) in elems.iter().enumerate() {
+                    let in_range = ir::and(
+                        ir::le(offset.clone(), ir::lit_int(i as u64)),
+                        ir::lt(ir::lit_int(i as u64), len.clone()),
+                    );
+                    let cond_i = ir::and(ir::not(found.clone()), in_range);
+                    if ir::and(guard.clone(), cond_i.clone()).is_false() {
+                        continue;
+                    }
+                    let mapped_el = self.apply_deferred_maps(
+                        el.clone(),
+                        maps,
+                        &cond_i,
+                        frame,
+                        guard,
+                        Some(&out_elem_ty),
+                    )?;
+                    let v = self.eval_combinator_closure(
+                        cl,
+                        Some(mapped_el.clone()),
+                        &cond_i,
+                        frame,
+                        guard,
+                        Some(&RType::Bool),
+                    )?;
+                    let pred_i = v.as_bool(self, cl.span())?;
+                    let hit_i = ir::and(cond_i, pred_i);
+                    if !hit_i.is_false() {
+                        found_val = merge_sval(&hit_i, &mapped_el, &found_val)
+                            .ok_or_else(|| self.unsup(emc.span(), "cannot merge `.find()` element"))?;
+                        next_offset =
+                            ir::ite(hit_i.clone(), ir::lit_int((i + 1) as u64), next_offset);
+                        found = ir::or(found, hit_i);
+                    }
+                }
+                if let Some(target) = recv_target {
+                    self.write_assign_target(
+                        &target,
+                        SVal::FixedIter {
+                            offset: next_offset,
+                            len: len.clone(),
+                            elems: elems.clone(),
+                            elem_ty: elem_ty.clone(),
+                            maps: maps.clone(),
+                        },
+                        frame,
+                        emc.span(),
+                    )?;
+                }
+                Ok(SVal::Option {
+                    is_some: found,
+                    inner: Box::new(found_val),
+                    inner_ty: out_elem_ty,
+                })
+            }
+            (SVal::FixedIter { offset, len, elems, elem_ty, maps }, "map") if emc.args.len() == 1 => {
+                let SynExpr::Closure(cl) = &emc.args[0] else {
+                    return Err(self.unsup(emc.args[0].span(), "`.map()` expects a closure"));
+                };
+                // Defer closure execution until the iterator is actually consumed (matching Rust laziness).
+                let mut next_maps = maps.clone();
+                next_maps.push(DeferredMap {
+                    closure: cl.clone(),
+                    move_snapshot: if cl.capture.is_some() {
+                        Some(frame.vars.clone())
+                    } else {
+                        None
+                    },
+                });
                 Ok(SVal::FixedIter {
+                    offset: offset.clone(),
                     len: len.clone(),
-                    elems: mapped,
-                    elem_ty: out_elem_ty,
+                    elems: elems.clone(),
+                    elem_ty: elem_ty.clone(),
+                    maps: next_maps,
                 })
             }
             (SVal::Iter { expr, elem_ty }, "copied" | "cloned") if emc.args.is_empty() => {
@@ -5651,6 +6029,83 @@ impl<'a> Translator<'a> {
             tail_val
         };
         Ok((vname, out_val))
+    }
+
+    fn apply_deferred_maps(
+        &mut self,
+        mut val: SVal,
+        maps: &[DeferredMap],
+        cond: &Expr,
+        frame: &mut Frame,
+        guard: &Expr,
+        final_expected: Option<&RType>,
+    ) -> Result<SVal, Unsupported> {
+        for (idx, step) in maps.iter().enumerate() {
+            let exp = if idx + 1 == maps.len() {
+                final_expected
+            } else {
+                None
+            };
+            if let Some(snap) = &step.move_snapshot {
+                let mut move_frame = frame.clone();
+                move_frame.vars = snap.clone();
+                let res = self.eval_combinator_closure(
+                    &step.closure,
+                    Some(val),
+                    cond,
+                    &mut move_frame,
+                    guard,
+                    exp,
+                )?;
+                // `move` closures copy/own captured locals and do not mutate outer locals;
+                // refuse if a `&mut` parameter was mutated through a `move` closure.
+                for id in &frame.mut_ref_params {
+                    if let (Some(a), Some(b)) = (snap.get(id), move_frame.vars.get(id))
+                        && !same_sval(a, b)
+                    {
+                        return Err(self.unsup(
+                            step.closure.span(),
+                            "mutating a `&mut` parameter inside a `move` `.map()` closure is not supported",
+                        ));
+                    }
+                }
+                val = res;
+            } else {
+                val = self.eval_combinator_closure(
+                    &step.closure,
+                    Some(val),
+                    cond,
+                    frame,
+                    guard,
+                    exp,
+                )?;
+            }
+        }
+        Ok(val)
+    }
+
+    fn probe_fixed_iter_output(
+        &mut self,
+        elem_ty: &RType,
+        maps: &[DeferredMap],
+        frame: &Frame,
+        span: proc_macro2::Span,
+    ) -> Result<SVal, Unsupported> {
+        let def = default_sval(elem_ty, self.index).ok_or_else(|| {
+            self.unsup(span, "could not infer output element type for empty mapped iterator")
+        })?;
+        let mut probe_frame = frame.clone();
+        let ob_len = self.obligations.len();
+        let res = self.apply_deferred_maps(
+            def,
+            maps,
+            &ir::false_expr(),
+            &mut probe_frame,
+            &ir::false_expr(),
+            None,
+        );
+        self.obligations.truncate(ob_len);
+        res
     }
 
     fn eval_combinator_closure(
@@ -6467,17 +6922,124 @@ fn unwrap_mut_ref_type(ty: &Type) -> Option<&Type> {
     }
 }
 
-fn is_literal_like(e: &SynExpr) -> bool {
+fn fixed_list_to_scalar_ir(
+    offset: &Expr,
+    len: &Expr,
+    elems: &[SVal],
+    elem_ty: &RType,
+) -> Option<Expr> {
+    let list_ty = Ty::list_of(elem_ty.scalar_ir_ty()?)?;
+    let ir_elems: Vec<Expr> = elems
+        .iter()
+        .map(SVal::as_ir_expr)
+        .collect::<Option<Vec<_>>>()?;
+    if let (Some(Scalar::Int(o)), Some(Scalar::Int(l))) = (offset.as_lit(), len.as_lit())
+        && let (Some(ou), Some(lu)) = (o.to_usize(), l.to_usize())
+        && lu <= ir_elems.len()
+    {
+        if ou >= lu {
+            return Some(ir::list_lit(list_ty, Vec::new()));
+        }
+        return Some(ir::list_lit(list_ty, ir_elems[ou..lu].to_vec()));
+    }
+    let mut acc = ir::list_lit(list_ty, Vec::new());
+    for i in (0..ir_elems.len()).rev() {
+        let in_range = ir::and(
+            ir::le(offset.clone(), ir::lit_int(i as u64)),
+            ir::lt(ir::lit_int(i as u64), len.clone()),
+        );
+        if in_range.is_false() {
+            continue;
+        }
+        let one = ir::list_lit(list_ty, vec![ir_elems[i].clone()]);
+        acc = if in_range.is_true() {
+            ir::list_concat(one, acc)
+        } else {
+            ir::ite(in_range, ir::list_concat(one, acc.clone()), acc)
+        };
+    }
+    Some(acc)
+}
+
+fn strip_mut_ref(mut expr: &SynExpr) -> &SynExpr {
+    loop {
+        match expr {
+            SynExpr::Paren(p) => expr = &p.expr,
+            SynExpr::Group(g) => expr = &g.expr,
+            SynExpr::Reference(r) if r.mutability.is_some() => expr = &r.expr,
+            _ => return expr,
+        }
+    }
+}
+
+fn is_fresh_iter_expr(mut expr: &SynExpr) -> bool {
+    loop {
+        match expr {
+            SynExpr::Paren(p) => expr = &p.expr,
+            SynExpr::Group(g) => expr = &g.expr,
+            SynExpr::MethodCall(mc) => {
+                return matches!(
+                    mc.method.to_string().as_str(),
+                    "iter" | "into_iter" | "copied" | "cloned" | "rev" | "map" | "filter"
+                );
+            }
+            _ => return false,
+        }
+    }
+}
+
+fn expr_is_pure_lit_expr(e: &SynExpr) -> bool {
     match e {
         SynExpr::Lit(_) => true,
-        SynExpr::Unary(u) => matches!(u.op, UnOp::Neg(_)) && is_literal_like(&u.expr),
-        SynExpr::Paren(p) => is_literal_like(&p.expr),
+        SynExpr::Paren(p) => expr_is_pure_lit_expr(&p.expr),
+        SynExpr::Group(g) => expr_is_pure_lit_expr(&g.expr),
+        SynExpr::Unary(u) => matches!(u.op, UnOp::Neg(_) | UnOp::Not(_)) && expr_is_pure_lit_expr(&u.expr),
+        SynExpr::Binary(b) => expr_is_pure_lit_expr(&b.left) && expr_is_pure_lit_expr(&b.right),
+        _ => false,
+    }
+}
+
+fn expr_is_untyped_int(e: &SynExpr) -> bool {
+    match e {
+        SynExpr::Lit(ExprLit {
+            lit: Lit::Int(li), ..
+        }) => li.suffix().is_empty(),
+        SynExpr::Paren(p) => expr_is_untyped_int(&p.expr),
+        SynExpr::Group(g) => expr_is_untyped_int(&g.expr),
+        SynExpr::Unary(u) => {
+            matches!(u.op, UnOp::Neg(_) | UnOp::Not(_)) && expr_is_untyped_int(&u.expr)
+        }
+        SynExpr::Binary(b) => match b.op {
+            BinOp::Shl(_) | BinOp::Shr(_) => {
+                expr_is_untyped_int(&b.left) && expr_is_pure_lit_expr(&b.right)
+            }
+            BinOp::Add(_)
+            | BinOp::Sub(_)
+            | BinOp::Mul(_)
+            | BinOp::Div(_)
+            | BinOp::Rem(_)
+            | BinOp::BitAnd(_)
+            | BinOp::BitOr(_)
+            | BinOp::BitXor(_) => expr_is_untyped_int(&b.left) && expr_is_untyped_int(&b.right),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn is_untyped_literal_like(e: &SynExpr) -> bool {
+    match e {
+        SynExpr::Lit(ExprLit {
+            lit: Lit::Int(li), ..
+        }) => li.suffix().is_empty(),
+        SynExpr::Unary(u) => matches!(u.op, UnOp::Neg(_)) && is_untyped_literal_like(&u.expr),
+        SynExpr::Paren(p) => is_untyped_literal_like(&p.expr),
         SynExpr::Call(c) => {
             if let SynExpr::Path(p) = c.func.as_ref()
                 && let Some(last) = p.path.segments.last()
                 && matches!(last.ident.to_string().as_str(), "Some" | "Ok" | "Err")
             {
-                return c.args.iter().all(is_literal_like);
+                return c.args.iter().all(is_untyped_literal_like);
             }
             false
         }

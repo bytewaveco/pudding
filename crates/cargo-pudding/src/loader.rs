@@ -19,19 +19,104 @@ pub struct LawMeta {
     pub item: ItemFn,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ItemVis {
+    Public,
+    Crate(String),
+    Restricted { crate_id: String, scope: Vec<String> },
+    Private { crate_id: String, scope: Vec<String> },
+}
+
+impl ItemVis {
+    pub fn is_visible_from(&self, from_crate: &str, from_mod: &[String]) -> bool {
+        match self {
+            ItemVis::Public => true,
+            ItemVis::Crate(c) => c == from_crate,
+            ItemVis::Restricted { crate_id, scope } | ItemVis::Private { crate_id, scope } => {
+                crate_id == from_crate && from_mod.starts_with(scope)
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Ns {
+    Type,
+    Value,
+}
+
+#[derive(Debug, Clone)]
+pub struct ReexportEntry {
+    pub target: Vec<String>,
+    pub vis: ItemVis,
+    pub from_crate: String,
+    pub from_mod: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct GlobReexportEntry {
+    pub target: Vec<String>,
+    pub vis: ItemVis,
+    pub from_crate: String,
+    pub from_mod: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+struct PendingUse {
+    file_prefix: String,
+    mod_path: Vec<String>,
+    mod_key: String,
+    vis: ItemVis,
+    leading_colon: bool,
+    pairs: Vec<(String, String)>,
+    globs: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+struct PendingInherentImpl {
+    file: PathBuf,
+    mod_path: Vec<String>,
+    ty_segs: Vec<String>,
+    leading_colon: bool,
+    methods: Vec<(String, ItemFn)>,
+}
+
+#[derive(Debug, Clone)]
+struct PendingManualTrait {
+    file: PathBuf,
+    mod_path: Vec<String>,
+    ty_segs: Vec<String>,
+    leading_colon: bool,
+    is_partial_eq: bool,
+}
+
+type RawImportMap = HashMap<(String, Vec<String>), HashMap<String, Vec<RawImport>>>;
+type FailedResolveSet = HashSet<(Vec<String>, Ns, Option<(String, Vec<String>)>)>;
+
+#[derive(Debug, Clone)]
+struct RawImport {
+    raw: String,
+    leading_colon: bool,
+    file_prefix: String,
+    vis: ItemVis,
+}
+
 #[derive(Debug, Clone)]
 pub struct FnEntry {
     pub file: PathBuf,
     pub module_path: Vec<String>,
     pub owner_type: Option<String>,
+    pub vis: ItemVis,
     pub item: ItemFn,
 }
 
 #[derive(Debug, Clone)]
 pub struct StructEntry {
     pub fields: Vec<(String, Type)>,
+    pub is_unit: bool,
     pub file: PathBuf,
     pub module_path: Vec<String>,
+    pub vis: ItemVis,
     pub derived_partial_eq: bool,
     pub derived_clone: bool,
 }
@@ -54,6 +139,7 @@ pub struct EnumEntry {
     pub variants: Vec<EnumVariantDef>,
     pub file: PathBuf,
     pub module_path: Vec<String>,
+    pub vis: ItemVis,
     pub derived_partial_eq: bool,
     pub derived_clone: bool,
 }
@@ -64,6 +150,7 @@ pub struct ConstEntry {
     pub expr: Expr,
     pub file: PathBuf,
     pub module_path: Vec<String>,
+    pub vis: ItemVis,
 }
 
 #[derive(Debug, Clone)]
@@ -89,14 +176,20 @@ pub struct CrateIndex {
     /// Inherent methods indexed by canonical `TypePath::method`.
     pub methods: HashMap<String, FnEntry>,
     pub ambiguous_methods: HashSet<String>,
-    /// Types with manual `impl PartialEq` or `impl Clone` (bare or qualified names).
+    /// Types with manual `impl PartialEq` or `impl Clone` (scoped canonical names).
     pub manual_partial_eq: HashSet<String>,
     pub manual_clone: HashSet<String>,
+    /// Unresolved bare fallback markers for manual `PartialEq`/`Clone` impls (never re-export expanded).
+    manual_partial_eq_bare: HashSet<String>,
+    manual_clone_bare: HashSet<String>,
     /// `impl From<Src> for Dst` definitions discovered across indexed crates.
     pub from_impls: Vec<FromImplEntry>,
     /// Type aliases indexed by module-qualified path and bare name.
     pub type_aliases: HashMap<String, Type>,
+    pub type_alias_vis: HashMap<String, ItemVis>,
     pub type_aliases_by_name: HashMap<String, Vec<Type>>,
+    /// Indexed modules and their visibilities.
+    pub modules: HashMap<String, ItemVis>,
     /// Struct definitions indexed by canonical qualified path (e.g. `orders::Order`).
     pub structs: HashMap<String, StructEntry>,
     pub structs_by_name: HashMap<String, Vec<String>>,
@@ -107,14 +200,18 @@ pub struct CrateIndex {
     pub consts: HashMap<String, ConstEntry>,
     pub ambiguous_consts: HashSet<String>,
     pub consts_by_name: HashMap<String, Vec<String>>,
-    /// Per-module `use` alias map: module_key -> (local_name -> target_path).
-    pub imports: HashMap<String, HashMap<String, String>>,
+    /// Per-module resolved `use` alias map: module_key -> (local_name -> canonical target paths).
+    pub imports: HashMap<String, HashMap<String, Vec<Vec<String>>>>,
     /// Known crate identifiers (primary crate + workspace dep crates).
     pub known_crates: HashSet<String>,
-    /// Public re-exports: canonical exported path -> canonical target path.
-    pub reexports: HashMap<String, String>,
-    /// Public glob re-exports: canonical module path ("" for crate root) -> target module paths.
-    pub glob_reexports: HashMap<String, Vec<String>>,
+    /// Public re-exports: canonical exported path -> candidate target entries (may span namespaces).
+    pub reexports: HashMap<String, Vec<ReexportEntry>>,
+    /// Public glob re-exports: canonical module path ("" for crate root) -> target module entries.
+    pub glob_reexports: HashMap<String, Vec<GlobReexportEntry>>,
+    /// Deferred items resolved after all files and scopes are indexed.
+    pending_uses: Vec<PendingUse>,
+    pending_inherent_impls: Vec<PendingInherentImpl>,
+    pending_manual_traits: Vec<PendingManualTrait>,
     /// All discovered `#[law]` / `#[pudding::law]` functions.
     pub laws: Vec<LawMeta>,
     /// Parse errors encountered.
@@ -170,7 +267,7 @@ impl CrateIndex {
             }
         }
 
-        idx.canonicalize_reexported_impls();
+        idx.finalize();
 
         Ok(idx)
     }
@@ -199,6 +296,10 @@ impl CrateIndex {
         mod_path.extend(infer_module_path(crate_root, file));
         self.file_crate
             .insert(file.to_path_buf(), crate_prefix.to_string());
+        for i in 1..=mod_path.len() {
+            let prefix = mod_path[..i].join("::");
+            self.modules.entry(prefix).or_insert(ItemVis::Public);
+        }
         self.index_items(file, &mod_path, &parsed.items, collect_laws);
     }
 
@@ -210,6 +311,12 @@ impl CrateIndex {
         collect_laws: bool,
     ) {
         let mod_key = module_key(file, mod_path);
+        let file_prefix = self
+            .file_crate
+            .get(file)
+            .map(String::as_str)
+            .unwrap_or("")
+            .to_string();
 
         for item in items {
             match item {
@@ -217,52 +324,32 @@ impl CrateIndex {
                     let mut pairs = Vec::new();
                     let mut globs = Vec::new();
                     flatten_use_tree_with_globs(&u.tree, Vec::new(), &mut pairs, &mut globs);
-                    let file_prefix = self
-                        .file_crate
-                        .get(file)
-                        .map(String::as_str)
-                        .unwrap_or("")
-                        .to_string();
-                    let is_visible = !matches!(u.vis, syn::Visibility::Inherited);
-                    for (alias, raw_path) in &pairs {
-                        let resolved = resolve_relative_use_path(mod_path, raw_path);
-                        self.imports
-                            .entry(mod_key.clone())
-                            .or_default()
-                            .insert(alias.clone(), resolved);
-                        if is_visible {
-                            let exported = qualify(mod_path, alias);
-                            let target =
-                                self.canonicalize_use_target(&file_prefix, mod_path, raw_path);
-                            if exported != target {
-                                self.reexports.insert(exported, target);
-                            }
-                        }
-                    }
-                    if is_visible {
-                        let mod_prefix = mod_path.join("::");
-                        for raw_glob in globs {
-                            let target =
-                                self.canonicalize_use_target(&file_prefix, mod_path, &raw_glob);
-                            if target != mod_prefix {
-                                let entry = self.glob_reexports.entry(mod_prefix.clone()).or_default();
-                                if !entry.contains(&target) {
-                                    entry.push(target);
-                                }
-                            }
-                        }
-                    }
+                    self.pending_uses.push(PendingUse {
+                        file_prefix: file_prefix.clone(),
+                        mod_path: mod_path.to_vec(),
+                        mod_key: mod_key.clone(),
+                        vis: parse_vis(&u.vis, &file_prefix, mod_path),
+                        leading_colon: u.leading_colon.is_some(),
+                        pairs,
+                        globs,
+                    });
                 }
-                Item::Type(ItemType { ident, ty, .. }) => {
+                Item::Type(ItemType { vis, ident, ty, .. }) => {
                     let q = qualify(mod_path, &ident.to_string());
-                    self.type_aliases.insert(q, (**ty).clone());
+                    self.type_aliases.insert(q.clone(), (**ty).clone());
+                    self.type_alias_vis
+                        .insert(q, parse_vis(vis, &file_prefix, mod_path));
                     self.type_aliases_by_name
                         .entry(ident.to_string())
                         .or_default()
                         .push((**ty).clone());
                 }
                 Item::Const(ItemConst {
-                    ident, ty, expr, ..
+                    vis,
+                    ident,
+                    ty,
+                    expr,
+                    ..
                 }) => {
                     let name = ident.to_string();
                     let entry = ConstEntry {
@@ -270,6 +357,7 @@ impl CrateIndex {
                         expr: (**expr).clone(),
                         file: file.to_path_buf(),
                         module_path: mod_path.to_vec(),
+                        vis: parse_vis(vis, &file_prefix, mod_path),
                     };
                     let q = qualify(mod_path, &name);
                     if self.ambiguous_consts.contains(&q) || self.consts.contains_key(&q) {
@@ -282,6 +370,7 @@ impl CrateIndex {
                 }
                 Item::Struct(ItemStruct {
                     attrs,
+                    vis,
                     ident,
                     generics,
                     fields,
@@ -291,6 +380,7 @@ impl CrateIndex {
                         continue;
                     }
                     let mut named = Vec::new();
+                    let mut is_unit = false;
                     let mut supported = true;
                     match fields {
                         syn::Fields::Named(nf) => {
@@ -300,7 +390,9 @@ impl CrateIndex {
                                 }
                             }
                         }
-                        syn::Fields::Unit => {}
+                        syn::Fields::Unit => {
+                            is_unit = true;
+                        }
                         syn::Fields::Unnamed(_) => {
                             supported = false;
                         }
@@ -312,8 +404,10 @@ impl CrateIndex {
                             q.clone(),
                             StructEntry {
                                 fields: named,
+                                is_unit,
                                 file: file.to_path_buf(),
                                 module_path: mod_path.to_vec(),
+                                vis: parse_vis(vis, &file_prefix, mod_path),
                                 derived_partial_eq: has_derive(attrs, "PartialEq"),
                                 derived_clone: has_derive(attrs, "Clone"),
                             },
@@ -326,6 +420,7 @@ impl CrateIndex {
                 }
                 Item::Enum(ItemEnum {
                     attrs,
+                    vis,
                     ident,
                     generics,
                     variants,
@@ -363,6 +458,7 @@ impl CrateIndex {
                             variants: defs,
                             file: file.to_path_buf(),
                             module_path: mod_path.to_vec(),
+                            vis: parse_vis(vis, &file_prefix, mod_path),
                             derived_partial_eq: has_derive(attrs, "PartialEq"),
                             derived_clone: has_derive(attrs, "Clone"),
                         },
@@ -408,6 +504,7 @@ impl CrateIndex {
                                         file: file.to_path_buf(),
                                         module_path: mod_path.to_vec(),
                                         owner_type: None,
+                                        vis: parse_vis(&func.vis, &file_prefix, mod_path),
                                         item: func.clone(),
                                     },
                                 );
@@ -427,13 +524,8 @@ impl CrateIndex {
                         if !generics.params.is_empty() || type_has_generic_args(self_ty) {
                             continue;
                         }
-                        if let Some(ty_segs) = type_path_segs(self_ty) {
-                            let (norm, rooted) = self.normalize_path_flagged(file, mod_path, &ty_segs);
-                            let q_ty = if rooted {
-                                norm.join("::")
-                            } else {
-                                qualify(mod_path, &norm.join("::"))
-                            };
+                        if let Some((ty_segs, leading_colon)) = type_path_segs_flagged(self_ty) {
+                            let mut methods = Vec::new();
                             for ii in impl_items {
                                 if let syn::ImplItem::Fn(m) = ii {
                                     let m_name = m.sig.ident.to_string();
@@ -443,54 +535,33 @@ impl CrateIndex {
                                         sig: m.sig.clone(),
                                         block: Box::new(m.block.clone()),
                                     };
-                                    let entry = FnEntry {
-                                        file: file.to_path_buf(),
-                                        module_path: mod_path.to_vec(),
-                                        owner_type: Some(q_ty.clone()),
-                                        item: item_fn,
-                                    };
-                                    let mkey = format!("{q_ty}::{m_name}");
-                                    if self.ambiguous_methods.contains(&mkey)
-                                        || self.methods.contains_key(&mkey)
-                                    {
-                                        self.methods.remove(&mkey);
-                                        self.ambiguous_methods.insert(mkey);
-                                    } else {
-                                        self.methods.insert(mkey, entry);
-                                    }
+                                    methods.push((m_name, item_fn));
                                 }
+                            }
+                            if !methods.is_empty() {
+                                self.pending_inherent_impls.push(PendingInherentImpl {
+                                    file: file.to_path_buf(),
+                                    mod_path: mod_path.to_vec(),
+                                    ty_segs,
+                                    leading_colon,
+                                    methods,
+                                });
                             }
                         }
                     } else if let Some((_, trait_path, _)) = trait_
                         && let Some(last) = trait_path.segments.last()
                     {
                         let tname = last.ident.to_string();
-                        if tname == "PartialEq"
-                            && let Some(ty_segs) = type_path_segs(self_ty)
+                        if (tname == "PartialEq" || tname == "Clone")
+                            && let Some((ty_segs, leading_colon)) = type_path_segs_flagged(self_ty)
                         {
-                            let (norm, rooted) = self.normalize_path_flagged(file, mod_path, &ty_segs);
-                            let q_ty = if rooted {
-                                norm.join("::")
-                            } else {
-                                qualify(mod_path, &norm.join("::"))
-                            };
-                            self.manual_partial_eq.insert(q_ty);
-                            if let Some(bare) = ty_segs.last() {
-                                self.manual_partial_eq.insert(bare.clone());
-                            }
-                        } else if tname == "Clone"
-                            && let Some(ty_segs) = type_path_segs(self_ty)
-                        {
-                            let (norm, rooted) = self.normalize_path_flagged(file, mod_path, &ty_segs);
-                            let q_ty = if rooted {
-                                norm.join("::")
-                            } else {
-                                qualify(mod_path, &norm.join("::"))
-                            };
-                            self.manual_clone.insert(q_ty);
-                            if let Some(bare) = ty_segs.last() {
-                                self.manual_clone.insert(bare.clone());
-                            }
+                            self.pending_manual_traits.push(PendingManualTrait {
+                                file: file.to_path_buf(),
+                                mod_path: mod_path.to_vec(),
+                                ty_segs,
+                                leading_colon,
+                                is_partial_eq: tname == "PartialEq",
+                            });
                         } else if tname == "From"
                             && generics.params.is_empty()
                             && let PathArguments::AngleBracketed(ab) = &last.arguments
@@ -520,9 +591,13 @@ impl CrateIndex {
                     }
                 }
                 Item::Mod(m) => {
+                    let sub_name = m.ident.to_string();
+                    let sub_q = qualify(mod_path, &sub_name);
+                    self.modules
+                        .insert(sub_q, parse_vis(&m.vis, &file_prefix, mod_path));
                     if let Some((_, sub_items)) = &m.content {
                         let mut sub_path = mod_path.to_vec();
-                        sub_path.push(m.ident.to_string());
+                        sub_path.push(sub_name);
                         self.index_items(file, &sub_path, sub_items, collect_laws);
                     }
                 }
@@ -533,7 +608,9 @@ impl CrateIndex {
 
     pub fn has_derived_partial_eq(&self, canonical_ty: &str) -> bool {
         let bare = canonical_ty.rsplit("::").next().unwrap_or(canonical_ty);
-        if self.manual_partial_eq.contains(canonical_ty) || self.manual_partial_eq.contains(bare) {
+        if self.manual_partial_eq.contains(canonical_ty)
+            || self.manual_partial_eq_bare.contains(bare)
+        {
             return false;
         }
         if let Some(st) = self.structs.get(canonical_ty) {
@@ -547,7 +624,7 @@ impl CrateIndex {
 
     pub fn has_derived_clone(&self, canonical_ty: &str) -> bool {
         let bare = canonical_ty.rsplit("::").next().unwrap_or(canonical_ty);
-        if self.manual_clone.contains(canonical_ty) || self.manual_clone.contains(bare) {
+        if self.manual_clone.contains(canonical_ty) || self.manual_clone_bare.contains(bare) {
             return false;
         }
         if let Some(st) = self.structs.get(canonical_ty) {
@@ -576,7 +653,7 @@ impl CrateIndex {
         if path_segs.is_empty() {
             return Ok(None);
         }
-        let (cleaned, rooted) = self.normalize_path_flagged(file, mod_path, path_segs);
+        let (cleaned, rooted) = self.normalize_path_flagged(file, mod_path, path_segs, Ns::Type);
         let key = cleaned.join("::");
         if !rooted {
             let local_segs: Vec<String> = mod_path
@@ -584,7 +661,7 @@ impl CrateIndex {
                 .cloned()
                 .chain(cleaned.iter().cloned())
                 .collect();
-            let local = self.expand_reexports(local_segs).join("::");
+            let local = self.expand_reexports_ns(local_segs, Ns::Type).join("::");
             if self.structs.contains_key(&local) {
                 return Ok(Some(local));
             }
@@ -593,7 +670,7 @@ impl CrateIndex {
             return Ok(Some(key));
         }
         if !rooted {
-            let expanded = self.expand_reexports(cleaned).join("::");
+            let expanded = self.expand_reexports_ns(cleaned, Ns::Type).join("::");
             if self.structs.contains_key(&expanded) {
                 return Ok(Some(expanded));
             }
@@ -623,7 +700,7 @@ impl CrateIndex {
         if path_segs.is_empty() {
             return Ok(None);
         }
-        let (cleaned, rooted) = self.normalize_path_flagged(file, mod_path, path_segs);
+        let (cleaned, rooted) = self.normalize_path_flagged(file, mod_path, path_segs, Ns::Type);
         let key = cleaned.join("::");
         if !rooted {
             let local_segs: Vec<String> = mod_path
@@ -631,7 +708,7 @@ impl CrateIndex {
                 .cloned()
                 .chain(cleaned.iter().cloned())
                 .collect();
-            let local = self.expand_reexports(local_segs).join("::");
+            let local = self.expand_reexports_ns(local_segs, Ns::Type).join("::");
             if self.enums.contains_key(&local) {
                 return Ok(Some(local));
             }
@@ -640,7 +717,7 @@ impl CrateIndex {
             return Ok(Some(key));
         }
         if !rooted {
-            let expanded = self.expand_reexports(cleaned).join("::");
+            let expanded = self.expand_reexports_ns(cleaned, Ns::Type).join("::");
             if self.enums.contains_key(&expanded) {
                 return Ok(Some(expanded));
             }
@@ -661,11 +738,59 @@ impl CrateIndex {
         Ok(None)
     }
 
+    /// Resolves an in-scope enum variant path (including renamed `use crate::E::A as Pick;` or
+    /// `pub use E::*;`) to `(canonical_enum_key, variant_name)`. Never matches unimported variants.
+    pub fn resolve_enum_variant_in_scope(
+        &self,
+        file: &Path,
+        mod_path: &[String],
+        path_segs: &[String],
+    ) -> Option<(String, String)> {
+        if path_segs.is_empty() {
+            return None;
+        }
+        let (cleaned, rooted) = self.normalize_path_flagged(file, mod_path, path_segs, Ns::Value);
+        let check = |cand: &[String]| -> Option<(String, String)> {
+            if cand.len() < 2 {
+                return None;
+            }
+            let en_key = cand[..cand.len() - 1].join("::");
+            let var_name = &cand[cand.len() - 1];
+            let en = self.enums.get(&en_key)?;
+            if en.variants.iter().any(|v| v.name == *var_name) {
+                Some((en_key, var_name.clone()))
+            } else {
+                None
+            }
+        };
+        if !rooted {
+            let local_segs: Vec<String> = mod_path
+                .iter()
+                .cloned()
+                .chain(cleaned.iter().cloned())
+                .collect();
+            let local_expanded = self.expand_reexports_ns(local_segs, Ns::Value);
+            if let Some(found) = check(&local_expanded) {
+                return Some(found);
+            }
+        }
+        if let Some(found) = check(&cleaned) {
+            return Some(found);
+        }
+        if !rooted && path_segs.len() >= 2 {
+            let expanded = self.expand_reexports_ns(cleaned, Ns::Value);
+            if let Some(found) = check(&expanded) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
     pub fn resolve_fn(&self, file: &Path, mod_path: &[String], path_segs: &[String]) -> Option<&FnEntry> {
         if path_segs.is_empty() {
             return None;
         }
-        let (cleaned, rooted) = self.normalize_path_flagged(file, mod_path, path_segs);
+        let (cleaned, rooted) = self.normalize_path_flagged(file, mod_path, path_segs, Ns::Value);
         let key = cleaned.join("::");
         // Check same module first for relative paths so crate root never shadows local fns.
         if !rooted {
@@ -674,7 +799,7 @@ impl CrateIndex {
                 .cloned()
                 .chain(cleaned.iter().cloned())
                 .collect();
-            let local_expanded = self.expand_reexports(local_segs);
+            let local_expanded = self.expand_reexports_ns(local_segs, Ns::Value);
             let local = local_expanded.join("::");
             if self.ambiguous_fns.contains(&local) {
                 return None;
@@ -699,7 +824,7 @@ impl CrateIndex {
             return Some(e);
         }
         let cleaned = if !rooted {
-            let exp = self.expand_reexports(cleaned);
+            let exp = self.expand_reexports_ns(cleaned, Ns::Value);
             let exp_key = exp.join("::");
             if self.ambiguous_fns.contains(&exp_key) {
                 return None;
@@ -751,7 +876,7 @@ impl CrateIndex {
         if path_segs.is_empty() {
             return None;
         }
-        let (cleaned, rooted) = self.normalize_path_flagged(file, mod_path, path_segs);
+        let (cleaned, rooted) = self.normalize_path_flagged(file, mod_path, path_segs, Ns::Type);
         let key = cleaned.join("::");
         if !rooted {
             let local_segs: Vec<String> = mod_path
@@ -759,7 +884,7 @@ impl CrateIndex {
                 .cloned()
                 .chain(cleaned.iter().cloned())
                 .collect();
-            let local = self.expand_reexports(local_segs).join("::");
+            let local = self.expand_reexports_ns(local_segs, Ns::Type).join("::");
             if let Some(t) = self.type_aliases.get(&local) {
                 return Some(t);
             }
@@ -768,7 +893,7 @@ impl CrateIndex {
             return Some(t);
         }
         if !rooted {
-            let expanded = self.expand_reexports(cleaned).join("::");
+            let expanded = self.expand_reexports_ns(cleaned, Ns::Type).join("::");
             if let Some(t) = self.type_aliases.get(&expanded) {
                 return Some(t);
             }
@@ -783,7 +908,7 @@ impl CrateIndex {
     }
 
     pub fn resolve_const(&self, file: &Path, mod_path: &[String], path_segs: &[String]) -> Option<&ConstEntry> {
-        let (cleaned, rooted) = self.normalize_path_flagged(file, mod_path, path_segs);
+        let (cleaned, rooted) = self.normalize_path_flagged(file, mod_path, path_segs, Ns::Value);
         let key = cleaned.join("::");
         if !rooted {
             let local_segs: Vec<String> = mod_path
@@ -791,7 +916,7 @@ impl CrateIndex {
                 .cloned()
                 .chain(cleaned.iter().cloned())
                 .collect();
-            let local = self.expand_reexports(local_segs).join("::");
+            let local = self.expand_reexports_ns(local_segs, Ns::Value).join("::");
             if self.ambiguous_consts.contains(&local) {
                 return None;
             }
@@ -806,7 +931,7 @@ impl CrateIndex {
             return Some(c);
         }
         if !rooted {
-            let expanded = self.expand_reexports(cleaned).join("::");
+            let expanded = self.expand_reexports_ns(cleaned, Ns::Value).join("::");
             if self.ambiguous_consts.contains(&expanded) {
                 return None;
             }
@@ -832,7 +957,7 @@ impl CrateIndex {
         name: &str,
     ) -> Option<&ConstEntry> {
         let segs = [name.to_string()];
-        let (cleaned, rooted) = self.normalize_path_flagged(file, mod_path, &segs);
+        let (cleaned, rooted) = self.normalize_path_flagged(file, mod_path, &segs, Ns::Value);
         let key = cleaned.join("::");
         if !rooted {
             let local_segs: Vec<String> = mod_path
@@ -840,7 +965,7 @@ impl CrateIndex {
                 .cloned()
                 .chain(cleaned.iter().cloned())
                 .collect();
-            let local = self.expand_reexports(local_segs).join("::");
+            let local = self.expand_reexports_ns(local_segs, Ns::Value).join("::");
             if self.ambiguous_consts.contains(&local) {
                 return None;
             }
@@ -852,176 +977,533 @@ impl CrateIndex {
         self.consts.get(&key)
     }
 
-    fn canonicalize_use_target(&self, file_prefix: &str, mod_path: &[String], raw: &str) -> String {
-        let segs: Vec<&str> = raw.split("::").filter(|s| !s.is_empty()).collect();
+    fn has_local_binding(&self, mod_path: &[String], ident: &str) -> bool {
+        let q = qualify(mod_path, ident);
+        self.modules.contains_key(&q)
+            || self.structs.contains_key(&q)
+            || self.enums.contains_key(&q)
+            || self.fns_by_path.contains_key(&q)
+            || self.consts.contains_key(&q)
+            || self.type_aliases.contains_key(&q)
+    }
+
+    fn resolve_raw_use_target(
+        &self,
+        raw_by_mod: &RawImportMap,
+        scope: (&str, &[String]),
+        raw: &str,
+        leading_colon: bool,
+        visited: &mut HashSet<(String, Vec<String>, String)>,
+        depth: usize,
+    ) -> Vec<Vec<String>> {
+        let (file_prefix, mod_path) = scope;
+        let segs: Vec<String> = raw
+            .split("::")
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect();
         if segs.is_empty() {
-            return String::new();
+            return Vec::new();
         }
-        match segs[0] {
+        if leading_colon {
+            if !self.crate_name.is_empty() && segs[0] == self.crate_name {
+                return vec![segs[1..].to_vec()];
+            }
+            return vec![segs];
+        }
+
+        let expand_alias_in_scope =
+            |scope_crate: &str,
+             scope_mod: &[String],
+             alias: &str,
+             rest: &[String],
+             visited: &mut HashSet<(String, Vec<String>, String)>|
+             -> Option<Vec<Vec<String>>> {
+                if depth >= 16 {
+                    return None;
+                }
+                let imps = raw_by_mod.get(&(scope_crate.to_string(), scope_mod.to_vec()))?;
+                let entries = imps.get(alias)?;
+                let key = (scope_crate.to_string(), scope_mod.to_vec(), alias.to_string());
+                if !visited.insert(key.clone()) {
+                    return None;
+                }
+                let mut out = Vec::new();
+                for imp in entries {
+                    if !imp.vis.is_visible_from(file_prefix, mod_path) {
+                        continue;
+                    }
+                    for mut base in self.resolve_raw_use_target(
+                        raw_by_mod,
+                        (&imp.file_prefix, scope_mod),
+                        &imp.raw,
+                        imp.leading_colon,
+                        visited,
+                        depth + 1,
+                    ) {
+                        base.extend_from_slice(rest);
+                        if !out.contains(&base) {
+                            out.push(base);
+                        }
+                    }
+                }
+                visited.remove(&key);
+                if out.is_empty() { None } else { Some(out) }
+            };
+
+        match segs[0].as_str() {
             "crate" => {
-                let mut out = target_root(file_prefix, mod_path);
-                out.extend(segs[1..].iter().map(|s| (*s).to_string()));
-                out.join("::")
+                let root = target_root(file_prefix, mod_path);
+                if segs.len() >= 2
+                    && let Some(expanded) =
+                        expand_alias_in_scope(file_prefix, &root, &segs[1], &segs[2..], visited)
+                {
+                    return expanded;
+                }
+                let mut out = root;
+                out.extend_from_slice(&segs[1..]);
+                vec![out]
             }
             "self" => {
+                if segs.len() >= 2
+                    && let Some(expanded) =
+                        expand_alias_in_scope(file_prefix, mod_path, &segs[1], &segs[2..], visited)
+                {
+                    return expanded;
+                }
                 let mut out = mod_path.to_vec();
-                out.extend(segs[1..].iter().map(|s| (*s).to_string()));
-                out.join("::")
+                out.extend_from_slice(&segs[1..]);
+                vec![out]
             }
             "super" => {
-                let mut out = mod_path.to_vec();
+                let mut parent = mod_path.to_vec();
                 let mut rest = segs.as_slice();
-                while rest.first() == Some(&"super") {
-                    out.pop();
+                while rest.first().map(String::as_str) == Some("super") {
+                    parent.pop();
                     rest = &rest[1..];
                 }
-                out.extend(rest.iter().map(|s| (*s).to_string()));
-                out.join("::")
+                if !rest.is_empty()
+                    && let Some(expanded) =
+                        expand_alias_in_scope(file_prefix, &parent, &rest[0], &rest[1..], visited)
+                {
+                    return expanded;
+                }
+                parent.extend_from_slice(rest);
+                vec![parent]
             }
-            first if !self.crate_name.is_empty() && first == self.crate_name => {
-                segs[1..].join("::")
+            first => {
+                // 1. Check imports in the declaring module (skip if self-referential single alias).
+                if let Some(expanded) =
+                    expand_alias_in_scope(file_prefix, mod_path, first, &segs[1..], visited)
+                {
+                    return expanded;
+                }
+                // 2. Local child module or local item in the declaring module takes precedence over external crates.
+                if self.has_local_binding(mod_path, first) {
+                    let mut out = mod_path.to_vec();
+                    out.extend(segs);
+                    return vec![out];
+                }
+                // 3. Primary crate name or known external workspace/std crates.
+                if !self.crate_name.is_empty() && first == self.crate_name {
+                    return vec![segs[1..].to_vec()];
+                }
+                if self.known_crates.contains(first) || matches!(first, "std" | "core" | "alloc") {
+                    return vec![segs];
+                }
+                // 4. Fallback to relative path inside current module.
+                let mut out = mod_path.to_vec();
+                out.extend(segs);
+                vec![out]
             }
-            first
-                if self.known_crates.contains(first)
-                    || matches!(first, "std" | "core" | "alloc") =>
-            {
-                segs.join("::")
-            }
-            _ => qualify(mod_path, &segs.join("::")),
         }
     }
 
-    fn path_exists(&self, segs: &[String]) -> bool {
+    fn direct_item_vis(&self, segs: &[String], ns: Ns) -> Option<ItemVis> {
         if segs.is_empty() {
-            return false;
+            return None;
         }
         let key = segs.join("::");
-        if self.structs.contains_key(&key)
-            || self.enums.contains_key(&key)
-            || self.fns_by_path.contains_key(&key)
-            || self.consts.contains_key(&key)
-            || self.type_aliases.contains_key(&key)
-            || self.reexports.contains_key(&key)
-            || self.methods.contains_key(&key)
-        {
-            return true;
-        }
-        if segs.len() >= 2 {
-            let prefix = segs[..segs.len() - 1].join("::");
-            if self.structs.contains_key(&prefix)
-                || self.enums.contains_key(&prefix)
-                || self.reexports.contains_key(&prefix)
-            {
-                return true;
+        match ns {
+            Ns::Type => {
+                if let Some(st) = self.structs.get(&key) {
+                    return Some(st.vis.clone());
+                }
+                if let Some(en) = self.enums.get(&key) {
+                    return Some(en.vis.clone());
+                }
+                if self.type_aliases.contains_key(&key) {
+                    return Some(
+                        self.type_alias_vis
+                            .get(&key)
+                            .cloned()
+                            .unwrap_or(ItemVis::Public),
+                    );
+                }
+                if let Some(vis) = self.modules.get(&key) {
+                    return Some(vis.clone());
+                }
+                None
+            }
+            Ns::Value => {
+                if let Some(f) = self.fns_by_path.get(&key) {
+                    return Some(f.vis.clone());
+                }
+                if let Some(c) = self.consts.get(&key) {
+                    return Some(c.vis.clone());
+                }
+                if let Some(m) = self.methods.get(&key) {
+                    return Some(m.vis.clone());
+                }
+                if let Some(st) = self.structs.get(&key)
+                    && st.is_unit
+                {
+                    return Some(st.vis.clone());
+                }
+                if segs.len() >= 2 {
+                    let parent = segs[..segs.len() - 1].join("::");
+                    let member = &segs[segs.len() - 1];
+                    if let Some(en) = self.enums.get(&parent)
+                        && en.variants.iter().any(|v| v.name == *member)
+                    {
+                        return Some(en.vis.clone());
+                    }
+                }
+                None
             }
         }
-        false
     }
 
-    /// Follows chained `pub use` re-exports (including module and glob re-exports) to the canonical path.
-    pub fn expand_reexports(&self, mut segs: Vec<String>) -> Vec<String> {
-        if segs.is_empty() || (self.reexports.is_empty() && self.glob_reexports.is_empty()) {
-            return segs;
+    fn resolve_path_in_ns(
+        &self,
+        segs: &[String],
+        ns: Ns,
+        viewer: Option<(&str, &[String])>,
+        visited: &mut HashSet<(Vec<String>, Ns)>,
+        failed: &mut FailedResolveSet,
+        depth: usize,
+    ) -> Option<Vec<String>> {
+        if segs.is_empty() || depth >= 16 {
+            return None;
         }
-        for _ in 0..16 {
-            let mut replaced = false;
-            // 1. Direct `pub use` prefix match (longest prefix wins).
-            for end in (1..=segs.len()).rev() {
-                let prefix = segs[..end].join("::");
-                if let Some(target) = self.reexports.get(&prefix)
-                    && target != &prefix
-                {
-                    let mut next: Vec<String> = target
-                        .split("::")
-                        .filter(|s| !s.is_empty())
-                        .map(String::from)
-                        .collect();
-                    next.extend_from_slice(&segs[end..]);
-                    segs = next;
-                    replaced = true;
-                    break;
+        let state = (segs.to_vec(), ns);
+        let fail_key = (
+            segs.to_vec(),
+            ns,
+            viewer.map(|(c, m)| (c.to_string(), m.to_vec())),
+        );
+        if failed.contains(&fail_key) || !visited.insert(state.clone()) {
+            return None;
+        }
+
+        // 1. Direct local definition in the requested namespace.
+        if let Some(vis) = self.direct_item_vis(segs, ns) {
+            visited.remove(&state);
+            if viewer.is_none_or(|(vc, vm)| vis.is_visible_from(vc, vm)) {
+                return Some(segs.to_vec());
+            }
+            // A local binding in the same namespace shadows globs even when inaccessible.
+            failed.insert(fail_key);
+            return None;
+        }
+
+        // 2. Named `pub use` re-exports (longest prefix first; supports multiple namespaces per spelling).
+        for end in (1..=segs.len()).rev() {
+            let prefix = segs[..end].join("::");
+            if let Some(entries) = self.reexports.get(&prefix) {
+                for entry in entries {
+                    if let Some((vc, vm)) = viewer
+                        && !entry.vis.is_visible_from(vc, vm)
+                    {
+                        continue;
+                    }
+                    let mut cand = entry.target.clone();
+                    cand.extend_from_slice(&segs[end..]);
+                    if cand == segs {
+                        continue;
+                    }
+                    let next_viewer = Some((entry.from_crate.as_str(), entry.from_mod.as_slice()));
+                    if let Some(resolved) =
+                        self.resolve_path_in_ns(&cand, ns, next_viewer, visited, failed, depth + 1)
+                    {
+                        visited.remove(&state);
+                        return Some(resolved);
+                    }
                 }
             }
-            if replaced {
-                continue;
-            }
-            // 2. Glob `pub use mod::*;` match when direct lookup did not hit an item.
-            if !self.glob_reexports.is_empty() && !self.path_exists(&segs) {
-                'glob: for split in (0..segs.len()).rev() {
-                    let mod_key = segs[..split].join("::");
-                    if let Some(targets) = self.glob_reexports.get(&mod_key) {
-                        for target in targets {
-                            let mut cand: Vec<String> = target
-                                .split("::")
-                                .filter(|s| !s.is_empty())
-                                .map(String::from)
-                                .collect();
-                            cand.extend_from_slice(&segs[split..]);
-                            if cand != segs && self.path_exists(&cand) {
-                                segs = cand;
-                                replaced = true;
-                                break 'glob;
+        }
+
+        // 3. Glob `pub use mod::*;` re-exports (checked only when no direct or named binding matched in `ns`).
+        if !self.glob_reexports.is_empty() {
+            for split in (0..segs.len()).rev() {
+                if segs.len() - split >= 2 && self.direct_item_vis(&segs[..=split], Ns::Type).is_some() {
+                    // `segs[..=split]` is already a direct module/type in `segs[..split]`;
+                    // globs in `segs[..split]` cannot shadow it.
+                    continue;
+                }
+                let mod_key = segs[..split].join("::");
+                if let Some(globs) = self.glob_reexports.get(&mod_key) {
+                    for glob in globs {
+                        if let Some((vc, vm)) = viewer
+                            && !glob.vis.is_visible_from(vc, vm)
+                        {
+                            continue;
+                        }
+                        let glob_viewer = Some((glob.from_crate.as_str(), glob.from_mod.as_slice()));
+                        if segs.len() - split == 1 {
+                            let mut cand = glob.target.clone();
+                            cand.push(segs[split].clone());
+                            if cand != segs
+                                && let Some(resolved) = self.resolve_path_in_ns(
+                                    &cand,
+                                    ns,
+                                    glob_viewer,
+                                    visited,
+                                    failed,
+                                    depth + 1,
+                                )
+                            {
+                                visited.remove(&state);
+                                return Some(resolved);
+                            }
+                        } else {
+                            // The glob imports the first segment after `split` (module or type in Ns::Type);
+                            // once visibly imported, resolve the remaining segments against it.
+                            let mut head = glob.target.clone();
+                            head.push(segs[split].clone());
+                            if let Some(mut resolved_head) = self.resolve_path_in_ns(
+                                &head,
+                                Ns::Type,
+                                glob_viewer,
+                                visited,
+                                failed,
+                                depth + 1,
+                            ) {
+                                resolved_head.extend_from_slice(&segs[split + 1..]);
+                                if resolved_head != segs
+                                    && let Some(resolved) = self.resolve_path_in_ns(
+                                        &resolved_head,
+                                        ns,
+                                        viewer,
+                                        visited,
+                                        failed,
+                                        depth + 1,
+                                    )
+                                {
+                                    visited.remove(&state);
+                                    return Some(resolved);
+                                }
                             }
                         }
                     }
                 }
             }
-            if !replaced {
-                break;
-            }
         }
-        segs
+
+        visited.remove(&state);
+        failed.insert(fail_key);
+        None
     }
 
-    fn canonicalize_reexported_impls(&mut self) {
-        if self.reexports.is_empty() && self.glob_reexports.is_empty() {
-            return;
+    /// Follows chained `pub use` re-exports (including module and glob re-exports) in a specific namespace.
+    pub fn expand_reexports_ns(&self, segs: Vec<String>, ns: Ns) -> Vec<String> {
+        if segs.is_empty() || (self.reexports.is_empty() && self.glob_reexports.is_empty()) {
+            return segs;
         }
-        let old_methods = std::mem::take(&mut self.methods);
-        for (mkey, mut entry) in old_methods {
-            if let Some(owner) = &entry.owner_type {
-                let segs: Vec<String> = owner.split("::").map(String::from).collect();
-                let expanded = self.expand_reexports(segs).join("::");
-                if expanded != *owner {
-                    let m_name = entry.item.sig.ident.to_string();
-                    entry.owner_type = Some(expanded.clone());
-                    let new_key = format!("{expanded}::{m_name}");
-                    if self.ambiguous_methods.contains(&new_key)
-                        || self.methods.contains_key(&new_key)
-                    {
-                        self.methods.remove(&new_key);
-                        self.ambiguous_methods.insert(new_key);
-                    } else {
-                        self.methods.insert(new_key, entry);
+        let mut visited = HashSet::new();
+        let mut failed = HashSet::new();
+        self.resolve_path_in_ns(&segs, ns, None, &mut visited, &mut failed, 0)
+            .unwrap_or(segs)
+    }
+
+    fn resolve_impl_owner(
+        &self,
+        file: &Path,
+        mod_path: &[String],
+        ty_segs: &[String],
+        leading_colon: bool,
+    ) -> String {
+        if leading_colon {
+            let stripped = if !self.crate_name.is_empty()
+                && ty_segs.first().map(String::as_str) == Some(self.crate_name.as_str())
+            {
+                ty_segs[1..].to_vec()
+            } else {
+                ty_segs.to_vec()
+            };
+            return self.expand_reexports_ns(stripped, Ns::Type).join("::");
+        }
+        let (norm, rooted) = self.normalize_path_flagged(file, mod_path, ty_segs, Ns::Type);
+        if rooted {
+            return norm.join("::");
+        }
+        let local_segs: Vec<String> = mod_path
+            .iter()
+            .cloned()
+            .chain(norm.iter().cloned())
+            .collect();
+        let local = self.expand_reexports_ns(local_segs, Ns::Type).join("::");
+        if self.structs.contains_key(&local) || self.enums.contains_key(&local) {
+            return local;
+        }
+        let root_cand = self.expand_reexports_ns(norm, Ns::Type).join("::");
+        if self.structs.contains_key(&root_cand) || self.enums.contains_key(&root_cand) {
+            return root_cand;
+        }
+        local
+    }
+
+    fn finalize(&mut self) {
+        // Pass 1: Resolve all `use` declarations (imports, named re-exports, glob re-exports)
+        // in their declaring scopes after all items and modules are indexed.
+        let pending_uses = std::mem::take(&mut self.pending_uses);
+        let mut raw_by_mod: RawImportMap = HashMap::new();
+        for pu in &pending_uses {
+            let scope_map = raw_by_mod
+                .entry((pu.file_prefix.clone(), pu.mod_path.clone()))
+                .or_default();
+            for (alias, raw_path) in &pu.pairs {
+                scope_map.entry(alias.clone()).or_default().push(RawImport {
+                    raw: raw_path.clone(),
+                    leading_colon: pu.leading_colon,
+                    file_prefix: pu.file_prefix.clone(),
+                    vis: pu.vis.clone(),
+                });
+            }
+        }
+
+        for pu in pending_uses {
+            let is_reexport = !matches!(pu.vis, ItemVis::Private { .. });
+            for (alias, raw_path) in &pu.pairs {
+                let mut visited = HashSet::new();
+                // Prevent direct self-cycle if an alias has the same name as the first segment.
+                visited.insert((
+                    pu.file_prefix.clone(),
+                    pu.mod_path.clone(),
+                    alias.clone(),
+                ));
+                let targets = self.resolve_raw_use_target(
+                    &raw_by_mod,
+                    (&pu.file_prefix, &pu.mod_path),
+                    raw_path,
+                    pu.leading_colon,
+                    &mut visited,
+                    0,
+                );
+                let imp_list = self
+                    .imports
+                    .entry(pu.mod_key.clone())
+                    .or_default()
+                    .entry(alias.clone())
+                    .or_default();
+                let exported = qualify(&pu.mod_path, alias);
+                for target in targets {
+                    if target.is_empty() {
+                        continue;
                     }
-                    continue;
+                    if !imp_list.contains(&target) {
+                        imp_list.push(target.clone());
+                    }
+                    if is_reexport {
+                        let target_str = target.join("::");
+                        if exported != target_str {
+                            let list = self.reexports.entry(exported.clone()).or_default();
+                            if !list.iter().any(|e| e.target == target && e.vis == pu.vis) {
+                                list.push(ReexportEntry {
+                                    target,
+                                    vis: pu.vis.clone(),
+                                    from_crate: pu.file_prefix.clone(),
+                                    from_mod: pu.mod_path.clone(),
+                                });
+                            }
+                        }
+                    }
                 }
             }
-            if self.ambiguous_methods.contains(&mkey) || self.methods.contains_key(&mkey) {
-                self.methods.remove(&mkey);
-                self.ambiguous_methods.insert(mkey);
-            } else {
-                self.methods.insert(mkey, entry);
+            if is_reexport {
+                let mod_prefix = pu.mod_path.join("::");
+                for raw_glob in &pu.globs {
+                    let mut visited = HashSet::new();
+                    let targets = self.resolve_raw_use_target(
+                        &raw_by_mod,
+                        (&pu.file_prefix, &pu.mod_path),
+                        raw_glob,
+                        pu.leading_colon,
+                        &mut visited,
+                        0,
+                    );
+                    for target in targets {
+                        if target.is_empty() {
+                            continue;
+                        }
+                        if target.join("::") != mod_prefix {
+                            let entry = self.glob_reexports.entry(mod_prefix.clone()).or_default();
+                            if !entry.iter().any(|g| g.target == target && g.vis == pu.vis) {
+                                entry.push(GlobReexportEntry {
+                                    target,
+                                    vis: pu.vis.clone(),
+                                    from_crate: pu.file_prefix.clone(),
+                                    from_mod: pu.mod_path.clone(),
+                                });
+                            }
+                        }
+                    }
+                }
             }
         }
-        let next_peq: HashSet<String> = self
-            .manual_partial_eq
-            .iter()
-            .flat_map(|item| {
-                let segs: Vec<String> = item.split("::").map(String::from).collect();
-                [item.clone(), self.expand_reexports(segs).join("::")]
-            })
-            .collect();
-        let next_clone: HashSet<String> = self
-            .manual_clone
-            .iter()
-            .flat_map(|item| {
-                let segs: Vec<String> = item.split("::").map(String::from).collect();
-                [item.clone(), self.expand_reexports(segs).join("::")]
-            })
-            .collect();
-        self.manual_partial_eq = next_peq;
-        self.manual_clone = next_clone;
+
+        // Pass 2a: Resolve inherent `impl` owners after all items, imports, and globs are indexed.
+        let pending_impls = std::mem::take(&mut self.pending_inherent_impls);
+        for imp in pending_impls {
+            let file_prefix = self
+                .file_crate
+                .get(&imp.file)
+                .map(String::as_str)
+                .unwrap_or("")
+                .to_string();
+            let q_ty = self.resolve_impl_owner(
+                &imp.file,
+                &imp.mod_path,
+                &imp.ty_segs,
+                imp.leading_colon,
+            );
+            for (m_name, item_fn) in imp.methods {
+                let vis = parse_vis(&item_fn.vis, &file_prefix, &imp.mod_path);
+                let entry = FnEntry {
+                    file: imp.file.clone(),
+                    module_path: imp.mod_path.clone(),
+                    owner_type: Some(q_ty.clone()),
+                    vis,
+                    item: item_fn,
+                };
+                let mkey = format!("{q_ty}::{m_name}");
+                if self.ambiguous_methods.contains(&mkey) || self.methods.contains_key(&mkey) {
+                    self.methods.remove(&mkey);
+                    self.ambiguous_methods.insert(mkey);
+                } else {
+                    self.methods.insert(mkey, entry);
+                }
+            }
+        }
+
+        // Pass 2b: Resolve manual `PartialEq` and `Clone` impl owners without expanding bare markers.
+        let pending_traits = std::mem::take(&mut self.pending_manual_traits);
+        for tr in pending_traits {
+            let q_ty =
+                self.resolve_impl_owner(&tr.file, &tr.mod_path, &tr.ty_segs, tr.leading_colon);
+            let known_target = self.structs.contains_key(&q_ty) || self.enums.contains_key(&q_ty);
+            if tr.is_partial_eq {
+                self.manual_partial_eq.insert(q_ty);
+                if !known_target && let Some(bare) = tr.ty_segs.last() {
+                    self.manual_partial_eq_bare.insert(bare.clone());
+                }
+            } else {
+                self.manual_clone.insert(q_ty);
+                if !known_target && let Some(bare) = tr.ty_segs.last() {
+                    self.manual_clone_bare.insert(bare.clone());
+                }
+            }
+        }
     }
 
     fn normalize_path_flagged(
@@ -1029,21 +1511,22 @@ impl CrateIndex {
         file: &Path,
         mod_path: &[String],
         segs: &[String],
+        ns: Ns,
     ) -> (Vec<String>, bool) {
         let first = segs[0].as_str();
         let file_prefix = self.file_crate.get(file).map(String::as_str).unwrap_or("");
         if first == "crate" {
             let mut out = target_root(file_prefix, mod_path);
             out.extend_from_slice(&segs[1..]);
-            return (self.expand_reexports(out), true);
+            return (self.expand_reexports_ns(out, ns), true);
         }
         if !self.crate_name.is_empty() && first == self.crate_name {
-            return (self.expand_reexports(segs[1..].to_vec()), true);
+            return (self.expand_reexports_ns(segs[1..].to_vec(), ns), true);
         }
         if first == "self" {
             let mut out = mod_path.to_vec();
             out.extend_from_slice(&segs[1..]);
-            return (self.expand_reexports(out), true);
+            return (self.expand_reexports_ns(out, ns), true);
         }
         if first == "super" {
             let mut out = mod_path.to_vec();
@@ -1053,27 +1536,39 @@ impl CrateIndex {
                 rest = &rest[1..];
             }
             out.extend_from_slice(rest);
-            return (self.expand_reexports(out), true);
+            return (self.expand_reexports_ns(out, ns), true);
         }
         // Only check imports in the current module (in Rust, inline child mods do NOT inherit parent `use`s).
         let key = module_key(file, mod_path);
         if let Some(imps) = self.imports.get(&key)
-            && let Some(target) = imps.get(first)
+            && let Some(targets) = imps.get(first)
         {
-            let mut out: Vec<String> = if let Some(rest) = target.strip_prefix("crate::") {
-                let mut v = target_root(file_prefix, mod_path);
-                v.extend(rest.split("::").filter(|s| !s.is_empty()).map(String::from));
-                v
-            } else {
-                let stripped = strip_crate_prefix(target, &self.crate_name);
-                stripped
-                    .split("::")
-                    .filter(|s| !s.is_empty())
-                    .map(String::from)
-                    .collect()
-            };
-            out.extend_from_slice(&segs[1..]);
-            return (self.expand_reexports(out), true);
+            // A local binding in the requested namespace is not shadowed by an import in another namespace.
+            if segs.len() == 1 {
+                let mut local = mod_path.to_vec();
+                local.push(first.to_string());
+                if self.direct_item_vis(&local, ns).is_some() {
+                    return (segs.to_vec(), false);
+                }
+            }
+            let mut fallback: Option<Vec<String>> = None;
+            for target in targets {
+                let mut cand = target.clone();
+                cand.extend_from_slice(&segs[1..]);
+                let mut visited = HashSet::new();
+                let mut failed = HashSet::new();
+                if let Some(resolved) =
+                    self.resolve_path_in_ns(&cand, ns, None, &mut visited, &mut failed, 0)
+                {
+                    return (resolved, true);
+                }
+                if fallback.is_none() {
+                    fallback = Some(cand);
+                }
+            }
+            if let Some(fb) = fallback {
+                return (self.expand_reexports_ns(fb, ns), true);
+            }
         }
         (segs.to_vec(), false)
     }
@@ -1162,18 +1657,6 @@ fn discover_workspace_deps(root: &Path, primary_crate: &str) -> Vec<(String, Pat
         }
     }
     result
-}
-
-fn strip_crate_prefix<'a>(path: &'a str, crate_name: &str) -> &'a str {
-    if let Some(rest) = path.strip_prefix("crate::") {
-        return rest;
-    }
-    if !crate_name.is_empty()
-        && let Some(rest) = path.strip_prefix(&format!("{crate_name}::"))
-    {
-        return rest;
-    }
-    path
 }
 
 pub fn module_key(file: &Path, mod_path: &[String]) -> String {
@@ -1318,9 +1801,69 @@ fn has_derive(attrs: &[Attribute], trait_name: &str) -> bool {
     false
 }
 
-fn type_path_segs(ty: &Type) -> Option<Vec<String>> {
+fn parse_vis(vis: &syn::Visibility, file_prefix: &str, mod_path: &[String]) -> ItemVis {
+    match vis {
+        syn::Visibility::Public(_) => ItemVis::Public,
+        syn::Visibility::Inherited => ItemVis::Private {
+            crate_id: file_prefix.to_string(),
+            scope: mod_path.to_vec(),
+        },
+        syn::Visibility::Restricted(vr) => {
+            let segs: Vec<String> = vr
+                .path
+                .segments
+                .iter()
+                .map(|s| s.ident.to_string())
+                .collect();
+            match segs.first().map(String::as_str) {
+                Some("crate") if segs.len() == 1 => ItemVis::Crate(file_prefix.to_string()),
+                Some("crate") => {
+                    let mut scope = target_root(file_prefix, mod_path);
+                    scope.extend_from_slice(&segs[1..]);
+                    ItemVis::Restricted {
+                        crate_id: file_prefix.to_string(),
+                        scope,
+                    }
+                }
+                Some("self") => {
+                    let mut scope = mod_path.to_vec();
+                    scope.extend_from_slice(&segs[1..]);
+                    ItemVis::Restricted {
+                        crate_id: file_prefix.to_string(),
+                        scope,
+                    }
+                }
+                Some("super") => {
+                    let min_len = target_root(file_prefix, mod_path).len();
+                    let mut scope = mod_path.to_vec();
+                    let mut rest = segs.as_slice();
+                    while rest.first().map(String::as_str) == Some("super") {
+                        if scope.len() > min_len {
+                            scope.pop();
+                        }
+                        rest = &rest[1..];
+                    }
+                    scope.extend_from_slice(rest);
+                    ItemVis::Restricted {
+                        crate_id: file_prefix.to_string(),
+                        scope,
+                    }
+                }
+                _ => ItemVis::Restricted {
+                    crate_id: file_prefix.to_string(),
+                    scope: segs,
+                },
+            }
+        }
+    }
+}
+
+fn type_path_segs_flagged(ty: &Type) -> Option<(Vec<String>, bool)> {
     if let Type::Path(tp) = ty {
-        Some(tp.path.segments.iter().map(|s| s.ident.to_string()).collect())
+        Some((
+            tp.path.segments.iter().map(|s| s.ident.to_string()).collect(),
+            tp.path.leading_colon.is_some(),
+        ))
     } else {
         None
     }

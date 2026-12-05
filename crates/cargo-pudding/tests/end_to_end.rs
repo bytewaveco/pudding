@@ -133,7 +133,9 @@ fn non_terminating_rejected(n: i64) {
 
     assert!(!out.status.success(), "fixtures contain failing laws");
     let stdout = String::from_utf8_lossy(&out.stdout);
-    let report: serde_json::Value = serde_json::from_str(&stdout).expect("valid JSON");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let report: serde_json::Value = serde_json::from_str(&stdout)
+        .unwrap_or_else(|e| panic!("valid JSON ({e}); stdout={stdout:?}; stderr={stderr:?}"));
     let laws = report["laws"].as_array().unwrap();
 
     let find = |prefix: &str| {
@@ -477,7 +479,9 @@ fn false_fold_unwrapped_acc(xs: Vec<i64>) {
 
     assert!(!out.status.success(), "fixtures contain failing laws");
     let stdout = String::from_utf8_lossy(&out.stdout);
-    let report: serde_json::Value = serde_json::from_str(&stdout).expect("valid JSON");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let report: serde_json::Value = serde_json::from_str(&stdout)
+        .unwrap_or_else(|e| panic!("valid JSON ({e}); stdout={stdout:?}; stderr={stderr:?}"));
     let laws = report["laws"].as_array().unwrap();
 
     let find = |name: &str| {
@@ -657,7 +661,9 @@ fn false_signed_shr_nonneg(x: i8) {
 
     assert!(!out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
-    let report: serde_json::Value = serde_json::from_str(&stdout).expect("valid JSON");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let report: serde_json::Value = serde_json::from_str(&stdout)
+        .unwrap_or_else(|e| panic!("valid JSON ({e}); stdout={stdout:?}; stderr={stderr:?}"));
     let laws = report["laws"].as_array().unwrap();
 
     let find = |prefix: &str| {
@@ -1006,7 +1012,9 @@ fn sampled_symbolic_non_scalar_vec_param(xs: Vec<policy::Suite>) {
 
     assert!(!out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
-    let report: serde_json::Value = serde_json::from_str(&stdout).expect("valid JSON");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let report: serde_json::Value = serde_json::from_str(&stdout)
+        .unwrap_or_else(|e| panic!("valid JSON ({e}); stdout={stdout:?}; stderr={stderr:?}"));
     let laws = report["laws"].as_array().unwrap();
 
     let find = |prefix: &str| {
@@ -1031,4 +1039,337 @@ fn sampled_symbolic_non_scalar_vec_param(xs: Vec<policy::Suite>) {
 
     let non_scalar_param = find("SAMPLED: symbolic non-scalar Vec parameter refused");
     assert_eq!(non_scalar_param["status"], "skipped", "non_scalar_param: {non_scalar_param}");
+}
+
+#[test]
+fn proves_review_soundness_and_resolution_regressions() {
+    if pudding_core::lean::find_lean(Some(&workspace_root())).is_none() {
+        eprintln!("skipping regression test: Lean not installed");
+        return;
+    }
+
+    let ws = tempfile::tempdir().unwrap();
+    let pudding_path = workspace_root().join("crates/pudding");
+    let dep_dir = ws.path().join("dep");
+    let app_dir = ws.path().join("app");
+    fs::create_dir_all(dep_dir.join("src")).unwrap();
+    fs::create_dir_all(app_dir.join("src")).unwrap();
+
+    fs::write(
+        ws.path().join("Cargo.toml"),
+        r#"[workspace]
+members = ["dep", "app"]
+resolver = "2"
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dep_dir.join("Cargo.toml"),
+        r#"[package]
+name = "dep"
+version = "0.1.0"
+edition = "2024"
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dep_dir.join("src/lib.rs"),
+        r#"pub fn run() -> u8 { 99 }
+"#,
+    )
+    .unwrap();
+    fs::write(
+        app_dir.join("Cargo.toml"),
+        format!(
+            r#"[package]
+name = "app"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+dep = {{ path = "../dep" }}
+pudding = {{ path = {:?} }}
+"#,
+            pudding_path
+        ),
+    )
+    .unwrap();
+    fs::write(
+        app_dir.join("src/lib.rs"),
+        r#"pub mod defs {
+    pub fn run() -> u8 { 17 }
+}
+
+// Thread 1: private `use` alias resolved in declaring scope for `pub use`
+use crate::defs as local;
+pub use self::local::run as exposed;
+
+// Thread 2: unqualified child `mod dep` vs explicit external crate `::dep`
+pub mod facade {
+    pub mod dep {
+        pub fn run() -> u8 { 1 }
+    }
+    pub use dep::run as exported;
+    pub use ::dep::run as ext_exported;
+}
+
+// Thread 3: enum glob must not block later module glob for non-variants
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Status {
+    Ready,
+}
+pub mod funcs {
+    pub fn from_funcs() -> u8 { 23 }
+    pub fn val_or_type() -> u8 { 11 }
+}
+pub use Status::*;
+pub use funcs::*;
+
+// Thread 4: named re-exports separated by namespace
+pub mod types {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum NsEnum {
+        One,
+        Two,
+    }
+}
+pub fn ns_item() -> u8 { 7 }
+pub use types::NsEnum as ns_item;
+
+// Thread 5: named struct in type ns must not shadow glob fn in value ns
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct val_or_type {
+    pub v: u8,
+}
+
+// Thread 6a: chained glob re-exports a -> b::* -> c::*
+pub mod c {
+    pub fn deep() -> u8 { 42 }
+}
+pub mod b {
+    pub use crate::c::*;
+}
+pub mod a {
+    pub use crate::b::*;
+}
+
+// Thread 6b: private item in earlier glob must not shadow public item in later glob
+pub mod hidden {
+    fn secret() -> u8 { 1 }
+    pub fn helper() -> u8 { secret() }
+}
+pub mod api {
+    pub fn secret() -> u8 { 2 }
+}
+pub use hidden::*;
+pub use api::*;
+
+// Thread 7: bare manual PartialEq marker must not poison re-exported type
+pub mod manual {
+    pub struct T {
+        pub x: u8,
+    }
+    impl PartialEq for T {
+        fn eq(&self, _: &Self) -> bool { false }
+    }
+}
+pub mod other {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct U {
+        pub x: u8,
+    }
+}
+pub use other::U as T;
+
+// Thread 8: deferred impl owner resolution (local struct shadows earlier glob)
+pub mod fallback {
+    pub struct Late;
+}
+pub use fallback::*;
+impl crate::Late {
+    pub fn tag() -> u8 { 5 }
+}
+pub struct Late;
+
+// Thread 9 & 11 helpers
+pub mod m {
+    pub fn value() -> u8 { 2 }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum E {
+    A,
+    B,
+}
+
+pub fn is_pick(e: E) -> bool {
+    use crate::E::A as Pick;
+    match e {
+        Pick => true,
+        E::B => false,
+    }
+}
+
+// Thread 12: divisor evaluation may early-return via `?`
+pub fn safe_sat_div(d: Option<i8>) -> Option<i8> {
+    if d == Some(0) {
+        return None;
+    }
+    Some(1i8.saturating_div(d?))
+}
+
+pub fn safe_wrap_div_rem(d: Option<i8>) -> Option<(i8, i8)> {
+    if d == Some(0) {
+        return None;
+    }
+    let q = 7i8.wrapping_div(d?);
+    let r = 7i8.wrapping_rem(d?);
+    Some((q, r))
+}
+
+#[pudding::law(name = "PROVED: re-export namespaces, visibility, globs, and deferred impls")]
+fn proved_resolution_regressions(x: u8) {
+    assert_eq!(crate::exposed(), 17u8);
+    assert_eq!(crate::facade::exported(), 1u8);
+    assert_eq!(crate::facade::ext_exported(), 99u8);
+    assert_eq!(crate::from_funcs(), 23u8);
+    assert_eq!(crate::ns_item(), 7u8);
+    assert_eq!(crate::ns_item::One, types::NsEnum::One);
+    assert_eq!(crate::val_or_type(), 11u8);
+    assert_eq!(val_or_type { v: x }.v, x);
+    assert_eq!(crate::a::deep(), 42u8);
+    assert_eq!(crate::secret(), 2u8);
+    assert_eq!(other::U { x }, other::U { x });
+    assert_eq!(crate::Late::tag(), 5u8);
+}
+
+#[pudding::law(name = "PROVED: block-hoisted use and renamed unit variant pattern")]
+fn proved_hoisted_use_and_renamed_variant() {
+    assert_eq!(selected(), 2u8);
+    use crate::m::value as selected;
+    assert!(is_pick(E::A));
+    assert!(!is_pick(E::B));
+}
+
+#[pudding::law(name = "FALSE: renamed unit variant must not match E::B")]
+fn false_renamed_variant() {
+    assert!(is_pick(E::B));
+}
+
+#[pudding::law(name = "PROVED: shift literal i32 default and typed shift")]
+fn proved_shift_default() {
+    assert!((1 << 31) < 0);
+    assert!((1 << 31) >= 0u64);
+}
+
+#[pudding::law(name = "FALSE: unsuffixed 1 << 31 is negative i32::MIN")]
+fn false_unsuffixed_shift_positive() {
+    assert!((1 << 31) >= 0);
+}
+
+#[pudding::law(name = "PROVED: saturating/wrapping div after `?` guard recomputation")]
+fn proved_div_after_try(d: Option<i8>) {
+    match d {
+        None | Some(0) => {
+            assert_eq!(safe_sat_div(d), None);
+            assert_eq!(safe_wrap_div_rem(d), None);
+        }
+        Some(v) => {
+            assert_eq!(safe_sat_div(d), Some(1i8.saturating_div(v)));
+            assert_eq!(safe_wrap_div_rem(d), Some((7i8.wrapping_div(v), 7i8.wrapping_rem(v))));
+        }
+    }
+}
+
+#[pudding::law(name = "PROVED: fixed iterator map laziness, scalar collect interop, and advancing any")]
+fn proved_fixed_iter_regressions(a: u8, b: u8) {
+    // Thread 13: scalar collect interoperates with ordinary Vec<u8>, including empty input
+    let collected: Vec<u8> = vec![(a,)].into_iter().map(|p| p.0).collect::<Vec<u8>>();
+    assert_eq!(collected, vec![a]);
+    let empty: Vec<(u8,)> = vec![];
+    let empty_u8 = empty.into_iter().map(|p| p.0).collect::<Vec<u8>>();
+    assert_eq!(empty_u8, Vec::<u8>::new());
+
+    // Thread 14: advancing reusable iterator on any/all/find
+    let mut it = vec![(1u8,)].into_iter();
+    assert!(it.any(|p| p.0 == 1));
+    assert!(!it.any(|p| p.0 == 1));
+
+    let mut it2 = vec![(a,), (b,)].into_iter();
+    let r1 = it2.any(|p| p.0 == 1);
+    let r2 = it2.any(|p| p.0 == 2);
+    assert_eq!(r1, a == 1 || b == 1);
+    assert_eq!(r2, a == 1 && b == 2);
+
+    // Thread 15: unconsumed map does not execute closure
+    let mut hit = false;
+    let _ = vec![(1u8,)].into_iter().map(|p| {
+        hit = true;
+        p
+    });
+    assert!(!hit);
+}
+
+#[pudding::law(name = "FALSE: unconsumed fixed iter map must not set outer flag")]
+fn false_eager_map_side_effect() {
+    let mut hit = false;
+    let _ = vec![(1u8,)].into_iter().map(|p| {
+        hit = true;
+        p
+    });
+    assert!(hit);
+}
+
+#[pudding::law(name = "FALSE: second any on single-element fixed iter is false")]
+fn false_second_any_reused_iter() {
+    let mut it = vec![(1u8,)].into_iter();
+    assert!(it.any(|p| p.0 == 1));
+    assert!(it.any(|p| p.0 == 1));
+}
+"#,
+    )
+    .unwrap();
+
+    let out = Command::new(bin())
+        .arg("--no-cross-check")
+        .arg("--no-cache")
+        .arg("--reporter")
+        .arg("json")
+        .arg(&app_dir)
+        .output()
+        .expect("run cargo-pudding on regression suite");
+
+    assert!(!out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let report: serde_json::Value = serde_json::from_str(&stdout)
+        .unwrap_or_else(|e| panic!("valid JSON ({e}); stdout={stdout:?}; stderr={stderr:?}"));
+    let laws = report["laws"].as_array().unwrap();
+
+    let find = |prefix: &str| {
+        laws.iter()
+            .find(|l| l["name"].as_str().unwrap().starts_with(prefix))
+            .unwrap_or_else(|| panic!("missing law {prefix} in {stdout}"))
+    };
+
+    for name in [
+        "PROVED: re-export namespaces",
+        "PROVED: block-hoisted use",
+        "PROVED: shift literal i32 default",
+        "PROVED: saturating/wrapping div after `?`",
+        "PROVED: fixed iterator map laziness",
+    ] {
+        let l = find(name);
+        assert_eq!(l["status"], "proved", "expected proved for {name}: {l}");
+    }
+
+    for name in [
+        "FALSE: renamed unit variant",
+        "FALSE: unsuffixed 1 << 31",
+        "FALSE: unconsumed fixed iter map",
+        "FALSE: second any on single-element fixed iter",
+    ] {
+        let l = find(name);
+        assert_eq!(l["status"], "failed", "expected failed for {name}: {l}");
+    }
 }
