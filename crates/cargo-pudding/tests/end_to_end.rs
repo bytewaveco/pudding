@@ -1191,6 +1191,85 @@ impl crate::Late {
 }
 pub struct Late;
 
+// Second-pass review regressions:
+// 1. `self` re-export stays out of value namespace
+pub mod src_both {
+    pub mod both {
+        pub fn inner() -> u8 { 10 }
+    }
+    pub fn both() -> u8 { 1 }
+}
+pub mod fallback_pick {
+    pub fn pick_ns() -> u8 { 2 }
+}
+pub use src_both::both::{self as pick_ns};
+pub use fallback_pick::*;
+
+// 2. Private glob import resolves in declaring scope
+mod priv_glob_src {
+    pub fn priv_glob_fn() -> u8 { 31 }
+}
+mod other_priv_glob {
+    pub fn priv_glob_fn() -> u8 { 99 }
+}
+use priv_glob_src::*;
+
+// 3. Expanded `Self::value()` in `impl crate::RootSelf` inside `mod inner`
+pub struct RootSelf;
+impl RootSelf {
+    pub fn value() -> u8 { 20 }
+}
+pub mod inner_self {
+    pub struct RootSelf;
+    impl RootSelf {
+        pub fn value() -> u8 { 10 }
+    }
+    impl crate::RootSelf {
+        pub fn check_self() -> u8 {
+            Self::value()
+        }
+    }
+}
+
+// 4. Type alias RHS resolved in declaration scope (no infinite loop when shadowed by local use)
+pub mod alias_defs {
+    pub type Byte = u8;
+    pub type Alias = Byte;
+}
+
+// 5. Block-local `use ::dep::run` vs `use dep::run` inside `facade`
+pub mod facade_block_use {
+    pub mod dep {
+        pub fn run() -> u8 { 1 }
+    }
+    pub fn check_ext() -> u8 {
+        use ::dep::run as ext_pick;
+        ext_pick()
+    }
+    pub fn check_loc() -> u8 {
+        use dep::run as loc_pick;
+        loc_pick()
+    }
+}
+
+// 6. Re-exported unit & tuple variant aliases
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TupleE {
+    A(u8),
+    B,
+}
+pub use E::A as PickUnit;
+pub use TupleE::A as PickTuple;
+
+// 7. Recursive helper with overflow called inside mapped `.find()`
+pub fn rec_overflow(n: u8) -> u8 {
+    if n == 0 {
+        255u8 + n + 1u8
+    } else {
+        rec_overflow(n - 1)
+    }
+}
+
 // Thread 9 & 11 helpers
 pub mod m {
     pub fn value() -> u8 { 2 }
@@ -1241,6 +1320,45 @@ fn proved_resolution_regressions(x: u8) {
     assert_eq!(crate::secret(), 2u8);
     assert_eq!(other::U { x }, other::U { x });
     assert_eq!(crate::Late::tag(), 5u8);
+    assert_eq!(crate::pick_ns(), 2u8);
+    assert_eq!(crate::pick_ns::inner(), 10u8);
+    assert_eq!(self::priv_glob_fn(), 31u8);
+    assert_eq!(crate::RootSelf::check_self(), 20u8);
+    assert_eq!(crate::facade_block_use::check_ext(), 99u8);
+    assert_eq!(crate::facade_block_use::check_loc(), 1u8);
+    assert_eq!(PickTuple(x), TupleE::A(x));
+    let matched_qual = match E::A {
+        crate::PickUnit => true,
+        E::B => false,
+    };
+    assert!(matched_qual);
+    #[allow(non_snake_case, bindings_with_variant_name)]
+    let unimported_binds = match E::B {
+        A => {
+            let _ = A;
+            true
+        }
+    };
+    assert!(unimported_binds);
+}
+
+#[pudding::law(name = "PROVED: alias RHS declaration scope and explicit block use over glob")]
+fn proved_alias_scope_and_block_shadow() {
+    use crate::alias_defs::Alias as Byte;
+    let n: Byte = 5u8;
+    assert_eq!(n, 5u8);
+
+    use crate::E::A as B;
+    use crate::E::*;
+    assert_eq!(B, E::A);
+    assert_eq!(A, E::A);
+}
+
+#[pudding::law(name = "FALSE: explicit block import B shadows glob E::B")]
+fn false_block_glob_shadow() {
+    use crate::E::A as B;
+    use crate::E::*;
+    assert_eq!(B, E::B);
 }
 
 #[pudding::law(name = "PROVED: block-hoisted use and renamed unit variant pattern")]
@@ -1308,6 +1426,51 @@ fn proved_fixed_iter_regressions(a: u8, b: u8) {
         p
     });
     assert!(!hit);
+
+    // Second-pass iterator regressions:
+    // 1. Unchanged mapped iterator survives symbolic `if` branch
+    let it_branch = vec![(a,)].into_iter().map(|p| p.0);
+    let mut dummy = 0u8;
+    if a > 10 {
+        dummy = 1;
+    } else {
+        dummy = 2;
+    }
+    assert!(dummy >= 1);
+    assert_eq!(it_branch.collect::<Vec<u8>>(), vec![a]);
+
+    // 2. Deferred closure captures original lexical binding ID, not later shadow
+    let n = 1u8;
+    let it_shadow = vec![(0u8,)].into_iter().map(|_| n);
+    let n = 2u8;
+    assert_eq!(n, 2u8);
+    assert_eq!(it_shadow.collect::<Vec<u8>>(), vec![1u8]);
+
+    // 3. Mutable `move` capture persists across iterator items
+    let mut seen = false;
+    let move_flags = vec![(0u8,), (1u8,)]
+        .into_iter()
+        .map(move |_| {
+            let old = seen;
+            seen = true;
+            old
+        })
+        .collect::<Vec<bool>>();
+    assert!(!seen);
+    assert_eq!(move_flags, vec![false, true]);
+
+    // 4. Block-bodied map inferred properly in `.find()`
+    let found = vec![(1u8,)].into_iter().map(|p| { p.0 }).find(|x| *x == 1u8);
+    assert_eq!(found, Some(1u8));
+}
+
+#[pudding::law(name = "OVERFLOW: mapped find probe must not drop recursive helper overflow")]
+fn overflow_mapped_find_rec_helper() {
+    let found = vec![(0u8,)]
+        .into_iter()
+        .map(|p| rec_overflow(p.0))
+        .find(|x| *x == 0u8);
+    assert!(found.is_some() || found.is_none());
 }
 
 #[pudding::law(name = "FALSE: unconsumed fixed iter map must not set outer flag")]
@@ -1354,6 +1517,7 @@ fn false_second_any_reused_iter() {
 
     for name in [
         "PROVED: re-export namespaces",
+        "PROVED: alias RHS declaration scope",
         "PROVED: block-hoisted use",
         "PROVED: shift literal i32 default",
         "PROVED: saturating/wrapping div after `?`",
@@ -1364,6 +1528,7 @@ fn false_second_any_reused_iter() {
     }
 
     for name in [
+        "FALSE: explicit block import B shadows glob E::B",
         "FALSE: renamed unit variant",
         "FALSE: unsuffixed 1 << 31",
         "FALSE: unconsumed fixed iter map",
@@ -1371,5 +1536,16 @@ fn false_second_any_reused_iter() {
     ] {
         let l = find(name);
         assert_eq!(l["status"], "failed", "expected failed for {name}: {l}");
+        assert_eq!(
+            l["findings"][0]["kind"], "counterexample",
+            "expected counterexample for {name}: {l}"
+        );
     }
+
+    let rec_ov = find("OVERFLOW: mapped find probe must not drop recursive helper overflow");
+    assert_eq!(rec_ov["status"], "failed", "rec_ov: {rec_ov}");
+    assert_eq!(
+        rec_ov["findings"][0]["kind"], "inexact",
+        "expected overflow (inexact) finding for rec_ov: {rec_ov}"
+    );
 }

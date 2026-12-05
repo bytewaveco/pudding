@@ -1,5 +1,5 @@
 use crate::loader::{
-    self, CrateIndex, EnumEntry, EnumVariantFields, FnEntry, LawMeta,
+    self, CrateIndex, EnumEntry, EnumVariantFields, FnEntry, LawMeta, Ns, PathRoot,
 };
 use num_bigint::BigInt;
 use num_traits::{ToPrimitive, Zero};
@@ -164,9 +164,20 @@ pub enum EnumPayload {
 }
 
 #[derive(Debug, Clone)]
+pub(crate) struct LocalImport {
+    target: String,
+    root: PathRoot,
+    type_only: bool,
+    is_glob: bool,
+}
+
+#[derive(Debug, Clone)]
 pub struct DeferredMap {
+    id: usize,
     closure: ExprClosure,
-    /// Snapshot of outer `frame.vars` at `.map(move |...| ...)` construction time.
+    captured_scopes: Vec<HashMap<String, usize>>,
+    captured_local_imports: Vec<HashMap<String, Vec<LocalImport>>>,
+    /// Snapshot of outer `frame.vars` for `move |...| ...` closures; carried across items.
     move_snapshot: Option<HashMap<usize, SVal>>,
 }
 
@@ -506,8 +517,7 @@ fn same_sval(a: &SVal, b: &SVal) -> bool {
             SVal::FixedIter { offset: oa, len: la, elems: ea, elem_ty: ta, maps: ma },
             SVal::FixedIter { offset: ob, len: lb, elems: eb, elem_ty: tb, maps: mb },
         ) => {
-            ma.is_empty()
-                && mb.is_empty()
+            same_deferred_maps(ma, mb)
                 && types_compatible(ta, tb)
                 && ir::same(oa, ob)
                 && ir::same(la, lb)
@@ -721,7 +731,7 @@ fn merge_sval(cond: &Expr, a: &SVal, b: &SVal) -> Option<SVal> {
                 elem_ty: tb,
                 maps: mb,
             },
-        ) if ma.is_empty() && mb.is_empty() && types_compatible(ta, tb) => {
+        ) if same_deferred_maps(ma, mb) && types_compatible(ta, tb) => {
             let max_n = ea.len().max(eb.len());
             if max_n > 64 {
                 return None;
@@ -740,7 +750,7 @@ fn merge_sval(cond: &Expr, a: &SVal, b: &SVal) -> Option<SVal> {
                 len: ir::ite(cond.clone(), la.clone(), lb.clone()),
                 elems: merged,
                 elem_ty: ta.clone(),
-                maps: Vec::new(),
+                maps: ma.clone(),
             })
         }
         (SVal::Tuple(xs), SVal::Tuple(ys)) if xs.len() == ys.len() => {
@@ -950,7 +960,16 @@ fn resolve_type(
     mod_path: &[String],
     ty: &Type,
 ) -> Result<RType, String> {
-    resolve_type_scoped(index, file, mod_path, ty, &HashMap::new(), &[])
+    let mut visited_aliases = HashSet::new();
+    resolve_type_scoped(
+        index,
+        file,
+        mod_path,
+        ty,
+        &HashMap::new(),
+        &[],
+        &mut visited_aliases,
+    )
 }
 
 fn resolve_type_env(
@@ -960,36 +979,56 @@ fn resolve_type_env(
     ty: &Type,
     type_params: &HashMap<String, RType>,
 ) -> Result<RType, String> {
-    resolve_type_scoped(index, file, mod_path, ty, type_params, &[])
+    let mut visited_aliases = HashSet::new();
+    resolve_type_scoped(
+        index,
+        file,
+        mod_path,
+        ty,
+        type_params,
+        &[],
+        &mut visited_aliases,
+    )
 }
 
 fn expand_scoped_segs(
+    leading_colon: bool,
     segs: &[String],
+    ns: Ns,
     type_params: &HashMap<String, RType>,
-    local_imports: &[HashMap<String, String>],
-) -> Vec<String> {
+    local_imports: &[HashMap<String, Vec<LocalImport>>],
+) -> (PathRoot, Vec<String>) {
     let Some(first) = segs.first() else {
-        return Vec::new();
+        return (PathRoot::Relative, Vec::new());
     };
+    if leading_colon {
+        return (PathRoot::LeadingColon, segs.to_vec());
+    }
     if first == "Self"
         && let Some(RType::Struct(canon) | RType::Enum(canon)) = type_params.get("Self")
     {
         let mut out: Vec<String> = canon.split("::").map(String::from).collect();
         out.extend_from_slice(&segs[1..]);
-        return out;
+        return (PathRoot::Canonical, out);
     }
     for scope in local_imports.iter().rev() {
-        if let Some(target) = scope.get(first) {
-            let mut out: Vec<String> = target
-                .split("::")
-                .filter(|s| !s.is_empty())
-                .map(String::from)
-                .collect();
-            out.extend_from_slice(&segs[1..]);
-            return out;
+        if let Some(entries) = scope.get(first) {
+            for imp in entries {
+                if segs.len() == 1 && ns == Ns::Value && imp.type_only {
+                    continue;
+                }
+                let mut out: Vec<String> = imp
+                    .target
+                    .split("::")
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .collect();
+                out.extend_from_slice(&segs[1..]);
+                return (imp.root, out);
+            }
         }
     }
-    segs.to_vec()
+    (PathRoot::Relative, segs.to_vec())
 }
 
 fn resolve_type_scoped(
@@ -998,21 +1037,42 @@ fn resolve_type_scoped(
     mod_path: &[String],
     ty: &Type,
     type_params: &HashMap<String, RType>,
-    local_imports: &[HashMap<String, String>],
+    local_imports: &[HashMap<String, Vec<LocalImport>>],
+    visited_aliases: &mut HashSet<String>,
 ) -> Result<RType, String> {
     match ty {
         Type::Reference(tr) => {
             if tr.mutability.is_some() {
                 return Err("mutable reference types (`&mut T`) are not supported".into());
             }
-            resolve_type_scoped(index, file, mod_path, &tr.elem, type_params, local_imports)
+            resolve_type_scoped(
+                index,
+                file,
+                mod_path,
+                &tr.elem,
+                type_params,
+                local_imports,
+                visited_aliases,
+            )
         }
-        Type::Paren(p) => {
-            resolve_type_scoped(index, file, mod_path, &p.elem, type_params, local_imports)
-        }
-        Type::Group(g) => {
-            resolve_type_scoped(index, file, mod_path, &g.elem, type_params, local_imports)
-        }
+        Type::Paren(p) => resolve_type_scoped(
+            index,
+            file,
+            mod_path,
+            &p.elem,
+            type_params,
+            local_imports,
+            visited_aliases,
+        ),
+        Type::Group(g) => resolve_type_scoped(
+            index,
+            file,
+            mod_path,
+            &g.elem,
+            type_params,
+            local_imports,
+            visited_aliases,
+        ),
         Type::Never(_) => Ok(RType::Never),
         Type::Tuple(tt) => {
             if tt.elems.is_empty() {
@@ -1027,13 +1087,21 @@ fn resolve_type_scoped(
                     elem,
                     type_params,
                     local_imports,
+                    visited_aliases,
                 )?);
             }
             Ok(RType::Tuple(out))
         }
         Type::Slice(ts) => {
-            let elem =
-                resolve_type_scoped(index, file, mod_path, &ts.elem, type_params, local_imports)?;
+            let elem = resolve_type_scoped(
+                index,
+                file,
+                mod_path,
+                &ts.elem,
+                type_params,
+                local_imports,
+                visited_aliases,
+            )?;
             Ok(RType::List(Box::new(elem)))
         }
         Type::Path(tp) => {
@@ -1047,6 +1115,7 @@ fn resolve_type_scoped(
             let ident = last.ident.to_string();
 
             if raw_segs.len() == 1
+                && tp.path.leading_colon.is_none()
                 && let Some(bound) = type_params.get(&ident)
             {
                 return Ok(bound.clone());
@@ -1098,6 +1167,7 @@ fn resolve_type_scoped(
                     inner,
                     type_params,
                     local_imports,
+                    visited_aliases,
                 )?)));
             }
             if ident == "Result"
@@ -1114,6 +1184,7 @@ fn resolve_type_scoped(
                         ok_t,
                         type_params,
                         local_imports,
+                        visited_aliases,
                     )?),
                     Box::new(resolve_type_scoped(
                         index,
@@ -1122,6 +1193,7 @@ fn resolve_type_scoped(
                         err_t,
                         type_params,
                         local_imports,
+                        visited_aliases,
                     )?),
                 ));
             }
@@ -1137,24 +1209,40 @@ fn resolve_type_scoped(
                     elem_t,
                     type_params,
                     local_imports,
+                    visited_aliases,
                 )?;
                 return Ok(RType::List(Box::new(elem)));
             }
-            let segs = expand_scoped_segs(&raw_segs, type_params, local_imports);
-            if let Some(alias) = index.resolve_type_alias(file, mod_path, &segs) {
-                return resolve_type_scoped(
+            let (root, segs) = expand_scoped_segs(
+                tp.path.leading_colon.is_some(),
+                &raw_segs,
+                Ns::Type,
+                type_params,
+                local_imports,
+            );
+            if let Some((alias_key, alias_entry)) =
+                index.resolve_type_alias_entry_rooted(file, mod_path, root, &segs)
+            {
+                if !visited_aliases.insert(alias_key.clone()) {
+                    return Err(format!("cyclic type alias `{alias_key}`"));
+                }
+                let empty_tp = HashMap::new();
+                let res = resolve_type_scoped(
                     index,
-                    file,
-                    mod_path,
-                    alias,
-                    type_params,
-                    local_imports,
+                    &alias_entry.file,
+                    &alias_entry.module_path,
+                    &alias_entry.ty,
+                    &empty_tp,
+                    &[],
+                    visited_aliases,
                 );
+                visited_aliases.remove(&alias_key);
+                return res;
             }
-            if let Some(en_key) = index.resolve_enum(file, mod_path, &segs)? {
+            if let Some(en_key) = index.resolve_enum_rooted(file, mod_path, root, &segs)? {
                 return Ok(RType::Enum(en_key));
             }
-            if let Some(st_key) = index.resolve_struct(file, mod_path, &segs)? {
+            if let Some(st_key) = index.resolve_struct_rooted(file, mod_path, root, &segs)? {
                 return Ok(RType::Struct(st_key));
             }
             Err(format!("unsupported type `{}`", ty.to_token_stream()))
@@ -1283,7 +1371,7 @@ struct Frame {
     file: PathBuf,
     mod_path: Vec<String>,
     scopes: Vec<HashMap<String, usize>>,
-    local_imports: Vec<HashMap<String, String>>,
+    local_imports: Vec<HashMap<String, Vec<LocalImport>>>,
     vars: HashMap<usize, SVal>,
     mut_ref_params: HashSet<usize>,
     type_params: HashMap<String, RType>,
@@ -1327,17 +1415,36 @@ impl Frame {
         }
     }
 
-    fn add_local_import(&mut self, alias: String, target: String) {
+    fn add_local_import(&mut self, alias: String, imp: LocalImport) {
         if let Some(top) = self.local_imports.last_mut() {
-            top.insert(alias, target);
+            let list = top.entry(alias).or_default();
+            if imp.is_glob {
+                list.push(imp);
+            } else {
+                // Explicit named imports always precede glob imports in the same block.
+                let pos = list.iter().position(|e| e.is_glob).unwrap_or(list.len());
+                list.insert(pos, imp);
+            }
         }
     }
 
-    fn expand_path_segs(&self, segs: &[String]) -> Vec<String> {
-        expand_scoped_segs(segs, &self.type_params, &self.local_imports)
+    fn expand_path_segs_rooted(
+        &self,
+        leading_colon: bool,
+        segs: &[String],
+        ns: Ns,
+    ) -> (PathRoot, Vec<String>) {
+        expand_scoped_segs(
+            leading_colon,
+            segs,
+            ns,
+            &self.type_params,
+            &self.local_imports,
+        )
     }
 
     fn resolve_type(&self, index: &CrateIndex, ty: &Type) -> Result<RType, String> {
+        let mut visited_aliases = HashSet::new();
         resolve_type_scoped(
             index,
             &self.file,
@@ -1345,6 +1452,7 @@ impl Frame {
             ty,
             &self.type_params,
             &self.local_imports,
+            &mut visited_aliases,
         )
     }
 
@@ -1668,30 +1776,53 @@ impl<'a> Translator<'a> {
     ) -> Result<SVal, Unsupported> {
         frame.push_scope();
         // Hoist block-local `use` declarations before evaluating statements, matching Rust scoping.
-        let mut hoisted_globs: Vec<(proc_macro2::Span, String)> = Vec::new();
+        let mut hoisted_globs: Vec<(proc_macro2::Span, bool, String)> = Vec::new();
         for stmt in &block.stmts {
             if let Stmt::Item(syn::Item::Use(u)) = stmt {
                 let mut pairs = Vec::new();
                 let mut globs = Vec::new();
                 loader::flatten_use_tree_with_globs(&u.tree, Vec::new(), &mut pairs, &mut globs);
-                for (alias, raw_path) in pairs {
-                    let resolved = loader::resolve_relative_use_path(&frame.mod_path, &raw_path);
-                    frame.add_local_import(alias, resolved);
+                let leading_colon = u.leading_colon.is_some();
+                for (alias, raw_path, type_only) in pairs {
+                    let (root, target) = if leading_colon {
+                        (PathRoot::LeadingColon, raw_path)
+                    } else {
+                        (
+                            PathRoot::Relative,
+                            loader::resolve_relative_use_path(&frame.mod_path, &raw_path),
+                        )
+                    };
+                    frame.add_local_import(
+                        alias,
+                        LocalImport {
+                            target,
+                            root,
+                            type_only,
+                            is_glob: false,
+                        },
+                    );
                 }
                 for raw_glob in globs {
-                    hoisted_globs.push((u.span(), raw_glob));
+                    hoisted_globs.push((u.span(), leading_colon, raw_glob));
                 }
             }
         }
-        for (span, raw_glob) in hoisted_globs {
-            let resolved = loader::resolve_relative_use_path(&frame.mod_path, &raw_glob);
+        for (span, leading_colon, raw_glob) in hoisted_globs {
+            let resolved = if leading_colon {
+                raw_glob
+            } else {
+                loader::resolve_relative_use_path(&frame.mod_path, &raw_glob)
+            };
             let raw_segs: Vec<String> = resolved
                 .split("::")
                 .filter(|s| !s.is_empty())
                 .map(String::from)
                 .collect();
-            let segs = frame.expand_path_segs(&raw_segs);
-            let en_key = match self.index.resolve_enum(&frame.file, &frame.mod_path, &segs) {
+            let (groot, segs) = frame.expand_path_segs_rooted(leading_colon, &raw_segs, Ns::Type);
+            let en_key = match self
+                .index
+                .resolve_enum_rooted(&frame.file, &frame.mod_path, groot, &segs)
+            {
                 Ok(k) => k,
                 Err(m) => {
                     frame.pop_scope();
@@ -1702,7 +1833,15 @@ impl<'a> Translator<'a> {
                 && let Some(en) = self.index.enums.get(&en_key)
             {
                 for v in &en.variants {
-                    frame.add_local_import(v.name.clone(), format!("{en_key}::{}", v.name));
+                    frame.add_local_import(
+                        v.name.clone(),
+                        LocalImport {
+                            target: format!("{en_key}::{}", v.name),
+                            root: PathRoot::Canonical,
+                            type_only: false,
+                            is_glob: true,
+                        },
+                    );
                 }
             } else {
                 frame.pop_scope();
@@ -2268,7 +2407,8 @@ impl<'a> Translator<'a> {
                 });
             }
         }
-        let segs = frame.expand_path_segs(&raw_segs);
+        let (root, segs) =
+            frame.expand_path_segs_rooted(path.leading_colon.is_some(), &raw_segs, Ns::Value);
         // Unit enum variant `EnumName::Variant`
         if segs.len() >= 2 {
             let en_name = &segs[segs.len() - 2];
@@ -2294,7 +2434,7 @@ impl<'a> Translator<'a> {
             let en_segs = &segs[..segs.len() - 1];
             let en_key = self
                 .index
-                .resolve_enum(&frame.file, &frame.mod_path, en_segs)
+                .resolve_enum_rooted(&frame.file, &frame.mod_path, root, en_segs)
                 .map_err(|m| self.unsup(span, m))?;
             if let Some(en_key) = en_key
                 && let Some(en) = self.index.enums.get(&en_key)
@@ -2330,7 +2470,7 @@ impl<'a> Translator<'a> {
         // In-scope unit enum variant (including renamed `use crate::E::A as Pick;` or `pub use E::*;`)
         if let Some((en_key, var_name)) =
             self.index
-                .resolve_enum_variant_in_scope(&frame.file, &frame.mod_path, &segs)
+                .resolve_enum_variant_in_scope_rooted(&frame.file, &frame.mod_path, root, &segs)
             && let Some(en) = self.index.enums.get(&en_key)
             && let Some(tag_idx) = en.variants.iter().position(|v| {
                 v.name == var_name && matches!(v.fields, EnumVariantFields::Unit)
@@ -2348,7 +2488,7 @@ impl<'a> Translator<'a> {
         // Crate/module constant
         if let Some(c) = self
             .index
-            .resolve_const(&frame.file, &frame.mod_path, &segs)
+            .resolve_const_rooted(&frame.file, &frame.mod_path, root, &segs)
             .cloned()
         {
             let rty = resolve_type(self.index, &c.file, &c.module_path, &c.ty)
@@ -3248,13 +3388,22 @@ impl<'a> Translator<'a> {
                     return Ok(ir::not(is_some.clone()));
                 }
                 if pi.by_ref.is_none() && pi.mutability.is_none() {
-                    let expanded = frame.expand_path_segs(std::slice::from_ref(&name));
-                    // Resolve imported/renamed unit enum variants (e.g. `use crate::E::A as Pick;`)
-                    // before raw-name checks or variable bindings.
+                    let (root, expanded) = frame.expand_path_segs_rooted(
+                        false,
+                        std::slice::from_ref(&name),
+                        Ns::Value,
+                    );
+                    // Only resolve in-scope (imported/re-exported/globbed) unit enum variants;
+                    // unimported identifiers bind variables as in Rust.
                     if let SVal::Enum { name: en_name, tag, .. } = scrut
                         && let Some((en_key, var_name)) = self
                             .index
-                            .resolve_enum_variant_in_scope(&frame.file, &frame.mod_path, &expanded)
+                            .resolve_enum_variant_in_scope_rooted(
+                                &frame.file,
+                                &frame.mod_path,
+                                root,
+                                &expanded,
+                            )
                         && en_key == *en_name
                         && let Some(en) = self.index.enums.get(en_name)
                         && let Some(idx) = en.variants.iter().position(|v| {
@@ -3263,19 +3412,12 @@ impl<'a> Translator<'a> {
                     {
                         return Ok(ir::eq(tag.clone(), ir::lit_int(idx as u64)));
                     }
-                    if expanded.len() == 1
-                        && expanded[0] == name
-                        && let SVal::Enum { name: en_name, tag, .. } = scrut
-                        && let Some(en) = self.index.enums.get(en_name)
-                        && let Some(idx) = en.variants.iter().position(|v| {
-                            v.name == name && matches!(v.fields, EnumVariantFields::Unit)
-                        })
+                    let const_opt = if root != PathRoot::Relative
+                        || expanded.len() != 1
+                        || expanded[0] != name
                     {
-                        return Ok(ir::eq(tag.clone(), ir::lit_int(idx as u64)));
-                    }
-                    let const_opt = if expanded.len() != 1 || expanded[0] != name {
                         self.index
-                            .resolve_const(&frame.file, &frame.mod_path, &expanded)
+                            .resolve_const_rooted(&frame.file, &frame.mod_path, root, &expanded)
                             .cloned()
                     } else {
                         self.index
@@ -3339,15 +3481,44 @@ impl<'a> Translator<'a> {
             Pat::Path(pp) => {
                 let raw_segs: Vec<String> =
                     pp.path.segments.iter().map(|s| s.ident.to_string()).collect();
-                let segs = frame.expand_path_segs(&raw_segs);
-                if let SVal::Enum { name: en_name, tag, .. } = scrut
-                    && let Some(var_name) = segs.last()
-                    && let Some(en) = self.index.enums.get(en_name)
-                    && let Some(idx) = en.variants.iter().position(|v| {
-                        v.name == *var_name && matches!(v.fields, EnumVariantFields::Unit)
-                    })
-                {
-                    return Ok(ir::eq(tag.clone(), ir::lit_int(idx as u64)));
+                let (root, segs) = frame.expand_path_segs_rooted(
+                    pp.path.leading_colon.is_some(),
+                    &raw_segs,
+                    Ns::Value,
+                );
+                if let SVal::Enum { name: en_name, tag, .. } = scrut {
+                    if let Some((en_key, var_name)) = self
+                        .index
+                        .resolve_enum_variant_in_scope_rooted(
+                            &frame.file,
+                            &frame.mod_path,
+                            root,
+                            &segs,
+                        )
+                        && en_key == *en_name
+                        && let Some(en) = self.index.enums.get(en_name)
+                        && let Some(idx) = en.variants.iter().position(|v| {
+                            v.name == var_name && matches!(v.fields, EnumVariantFields::Unit)
+                        })
+                    {
+                        return Ok(ir::eq(tag.clone(), ir::lit_int(idx as u64)));
+                    }
+                    if segs.len() >= 2
+                        && let Ok(Some(en_key)) = self.index.resolve_enum_rooted(
+                            &frame.file,
+                            &frame.mod_path,
+                            root,
+                            &segs[..segs.len() - 1],
+                        )
+                        && en_key == *en_name
+                        && let Some(var_name) = segs.last()
+                        && let Some(en) = self.index.enums.get(en_name)
+                        && let Some(idx) = en.variants.iter().position(|v| {
+                            v.name == *var_name && matches!(v.fields, EnumVariantFields::Unit)
+                        })
+                    {
+                        return Ok(ir::eq(tag.clone(), ir::lit_int(idx as u64)));
+                    }
                 }
                 if segs.last().map(String::as_str) == Some("None")
                     && let SVal::Option { is_some, .. } = scrut
@@ -3356,7 +3527,7 @@ impl<'a> Translator<'a> {
                 }
                 if let Some(c) = self
                     .index
-                    .resolve_const(&frame.file, &frame.mod_path, &segs)
+                    .resolve_const_rooted(&frame.file, &frame.mod_path, root, &segs)
                     .cloned()
                 {
                     let rty = resolve_type(self.index, &c.file, &c.module_path, &c.ty)
@@ -3390,7 +3561,11 @@ impl<'a> Translator<'a> {
                     .iter()
                     .map(|s| s.ident.to_string())
                     .collect();
-                let segs = frame.expand_path_segs(&raw_segs);
+                let (root, segs) = frame.expand_path_segs_rooted(
+                    pts.path.leading_colon.is_some(),
+                    &raw_segs,
+                    Ns::Value,
+                );
                 let last = segs.last().cloned().unwrap_or_default();
                 if last == "Some"
                     && pts.elems.len() == 1
@@ -3418,17 +3593,30 @@ impl<'a> Translator<'a> {
                     tag,
                     payloads,
                 } = scrut
-                    && let Some(en) = self.index.enums.get(en_name)
-                    && let Some(idx) = en.variants.iter().position(|v| v.name == last)
-                    && let Some(EnumPayload::Tuple(vals)) = payloads.get(idx)
-                    && pts.elems.len() == vals.len()
                 {
-                    let mut cond = ir::eq(tag.clone(), ir::lit_int(idx as u64));
-                    for (p, v) in pts.elems.iter().zip(vals.iter()) {
-                        let c = self.match_pattern(p, v, frame)?;
-                        cond = ir::and(cond, c);
+                    let var_name_opt = self
+                        .index
+                        .resolve_enum_variant_in_scope_rooted(
+                            &frame.file,
+                            &frame.mod_path,
+                            root,
+                            &segs,
+                        )
+                        .and_then(|(k, v)| (k == *en_name).then_some(v))
+                        .or_else(|| Some(last.clone()));
+                    if let Some(var_name) = var_name_opt
+                        && let Some(en) = self.index.enums.get(en_name)
+                        && let Some(idx) = en.variants.iter().position(|v| v.name == var_name)
+                        && let Some(EnumPayload::Tuple(vals)) = payloads.get(idx)
+                        && pts.elems.len() == vals.len()
+                    {
+                        let mut cond = ir::eq(tag.clone(), ir::lit_int(idx as u64));
+                        for (p, v) in pts.elems.iter().zip(vals.iter()) {
+                            let c = self.match_pattern(p, v, frame)?;
+                            cond = ir::and(cond, c);
+                        }
+                        return Ok(cond);
                     }
-                    return Ok(cond);
                 }
                 Err(self.unsup(pts.span(), "unsupported tuple-struct pattern in `match`"))
             }
@@ -3439,30 +3627,47 @@ impl<'a> Translator<'a> {
                     .iter()
                     .map(|s| s.ident.to_string())
                     .collect();
-                let segs = frame.expand_path_segs(&raw_segs);
+                let (root, segs) = frame.expand_path_segs_rooted(
+                    ps.path.leading_colon.is_some(),
+                    &raw_segs,
+                    Ns::Type,
+                );
                 let last = segs.last().cloned().unwrap_or_default();
                 if let SVal::Enum {
                     name: en_name,
                     tag,
                     payloads,
                 } = scrut
-                    && let Some(en) = self.index.enums.get(en_name)
-                    && let Some(idx) = en.variants.iter().position(|v| v.name == last)
-                    && let Some(EnumPayload::Struct(fmap)) = payloads.get(idx)
                 {
-                    let mut cond = ir::eq(tag.clone(), ir::lit_int(idx as u64));
-                    for fp in &ps.fields {
-                        let Member::Named(fi) = &fp.member else {
-                            return Err(self.unsup(fp.span(), "unnamed field in enum struct pattern"));
-                        };
-                        let fname = fi.to_string();
-                        let val = fmap.get(&fname).ok_or_else(|| {
-                            self.unsup(fp.span(), format!("unknown variant field `{fname}`"))
-                        })?;
-                        let c = self.match_pattern(&fp.pat, val, frame)?;
-                        cond = ir::and(cond, c);
+                    let var_name_opt = self
+                        .index
+                        .resolve_enum_variant_in_scope_rooted(
+                            &frame.file,
+                            &frame.mod_path,
+                            root,
+                            &segs,
+                        )
+                        .and_then(|(k, v)| (k == *en_name).then_some(v))
+                        .or_else(|| Some(last.clone()));
+                    if let Some(var_name) = var_name_opt
+                        && let Some(en) = self.index.enums.get(en_name)
+                        && let Some(idx) = en.variants.iter().position(|v| v.name == var_name)
+                        && let Some(EnumPayload::Struct(fmap)) = payloads.get(idx)
+                    {
+                        let mut cond = ir::eq(tag.clone(), ir::lit_int(idx as u64));
+                        for fp in &ps.fields {
+                            let Member::Named(fi) = &fp.member else {
+                                return Err(self.unsup(fp.span(), "unnamed field in enum struct pattern"));
+                            };
+                            let fname = fi.to_string();
+                            let val = fmap.get(&fname).ok_or_else(|| {
+                                self.unsup(fp.span(), format!("unknown variant field `{fname}`"))
+                            })?;
+                            let c = self.match_pattern(&fp.pat, val, frame)?;
+                            cond = ir::and(cond, c);
+                        }
+                        return Ok(cond);
                     }
-                    return Ok(cond);
                 }
                 if let SVal::Struct { name, fields } = scrut
                     && (name == &last || name.rsplit("::").next() == Some(last.as_str()))
@@ -3586,14 +3791,15 @@ impl<'a> Translator<'a> {
         guard: &Expr,
     ) -> Result<SVal, Unsupported> {
         let raw_segs: Vec<String> = es.path.segments.iter().map(|s| s.ident.to_string()).collect();
-        let segs = frame.expand_path_segs(&raw_segs);
+        let (root, segs) =
+            frame.expand_path_segs_rooted(es.path.leading_colon.is_some(), &raw_segs, Ns::Type);
         // Enum struct variant: `EnumName::Variant { field: val, ... }` or `mod::Enum::Variant { ... }`
         if segs.len() >= 2 {
             let en_segs = &segs[..segs.len() - 1];
             let var_name = &segs[segs.len() - 1];
             if let Ok(Some(en_key)) = self
                 .index
-                .resolve_enum(&frame.file, &frame.mod_path, en_segs)
+                .resolve_enum_rooted(&frame.file, &frame.mod_path, root, en_segs)
                 && let Some(en) = self.index.enums.get(&en_key).cloned()
                 && let Some(tag_idx) = en.variants.iter().position(|v| v.name == *var_name)
                 && let EnumVariantFields::Struct(field_defs) = &en.variants[tag_idx].fields
@@ -3626,7 +3832,7 @@ impl<'a> Translator<'a> {
         }
         let name = self
             .index
-            .resolve_struct(&frame.file, &frame.mod_path, &segs)
+            .resolve_struct_rooted(&frame.file, &frame.mod_path, root, &segs)
             .map_err(|m| self.unsup(es.span(), m))?
             .ok_or_else(|| self.unsup(es.span(), format!("unknown struct `{}`", segs.join("::"))))?;
         let st = self
@@ -3693,7 +3899,8 @@ impl<'a> Translator<'a> {
             return Err(self.unsup(ec.span(), "indirect function calls are not supported"));
         };
         let raw_segs: Vec<String> = ep.path.segments.iter().map(|s| s.ident.to_string()).collect();
-        let segs = frame.expand_path_segs(&raw_segs);
+        let (root, segs) =
+            frame.expand_path_segs_rooted(ep.path.leading_colon.is_some(), &raw_segs, Ns::Value);
 
         // Built-in `Some(x)` / `Option::Some(x)`
         if (segs.len() == 1 && segs[0] == "Some")
@@ -3834,53 +4041,69 @@ impl<'a> Translator<'a> {
             }
         }
 
-        // Enum tuple variant constructor: `EnumName::Variant(a, b)` or `mod::Enum::Variant(a, b)`
-        if segs.len() >= 2 {
-            let en_segs = &segs[..segs.len() - 1];
-            let var_name = &segs[segs.len() - 1];
-            if let Ok(Some(en_key)) = self
-                .index
-                .resolve_enum(&frame.file, &frame.mod_path, en_segs)
-                && let Some(en) = self.index.enums.get(&en_key).cloned()
-                && let Some(tag_idx) = en.variants.iter().position(|v| v.name == *var_name)
-                && let EnumVariantFields::Tuple(field_tys) = &en.variants[tag_idx].fields
-            {
-                if ec.args.len() != field_tys.len() {
-                    return Err(self.unsup(
-                        ec.span(),
-                        format!("variant `{en_key}::{var_name}` argument count mismatch"),
-                    ));
+        // Enum tuple variant constructor: `EnumName::Variant(a, b)`, `mod::Enum::Variant(a, b)`,
+        // or re-exported / imported alias `Pick(a, b)` (`pub use E::A as Pick;`).
+        let resolved_tuple_variant = self
+            .index
+            .resolve_enum_variant_in_scope_rooted(&frame.file, &frame.mod_path, root, &segs)
+            .or_else(|| {
+                if segs.len() >= 2 {
+                    let en_segs = &segs[..segs.len() - 1];
+                    let var_name = &segs[segs.len() - 1];
+                    self.index
+                        .resolve_enum_rooted(&frame.file, &frame.mod_path, root, en_segs)
+                        .ok()
+                        .flatten()
+                        .map(|en_key| (en_key, var_name.clone()))
+                } else {
+                    None
                 }
-                let mut payloads = default_enum_payloads(&en, self.index, 0).ok_or_else(|| {
-                    self.unsup(ec.span(), format!("could not construct payloads for `{en_key}`"))
-                })?;
-                let mut vals = Vec::with_capacity(field_tys.len());
-                for (arg_e, fty) in ec.args.iter().zip(field_tys.iter()) {
-                    let hint = resolve_type(self.index, &en.file, &en.module_path, fty).ok();
-                    vals.push(self.eval_expr(arg_e, frame, guard, hint.as_ref())?);
-                }
-                payloads[tag_idx] = EnumPayload::Tuple(vals);
-                return Ok(SVal::Enum {
-                    name: en_key,
-                    tag: ir::lit_int(tag_idx as u64),
-                    payloads,
-                });
+            });
+        if let Some((en_key, var_name)) = resolved_tuple_variant
+            && let Some(en) = self.index.enums.get(&en_key).cloned()
+            && let Some(tag_idx) = en.variants.iter().position(|v| v.name == var_name)
+            && let EnumVariantFields::Tuple(field_tys) = &en.variants[tag_idx].fields
+        {
+            if ec.args.len() != field_tys.len() {
+                return Err(self.unsup(
+                    ec.span(),
+                    format!("variant `{en_key}::{var_name}` argument count mismatch"),
+                ));
             }
+            let mut payloads = default_enum_payloads(&en, self.index, 0).ok_or_else(|| {
+                self.unsup(ec.span(), format!("could not construct payloads for `{en_key}`"))
+            })?;
+            let mut vals = Vec::with_capacity(field_tys.len());
+            for (arg_e, fty) in ec.args.iter().zip(field_tys.iter()) {
+                let hint = resolve_type(self.index, &en.file, &en.module_path, fty).ok();
+                vals.push(self.eval_expr(arg_e, frame, guard, hint.as_ref())?);
+            }
+            payloads[tag_idx] = EnumPayload::Tuple(vals);
+            return Ok(SVal::Enum {
+                name: en_key,
+                tag: ir::lit_int(tag_idx as u64),
+                payloads,
+            });
         }
 
         // `Dst::from(x)` via indexed `impl From<Src> for Dst`, unless an inherent `Dst::from` exists.
         if segs.len() >= 2
             && segs.last().map(String::as_str) == Some("from")
             && ec.args.len() == 1
-            && self.index.resolve_fn(&frame.file, &frame.mod_path, &segs).is_none()
+            && self
+                .index
+                .resolve_fn_rooted(&frame.file, &frame.mod_path, root, &segs)
+                .is_none()
         {
             let ty_segs = &segs[..segs.len() - 1];
-            let dst_ty = if let Ok(Some(st_key)) =
-                self.index.resolve_struct(&frame.file, &frame.mod_path, ty_segs)
+            let dst_ty = if let Ok(Some(st_key)) = self
+                .index
+                .resolve_struct_rooted(&frame.file, &frame.mod_path, root, ty_segs)
             {
                 Some(RType::Struct(st_key))
-            } else if let Ok(Some(en_key)) =
-                self.index.resolve_enum(&frame.file, &frame.mod_path, ty_segs)
+            } else if let Ok(Some(en_key)) = self
+                .index
+                .resolve_enum_rooted(&frame.file, &frame.mod_path, root, ty_segs)
             {
                 Some(RType::Enum(en_key))
             } else {
@@ -3902,7 +4125,7 @@ impl<'a> Translator<'a> {
         // Resolve crate function or inherent associated function
         let entry = self
             .index
-            .resolve_fn(&frame.file, &frame.mod_path, &segs)
+            .resolve_fn_rooted(&frame.file, &frame.mod_path, root, &segs)
             .cloned()
             .ok_or_else(|| {
                 self.unsup(
@@ -5109,6 +5332,7 @@ impl<'a> Translator<'a> {
                 });
 
                 let mut mapped = Vec::with_capacity(elems.len());
+                let mut cur_maps = maps.clone();
                 let mut out_ty: Option<RType> = collect_hint.clone();
                 for (i, el) in elems.iter().enumerate() {
                     let in_range = ir::and(
@@ -5120,11 +5344,11 @@ impl<'a> Translator<'a> {
                             && let Some(def) = default_sval(ty, self.index)
                         {
                             mapped.push(def);
-                        } else if maps.is_empty() {
+                        } else if cur_maps.is_empty() {
                             mapped.push(el.clone());
                         } else {
                             let probed =
-                                self.probe_fixed_iter_output(elem_ty, maps, frame, emc.span())?;
+                                self.probe_fixed_iter_output(elem_ty, &cur_maps, frame, emc.span())?;
                             out_ty = Some(probed.rtype());
                             mapped.push(probed);
                         }
@@ -5132,7 +5356,7 @@ impl<'a> Translator<'a> {
                     }
                     let v = self.apply_deferred_maps(
                         el.clone(),
-                        maps,
+                        &mut cur_maps,
                         &in_range,
                         frame,
                         guard,
@@ -5146,10 +5370,10 @@ impl<'a> Translator<'a> {
 
                 let out_elem_ty = if let Some(ty) = out_ty {
                     ty
-                } else if maps.is_empty() {
+                } else if cur_maps.is_empty() {
                     elem_ty.clone()
                 } else {
-                    self.probe_fixed_iter_output(elem_ty, maps, frame, emc.span())?
+                    self.probe_fixed_iter_output(elem_ty, &cur_maps, frame, emc.span())?
                         .rtype()
                 };
 
@@ -5190,6 +5414,7 @@ impl<'a> Translator<'a> {
             }
             (SVal::FixedIter { offset, len, elems, maps, .. }, "count") if emc.args.is_empty() => {
                 if !maps.is_empty() {
+                    let mut cur_maps = maps.clone();
                     for (i, el) in elems.iter().enumerate() {
                         let in_range = ir::and(
                             ir::le(offset.clone(), ir::lit_int(i as u64)),
@@ -5200,7 +5425,7 @@ impl<'a> Translator<'a> {
                         }
                         let _ = self.apply_deferred_maps(
                             el.clone(),
-                            maps,
+                            &mut cur_maps,
                             &in_range,
                             frame,
                             guard,
@@ -5236,6 +5461,7 @@ impl<'a> Translator<'a> {
                 }
                 let mut running = ir::true_expr();
                 let mut next_offset = len.clone();
+                let mut cur_maps = maps.clone();
                 for (i, el) in elems.iter().enumerate() {
                     let in_range = ir::and(
                         ir::le(offset.clone(), ir::lit_int(i as u64)),
@@ -5247,7 +5473,7 @@ impl<'a> Translator<'a> {
                     }
                     let mapped_el = self.apply_deferred_maps(
                         el.clone(),
-                        maps,
+                        &mut cur_maps,
                         &cond_i,
                         frame,
                         guard,
@@ -5277,7 +5503,7 @@ impl<'a> Translator<'a> {
                             len: len.clone(),
                             elems: elems.clone(),
                             elem_ty: elem_ty.clone(),
-                            maps: maps.clone(),
+                            maps: cur_maps,
                         },
                         frame,
                         emc.span(),
@@ -5299,6 +5525,7 @@ impl<'a> Translator<'a> {
                 }
                 let mut found = ir::false_expr();
                 let mut next_offset = len.clone();
+                let mut cur_maps = maps.clone();
                 for (i, el) in elems.iter().enumerate() {
                     let in_range = ir::and(
                         ir::le(offset.clone(), ir::lit_int(i as u64)),
@@ -5310,7 +5537,7 @@ impl<'a> Translator<'a> {
                     }
                     let mapped_el = self.apply_deferred_maps(
                         el.clone(),
-                        maps,
+                        &mut cur_maps,
                         &cond_i,
                         frame,
                         guard,
@@ -5340,7 +5567,7 @@ impl<'a> Translator<'a> {
                             len: len.clone(),
                             elems: elems.clone(),
                             elem_ty: elem_ty.clone(),
-                            maps: maps.clone(),
+                            maps: cur_maps,
                         },
                         frame,
                         emc.span(),
@@ -5370,6 +5597,7 @@ impl<'a> Translator<'a> {
                 let mut found_val = default_sval(&out_elem_ty, self.index)
                     .ok_or_else(|| self.unsup(emc.span(), "unsupported element type in `.find()`"))?;
                 let mut next_offset = len.clone();
+                let mut cur_maps = maps.clone();
                 for (i, el) in elems.iter().enumerate() {
                     let in_range = ir::and(
                         ir::le(offset.clone(), ir::lit_int(i as u64)),
@@ -5381,7 +5609,7 @@ impl<'a> Translator<'a> {
                     }
                     let mapped_el = self.apply_deferred_maps(
                         el.clone(),
-                        maps,
+                        &mut cur_maps,
                         &cond_i,
                         frame,
                         guard,
@@ -5413,7 +5641,7 @@ impl<'a> Translator<'a> {
                             len: len.clone(),
                             elems: elems.clone(),
                             elem_ty: elem_ty.clone(),
-                            maps: maps.clone(),
+                            maps: cur_maps,
                         },
                         frame,
                         emc.span(),
@@ -5429,10 +5657,15 @@ impl<'a> Translator<'a> {
                 let SynExpr::Closure(cl) = &emc.args[0] else {
                     return Err(self.unsup(emc.args[0].span(), "`.map()` expects a closure"));
                 };
-                // Defer closure execution until the iterator is actually consumed (matching Rust laziness).
+                // Defer closure execution until the iterator is actually consumed (matching Rust laziness),
+                // binding lexical scope IDs at closure creation time.
                 let mut next_maps = maps.clone();
+                let id = NEXT_BIND_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 next_maps.push(DeferredMap {
+                    id,
                     closure: cl.clone(),
+                    captured_scopes: frame.scopes.clone(),
+                    captured_local_imports: frame.local_imports.clone(),
                     move_snapshot: if cl.capture.is_some() {
                         Some(frame.vars.clone())
                     } else {
@@ -6034,20 +6267,23 @@ impl<'a> Translator<'a> {
     fn apply_deferred_maps(
         &mut self,
         mut val: SVal,
-        maps: &[DeferredMap],
+        maps: &mut [DeferredMap],
         cond: &Expr,
         frame: &mut Frame,
         guard: &Expr,
         final_expected: Option<&RType>,
     ) -> Result<SVal, Unsupported> {
-        for (idx, step) in maps.iter().enumerate() {
-            let exp = if idx + 1 == maps.len() {
+        let len = maps.len();
+        for (idx, step) in maps.iter_mut().enumerate() {
+            let exp = if idx + 1 == len {
                 final_expected
             } else {
                 None
             };
-            if let Some(snap) = &step.move_snapshot {
+            if let Some(snap) = &mut step.move_snapshot {
                 let mut move_frame = frame.clone();
+                move_frame.scopes = step.captured_scopes.clone();
+                move_frame.local_imports = step.captured_local_imports.clone();
                 move_frame.vars = snap.clone();
                 let res = self.eval_combinator_closure(
                     &step.closure,
@@ -6069,16 +6305,29 @@ impl<'a> Translator<'a> {
                         ));
                     }
                 }
+                // Retain updated move-capture state across subsequent items and consumer calls.
+                *snap = move_frame.vars;
                 val = res;
             } else {
-                val = self.eval_combinator_closure(
+                // Evaluate borrowing closure using the lexical binding IDs captured at creation time
+                // while reading and mutating live values in `frame.vars`.
+                let saved_scopes =
+                    std::mem::replace(&mut frame.scopes, step.captured_scopes.clone());
+                let saved_imports = std::mem::replace(
+                    &mut frame.local_imports,
+                    step.captured_local_imports.clone(),
+                );
+                let res = self.eval_combinator_closure(
                     &step.closure,
                     Some(val),
                     cond,
                     frame,
                     guard,
                     exp,
-                )?;
+                );
+                frame.scopes = saved_scopes;
+                frame.local_imports = saved_imports;
+                val = res?;
             }
         }
         Ok(val)
@@ -6091,21 +6340,27 @@ impl<'a> Translator<'a> {
         frame: &Frame,
         span: proc_macro2::Span,
     ) -> Result<SVal, Unsupported> {
-        let def = default_sval(elem_ty, self.index).ok_or_else(|| {
-            self.unsup(span, "could not infer output element type for empty mapped iterator")
-        })?;
+        // Run type inference in a fully isolated child `Translator` with a live guard so block-bodied
+        // closures evaluate their tail expressions without leaking obligations, binders, or cached
+        // recursive definitions into the caller.
+        let mut probe = Translator::new(self.index, self.cur_file.clone());
+        let seed = probe
+            .make_input("_probe", elem_ty, span)
+            .ok()
+            .or_else(|| default_sval(elem_ty, self.index))
+            .ok_or_else(|| {
+                self.unsup(span, "could not infer output element type for empty mapped iterator")
+            })?;
         let mut probe_frame = frame.clone();
-        let ob_len = self.obligations.len();
-        let res = self.apply_deferred_maps(
-            def,
-            maps,
-            &ir::false_expr(),
+        let mut probe_maps = maps.to_vec();
+        probe.apply_deferred_maps(
+            seed,
+            &mut probe_maps,
+            &ir::true_expr(),
             &mut probe_frame,
-            &ir::false_expr(),
+            &ir::true_expr(),
             None,
-        );
-        self.obligations.truncate(ob_len);
-        res
+        )
     }
 
     fn eval_combinator_closure(
@@ -6920,6 +7175,27 @@ fn unwrap_mut_ref_type(ty: &Type) -> Option<&Type> {
         Type::Group(g) => unwrap_mut_ref_type(&g.elem),
         _ => None,
     }
+}
+
+fn same_deferred_maps(a: &[DeferredMap], b: &[DeferredMap]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b.iter()).all(|(x, y)| {
+        if x.id != y.id {
+            return false;
+        }
+        match (&x.move_snapshot, &y.move_snapshot) {
+            (None, None) => true,
+            (Some(sa), Some(sb)) => {
+                sa.len() == sb.len()
+                    && sa
+                        .iter()
+                        .all(|(k, va)| sb.get(k).is_some_and(|vb| same_sval(va, vb)))
+            }
+            _ => false,
+        }
+    })
 }
 
 fn fixed_list_to_scalar_ir(
