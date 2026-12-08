@@ -67,10 +67,12 @@ fn product_of_positives(a: i64, b: i64) {
 
 ```sh
 cargo pudding install-lean                         # install trimmed Lean 4.36.0 (or --full / --local)
+cargo pudding skill                                # print the bundled agent SKILL.md
 cargo test                                         # executes all laws natively (checked/sampled)
 cargo run -p cargo-pudding -- --reporter verbose -p examples-rs examples-rs
 cargo run -p cargo-pudding -- --strict examples-rs # fail if any law was only executed, not proved
 cargo run -p cargo-pudding -- --emit laws.lean examples-rs
+cargo run -p cargo-pudding -- --receipt receipt.json examples-rs
 cargo run -p cargo-pudding -- --reporter github examples-rs
 ```
 

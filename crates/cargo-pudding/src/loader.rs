@@ -1,3 +1,4 @@
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -193,6 +194,8 @@ pub struct CrateIndex {
     pub crate_name: String,
     /// Per-file crate prefix (`""` for the primary crate, `"dep_crate"` for workspace deps).
     pub file_crate: HashMap<PathBuf, String>,
+    /// SHA-256 hex digest of each file snapshotted at parse time.
+    pub file_hashes: HashMap<PathBuf, String>,
     /// Functions indexed by fully qualified path (e.g. `pages::page_count` or `dep::pages::page_count`).
     pub fns_by_path: HashMap<String, FnEntry>,
     pub ambiguous_fns: HashSet<String>,
@@ -305,6 +308,10 @@ impl CrateIndex {
                 return;
             }
         };
+        let mut hasher = Sha256::new();
+        hasher.update(src.as_bytes());
+        self.file_hashes
+            .insert(file.to_path_buf(), format!("{:x}", hasher.finalize()));
         let parsed = match syn::parse_file(&src) {
             Ok(f) => f,
             Err(e) => {

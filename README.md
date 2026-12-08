@@ -236,8 +236,8 @@ law(
 You or an agent can work on a proof with ordinary Lean tooling, starting from
 the emitted theorems. Nobody has to review the script: Lean rejects it if it
 is wrong or unfinished. A script is a sequence of tactics and nothing else. It
-is checked in a file of its own, and lexed to make sure delimiters balance and
-no Lean commands or declarations can escape the tactic block. The Lean that
+is checked in a file of its own under `lean --trust=0`, and lexed preflight to make sure delimiters balance and
+no Lean commands, declarations, attributes, metaprogramming escapes (`run_tac`, `by_elab`), `native_decide`, `unsafe`/`partial` modifiers, or unallowlisted `set_option` directives can escape or weaken the tactic block. The Lean that
 comes with `npm install` holds only the part of Lean's library Pudding itself uses; a proof that names other lemmas needs
 `pudding install-lean --full` or your own Lean.
 
@@ -356,6 +356,7 @@ only a proof will do.
 pudding [filters...]        check law files whose path contains a filter
 pudding watch [filters...]  check again whenever a file changes
 pudding install-lean        download the Lean runtime
+pudding skill               print the bundled agent SKILL.md
 ```
 
 | Option                 | Effect                                                   |
@@ -367,6 +368,7 @@ pudding install-lean        download the Lean runtime
 | `--no-cache`           | ignore results from earlier runs                         |
 | `--no-cross-check`     | do not execute laws against the real code                |
 | `--emit <file>`        | also write the generated Lean source                     |
+| `--receipt <file>`     | write a JSON verification receipt with SHA-256 input digests, authored proofs, and taint flags |
 | `--cwd <dir>`          | project directory                                        |
 
 The `github` reporter is chosen automatically inside GitHub Actions and

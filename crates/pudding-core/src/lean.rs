@@ -1228,6 +1228,9 @@ const FORBIDDEN_SCRIPT_KEYWORDS: &[&str] = &[
     "import",
     "namespace",
     "section",
+    "end",
+    "open",
+    "export",
     "universe",
     "variable",
     "attribute",
@@ -1236,6 +1239,32 @@ const FORBIDDEN_SCRIPT_KEYWORDS: &[&str] = &[
     "syntax",
     "elab",
     "elab_rules",
+    "elab_as_elim",
+    "by_elab",
+    "term_by_elab",
+    "run_tac",
+    "run_cmd",
+    "run_meta",
+    "run_elab",
+    "unif_hint",
+    "binder_predicate",
+    "simproc",
+    "builtin_simproc",
+    "simproc_decl",
+    "dsimproc_decl",
+    "builtin_simproc_decl",
+    "builtin_dsimproc_decl",
+    "grind_pattern",
+    "register_option",
+    "register_builtin_option",
+    "register_simp_attr",
+    "declare_simp_like_tactic",
+    "seal",
+    "unseal",
+    "include",
+    "omit",
+    "add_decl_doc",
+    "init_quot",
     "notation",
     "infix",
     "infixl",
@@ -1245,16 +1274,263 @@ const FORBIDDEN_SCRIPT_KEYWORDS: &[&str] = &[
     "declare_syntax_cat",
     "initialize",
     "builtin_initialize",
+    "native_decide",
+    "unsafe",
+    "partial",
+    "noncomputable",
+    "mutual",
+    "local",
+    "scoped",
+    "private",
+    "protected",
+    "deriving",
 ];
 
+const UNCONDITIONAL_FORBIDDEN_WORDS: &[&str] = &[
+    "skipKernelTC",
+    "unsafeCast",
+    "sorryAx",
+    "ofReduceBool",
+    "trustCompiler",
+    "implemented_by",
+    "csimp",
+    "run_tac",
+    "run_cmd",
+    "run_meta",
+    "run_elab",
+    "by_elab",
+    "term_by_elab",
+    "elab_as_elim",
+    "elab_rules",
+    "macro_rules",
+    "native_decide",
+    "unsafe",
+    "builtin_initialize",
+    "declare_syntax_cat",
+    "register_option",
+    "register_builtin_option",
+    "register_simp_attr",
+    "declare_simp_like_tactic",
+    "simproc",
+    "builtin_simproc",
+    "simproc_decl",
+    "dsimproc_decl",
+    "builtin_simproc_decl",
+    "builtin_dsimproc_decl",
+    "grind_pattern",
+    "unif_hint",
+    "binder_predicate",
+    "add_decl_doc",
+    "init_quot",
+];
+
+const ALLOWED_SCRIPT_OPTIONS: &[&str] = &["maxRecDepth", "maxHeartbeats"];
+const ALLOWED_SCRIPT_OPTION_PREFIXES: &[&str] = &["grind.", "omega.", "simp.", "pp."];
+
+fn is_allowed_script_option(option: &str) -> bool {
+    ALLOWED_SCRIPT_OPTIONS.contains(&option)
+        || ALLOWED_SCRIPT_OPTION_PREFIXES
+            .iter()
+            .any(|prefix| option.starts_with(prefix))
+}
+
+fn skip_script_trivia(chars: &[char], mut i: usize) -> Option<usize> {
+    let n = chars.len();
+    while i < n {
+        let ch = chars[i];
+        if matches!(ch, ' ' | '\t' | '\r' | '\n') {
+            i += 1;
+            continue;
+        }
+        if ch == '-' && i + 1 < n && chars[i + 1] == '-' {
+            i += 2;
+            while i < n && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if ch == '/' && i + 1 < n && chars[i + 1] == '-' {
+            let mut depth = 1usize;
+            i += 2;
+            while i < n && depth > 0 {
+                if chars[i] == '/' && i + 1 < n && chars[i + 1] == '-' {
+                    depth += 1;
+                    i += 2;
+                } else if chars[i] == '-' && i + 1 < n && chars[i + 1] == '/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            if depth > 0 {
+                return None;
+            }
+            continue;
+        }
+        break;
+    }
+    Some(i)
+}
+
+fn read_script_option_clause(chars: &[char], start: usize) -> Result<usize, String> {
+    let n = chars.len();
+    let Some(name_start) = skip_script_trivia(chars, start) else {
+        return Err(
+            "a proof script may not use `set_option` without an allowed option name".into(),
+        );
+    };
+    if name_start >= n || !is_ident_start(chars[name_start]) {
+        return Err(
+            "a proof script may not use `set_option` without an allowed option name".into(),
+        );
+    }
+    let mut i = name_start + 1;
+    while i < n && is_ident_cont(chars[i]) {
+        i += 1;
+    }
+    while i + 1 < n && chars[i] == '.' && is_ident_start(chars[i + 1]) {
+        i += 2;
+        while i < n && is_ident_cont(chars[i]) {
+            i += 1;
+        }
+    }
+    let opt_name: String = chars[name_start..i].iter().collect();
+    if !is_allowed_script_option(&opt_name) {
+        return Err(format!("a proof script may not set option `{opt_name}`"));
+    }
+
+    let Some(val_start) = skip_script_trivia(chars, i) else {
+        return Err("a proof script may only use `set_option <option> <value> in <tactic>`".into());
+    };
+    if val_start >= n {
+        return Err("a proof script may only use `set_option <option> <value> in <tactic>`".into());
+    }
+    let mut val_end = val_start;
+    if chars[val_start].is_ascii_digit() {
+        while val_end < n && chars[val_end].is_ascii_digit() {
+            val_end += 1;
+        }
+    } else if is_ident_start(chars[val_start]) {
+        val_end += 1;
+        while val_end < n && is_ident_cont(chars[val_end]) {
+            val_end += 1;
+        }
+    } else {
+        return Err("a proof script may only use `set_option <option> <value> in <tactic>`".into());
+    }
+
+    let Some(in_start) = skip_script_trivia(chars, val_end) else {
+        return Err("a proof script may only use `set_option <option> <value> in <tactic>`".into());
+    };
+    if in_start >= n || !is_ident_start(chars[in_start]) {
+        return Err("a proof script may only use `set_option <option> <value> in <tactic>`".into());
+    }
+    let mut in_end = in_start + 1;
+    while in_end < n && is_ident_cont(chars[in_end]) {
+        in_end += 1;
+    }
+    let kw: String = chars[in_start..in_end].iter().collect();
+    if kw != "in" {
+        return Err("a proof script may only use `set_option <option> <value> in <tactic>`".into());
+    }
+    Ok(in_end)
+}
+
+fn is_lean_letter_like(c: char) -> bool {
+    let cp = c as u32;
+    (0x03b1..=0x03c9).contains(&cp) && cp != 0x03bb
+        || (0x0391..=0x03a9).contains(&cp) && cp != 0x03a0 && cp != 0x03a3
+        || (0x03ca..=0x03fb).contains(&cp)
+        || (0x1f00..=0x1ffe).contains(&cp)
+        || (0x2100..=0x214f).contains(&cp)
+        || (0x1d49c..=0x1d59f).contains(&cp)
+        || (0x00c0..=0x00ff).contains(&cp) && cp != 0x00d7 && cp != 0x00f7
+        || (0x0100..=0x017f).contains(&cp)
+}
+
+fn is_lean_subscript_alnum(c: char) -> bool {
+    let cp = c as u32;
+    (0x2080..=0x2089).contains(&cp)
+        || (0x2090..=0x209c).contains(&cp)
+        || (0x1d62..=0x1d6a).contains(&cp)
+        || cp == 0x2c7c
+}
+
 fn is_ident_start(c: char) -> bool {
-    c.is_alphabetic() || c == '_'
+    c.is_ascii_alphabetic() || c == '_' || is_lean_letter_like(c)
 }
 
 fn is_ident_cont(c: char) -> bool {
-    c.is_alphanumeric()
-        || matches!(c, '_' | '\'' | '?' | '!')
-        || ('\u{2070}'..='\u{209f}').contains(&c)
+    c.is_ascii_alphanumeric()
+        || matches!(c, '_' | '\'' | '!' | '?')
+        || is_lean_letter_like(c)
+        || is_lean_subscript_alnum(c)
+}
+
+fn is_qualified_field_in_raw(chars: &[char], word_start: usize) -> bool {
+    if word_start < 2 || chars[word_start - 1] != '.' {
+        return false;
+    }
+    let mut j = word_start - 1;
+    while j > 0 && is_ident_cont(chars[j - 1]) {
+        j -= 1;
+    }
+    if j == word_start - 1 {
+        return false;
+    }
+    is_ident_start(chars[j])
+}
+
+fn scan_raw_script(chars: &[char]) -> Option<String> {
+    let n = chars.len();
+    let mut i = 0;
+    while i < n {
+        if chars[i] == '@' && i + 1 < n && chars[i + 1] == '[' {
+            return Some("a proof script may not contain attributes".into());
+        }
+        if chars[i] == '#' && i + 1 < n && is_ident_start(chars[i + 1]) {
+            return Some("a proof script may not contain Lean commands".into());
+        }
+        if is_ident_start(chars[i]) {
+            let start = i;
+            i += 1;
+            while i < n && is_ident_cont(chars[i]) {
+                i += 1;
+            }
+            let word: String = chars[start..i].iter().collect();
+            if UNCONDITIONAL_FORBIDDEN_WORDS.contains(&word.as_str()) {
+                return Some(format!("a proof script may not contain `{word}`"));
+            }
+            if word == "set_option" {
+                if let Err(msg) = read_script_option_clause(chars, i) {
+                    return Some(msg);
+                }
+                continue;
+            }
+            if FORBIDDEN_SCRIPT_KEYWORDS.contains(&word.as_str())
+                && !is_qualified_field_in_raw(chars, start)
+            {
+                return Some(format!("a proof script may not contain `{word}`"));
+            }
+            continue;
+        }
+        if chars[i].is_ascii_digit() {
+            while i < n && is_ident_cont(chars[i]) {
+                i += 1;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    None
+}
+
+fn is_comment_opener_allowed_after(ch: Option<char>) -> bool {
+    matches!(
+        ch,
+        None | Some(' ' | '\t' | '\r' | '\n' | '(' | ')' | '[' | ']' | '{' | '}' | '⟨' | '⟩' | ',' | ';')
+    )
 }
 
 /// Validates a user-authored Lean tactic script so it cannot escape the theorem's tactic block.
@@ -1264,17 +1540,23 @@ pub fn script_problem(script: &str) -> Option<String> {
     let mut stack: Vec<char> = Vec::new();
     let mut tokens = 0usize;
     let mut after_dot = false;
+    let mut prev_ended_expr = false;
     let mut i = 0;
 
     while i < n {
         let ch = chars[i];
-        if ch.is_ascii_whitespace() {
+        if matches!(ch, ' ' | '\t' | '\r' | '\n') {
             after_dot = false;
+            prev_ended_expr = false;
             i += 1;
             continue;
         }
         if ch == '-' && i + 1 < n && chars[i + 1] == '-' {
+            if !is_comment_opener_allowed_after(if i > 0 { Some(chars[i - 1]) } else { None }) {
+                return Some("ambiguous comment opener in the proof script".into());
+            }
             after_dot = false;
+            prev_ended_expr = false;
             i += 2;
             while i < n && chars[i] != '\n' {
                 i += 1;
@@ -1282,7 +1564,11 @@ pub fn script_problem(script: &str) -> Option<String> {
             continue;
         }
         if ch == '/' && i + 1 < n && chars[i + 1] == '-' {
+            if !is_comment_opener_allowed_after(if i > 0 { Some(chars[i - 1]) } else { None }) {
+                return Some("ambiguous comment opener in the proof script".into());
+            }
             after_dot = false;
+            prev_ended_expr = false;
             let mut depth = 1usize;
             i += 2;
             while i < n && depth > 0 {
@@ -1301,7 +1587,7 @@ pub fn script_problem(script: &str) -> Option<String> {
             }
             continue;
         }
-        if ch == 'r' {
+        if ch == 'r' && !after_dot {
             let mut j = i + 1;
             while j < n && chars[j] == '#' {
                 j += 1;
@@ -1329,6 +1615,7 @@ pub fn script_problem(script: &str) -> Option<String> {
                 }
                 tokens += 1;
                 after_dot = false;
+                prev_ended_expr = true;
                 continue;
             }
         }
@@ -1343,6 +1630,9 @@ pub fn script_problem(script: &str) -> Option<String> {
                     i += 2;
                     continue;
                 }
+                if chars[i] == '{' {
+                    return Some("interpolated strings are not allowed in proof scripts".into());
+                }
                 if chars[i] == '"' {
                     closed = true;
                     i += 1;
@@ -1355,6 +1645,7 @@ pub fn script_problem(script: &str) -> Option<String> {
             }
             tokens += 1;
             after_dot = false;
+            prev_ended_expr = true;
             continue;
         }
         if ch == '\'' {
@@ -1362,10 +1653,20 @@ pub fn script_problem(script: &str) -> Option<String> {
             if i >= n || chars[i] == '\n' || chars[i] == '\'' {
                 return Some("unterminated character literal in the proof script".into());
             }
+            if chars[i] == '"' {
+                return Some(
+                    "double-quote character literals are not allowed in proof scripts".into(),
+                );
+            }
             if chars[i] == '\\' {
                 i += 1;
                 if i >= n {
                     return Some("unterminated character literal in the proof script".into());
+                }
+                if chars[i] == '"' {
+                    return Some(
+                        "double-quote character literals are not allowed in proof scripts".into(),
+                    );
                 }
                 if chars[i] == 'x' {
                     if i + 3 >= n
@@ -1399,6 +1700,7 @@ pub fn script_problem(script: &str) -> Option<String> {
             }
             tokens += 1;
             after_dot = false;
+            prev_ended_expr = true;
             continue;
         }
         if ch == '«' {
@@ -1412,6 +1714,7 @@ pub fn script_problem(script: &str) -> Option<String> {
             i = k + 1;
             tokens += 1;
             after_dot = false;
+            prev_ended_expr = true;
             continue;
         }
         if ch == '»' {
@@ -1420,11 +1723,15 @@ pub fn script_problem(script: &str) -> Option<String> {
         if ch == '#' && i + 1 < n && is_ident_start(chars[i + 1]) {
             return Some("a proof script may not contain Lean commands".into());
         }
+        if ch == '@' && i + 1 < n && chars[i + 1] == '[' {
+            return Some("a proof script may not contain attributes".into());
+        }
         if matches!(ch, '(' | '[' | '{' | '⟨') {
             stack.push(ch);
             i += 1;
             tokens += 1;
             after_dot = false;
+            prev_ended_expr = false;
             continue;
         }
         if matches!(ch, ')' | ']' | '}' | '⟩') {
@@ -1446,6 +1753,7 @@ pub fn script_problem(script: &str) -> Option<String> {
             i += 1;
             tokens += 1;
             after_dot = false;
+            prev_ended_expr = true;
             continue;
         }
         if is_ident_start(ch) {
@@ -1455,17 +1763,64 @@ pub fn script_problem(script: &str) -> Option<String> {
                 i += 1;
             }
             let word: String = chars[start..i].iter().collect();
-            if word.ends_with('!') && i < n && chars[i] == '"' {
+            if word.ends_with('!')
+                && let Some(next) = skip_script_trivia(&chars, i)
+                && next < n
+                && chars[next] == '"'
+            {
                 return Some("interpolated strings are not allowed in proof scripts".into());
             }
             if !after_dot && FORBIDDEN_SCRIPT_KEYWORDS.contains(&word.as_str()) {
                 return Some(format!("a proof script may not contain `{word}`"));
             }
+            if !after_dot && word == "set_option" {
+                match read_script_option_clause(&chars, i) {
+                    Ok(end) => {
+                        i = end;
+                        tokens += 4;
+                        after_dot = false;
+                        prev_ended_expr = false;
+                        continue;
+                    }
+                    Err(msg) => return Some(msg),
+                }
+            }
             tokens += 1;
             after_dot = false;
+            prev_ended_expr = true;
             continue;
         }
-        after_dot = ch == '.';
+        if ch.is_ascii_digit() {
+            if ch == '0' && i + 1 < n && matches!(chars[i + 1], 'x' | 'X') {
+                i += 2;
+                while i < n && (chars[i].is_ascii_hexdigit() || chars[i] == '_') {
+                    i += 1;
+                }
+            } else if ch == '0' && i + 1 < n && matches!(chars[i + 1], 'b' | 'B') {
+                i += 2;
+                while i < n && matches!(chars[i], '0' | '1' | '_') {
+                    i += 1;
+                }
+            } else if ch == '0' && i + 1 < n && matches!(chars[i + 1], 'o' | 'O') {
+                i += 2;
+                while i < n && matches!(chars[i], '0'..='7' | '_') {
+                    i += 1;
+                }
+            } else {
+                while i < n && (chars[i].is_ascii_digit() || chars[i] == '_') {
+                    i += 1;
+                }
+            }
+            if i < n && is_ident_start(chars[i]) {
+                return Some("invalid numeric literal suffix in the proof script".into());
+            }
+            tokens += 1;
+            after_dot = false;
+            prev_ended_expr = false;
+            continue;
+        }
+        after_dot = ch == '.' && prev_ended_expr;
+        prev_ended_expr = false;
         i += 1;
         tokens += 1;
     }
@@ -1480,7 +1835,7 @@ pub fn script_problem(script: &str) -> Option<String> {
     if tokens == 0 {
         return Some("the proof script is empty".into());
     }
-    None
+    scan_raw_script(&chars)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2953,7 +3308,7 @@ fn header_snapshot_dir(lean: &Path, header: &str) -> Option<PathBuf> {
     {
         h.update(format!("{}:{}", ms.as_millis(), cm.len()));
     }
-    h.update(b"\0");
+    h.update(b"\0trust=0\0");
     h.update(header.as_bytes());
     let digest = format!("{:x}", h.finalize());
     Some(cache_directory().join("snapshots").join(&digest[..24]))
@@ -2992,7 +3347,8 @@ fn ensure_header_snapshot(lean: &Path, header: &str, tmpdir: &Path) -> Option<Pa
     }
 
     let mut cmd = Command::new(lean);
-    cmd.arg(format!("--incr-header-save={}", staged_snap.display()))
+    cmd.arg("--trust=0")
+        .arg(format!("--incr-header-save={}", staged_snap.display()))
         .arg("-DmaxErrors=0")
         .arg("--json")
         .arg(&probe);
@@ -3175,6 +3531,7 @@ fn run_lean_file(
 
     let invoke = |snap: Option<&Path>| -> Result<Vec<LeanMessage>, RunFileError> {
         let mut cmd = Command::new(lean);
+        cmd.arg("--trust=0");
         if let Some(s) = snap {
             cmd.arg(format!("--incr-load={}", s.display()));
         }
@@ -3641,4 +3998,116 @@ pub fn render(
     }
     out.push(String::new());
     out.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn script_problem_rejects_adversarial_escapes_and_allows_safe_tactics() {
+        assert_eq!(script_problem("intro h; simp_all; exact Int.mul_pos h.1 h.2"), None);
+        assert_eq!(script_problem("set_option maxRecDepth 512 in grind"), None);
+        assert_eq!(script_problem("set_option grind.splits 16 in grind"), None);
+        assert_eq!(script_problem("exact @Int.mul_pos _ _ h.1 h.2"), None);
+
+        assert!(
+            script_problem("set_option debug.skipKernelTC true in sorry")
+                .unwrap()
+                .contains("debug.skipKernelTC")
+        );
+        assert!(
+            script_problem("set_option compiler.extract_closed false in grind")
+                .unwrap()
+                .contains("compiler.extract_closed")
+        );
+        assert!(script_problem("set_option 123 in grind").is_some());
+        assert!(script_problem("run_tac pure ()").unwrap().contains("run_tac"));
+        assert!(script_problem("run_cmd pure ()").unwrap().contains("run_cmd"));
+        assert!(script_problem("by_elab pure ()").unwrap().contains("by_elab"));
+        assert!(script_problem("native_decide").unwrap().contains("native_decide"));
+        assert!(script_problem("@[implemented_by foo] simp").unwrap().contains("attributes"));
+        assert!(script_problem("@[extern \"c\"] simp").unwrap().contains("attributes"));
+        assert!(script_problem("unsafe simp").unwrap().contains("unsafe"));
+        assert!(script_problem("partial simp").unwrap().contains("partial"));
+        assert!(script_problem("end; simp").unwrap().contains("end"));
+        assert!(script_problem("open Lean in simp").unwrap().contains("open"));
+        assert!(script_problem("#eval 1").unwrap().contains("Lean commands"));
+        assert!(script_problem("axiom bad : False").unwrap().contains("axiom"));
+        assert!(
+            script_problem(
+                "intro x; have _ := s! \"{(fun (_ : (1:Nat) = 2) => (0:Nat)) (by set_option debug.skipKernelTC true in decide +kernel)}\"; exact absurd c0._proof_1_1 (by decide)"
+            )
+            .unwrap()
+            .contains("interpolated strings")
+        );
+        assert!(
+            script_problem("have _ := s! \"plain\"; simp")
+                .unwrap()
+                .contains("interpolated strings")
+        );
+        assert!(
+            script_problem("have _ := throwError \"{1}\"; simp")
+                .unwrap()
+                .contains("interpolated strings")
+        );
+        assert!(
+            script_problem("set_option pp.all true")
+                .unwrap()
+                .contains("set_option <option> <value> in")
+        );
+        assert!(script_problem("run_meta pure ()").unwrap().contains("run_meta"));
+        assert!(script_problem("simproc bad := 1").unwrap().contains("simproc"));
+        assert!(
+            script_problem("register_option foo : Bool := {}")
+                .unwrap()
+                .contains("register_option")
+        );
+        assert!(
+            script_problem(
+                "constructor\n.trivial\n.set_option debug.skipKernelTC true in decide +kernel"
+            )
+            .unwrap()
+            .contains("debug.skipKernelTC")
+        );
+        assert!(script_problem(".native_decide").unwrap().contains("native_decide"));
+        assert_eq!(script_problem("exact Nat.def"), None);
+        assert!(
+            script_problem(
+                "first | (exact λ'\"' => 0) | (set_option debug.skipKernelTC true in decide +kernel) -- \"'a')"
+            )
+            .is_some()
+        );
+        assert!(
+            script_problem("have _ := '\"'; simp")
+                .unwrap()
+                .contains("double-quote character literals")
+        );
+        assert!(
+            script_problem("have _ := '\\\"'; simp")
+                .unwrap()
+                .contains("double-quote character literals")
+        );
+        let p = "set_option debug.skipKernelTC true in decide +kernel";
+        assert!(script_problem(&format!("iterate 0x1.{p}")).is_some());
+        assert!(script_problem(&format!("iterate 0b1.{p}")).is_some());
+        assert!(script_problem(&format!("first | rw [<--h] | {p} /-\n] -/")).is_some());
+        assert!(
+            script_problem(&format!(
+                "first | rw [show {{n : Nat //-1 = 1}} from 1] | {p} -- -/ }}]"
+            ))
+            .is_some()
+        );
+        assert!(
+            script_problem(&format!(
+                "first | rw [show (True \\/-1 = 1) from 1] | {p} -- -/ )]"
+            ))
+            .is_some()
+        );
+        assert!(script_problem(r#"have _ := 0xAr"\"" ; simp"#).is_some());
+        assert!(script_problem(&format!(r#"have _ := x.r"\"" ; {p}"#)).is_some());
+        assert!(script_problem(r#"exact (x)r"\" #exit ) ) " -- ""#).is_some());
+        assert!(script_problem(r#"exact "a"r"\" #print x " -- ""#).is_some());
+        assert!(script_problem(r#"exact «x»r"\" ) " -- ""#).is_some());
+    }
 }

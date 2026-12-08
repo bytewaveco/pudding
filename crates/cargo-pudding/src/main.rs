@@ -6,13 +6,16 @@ use pudding_core::protocol::{
     self, Finding, FindingKind, ProveBatchRequest, ProveLawRequest, Status,
 };
 use serde::Serialize;
-use std::collections::BTreeMap;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashSet};
 use std::env;
 use std::fs;
 use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::Instant;
+
+const BUNDLED_SKILL: &str = include_str!("../skills/pudding/SKILL.md");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Reporter {
@@ -39,6 +42,14 @@ struct LawOutcomeReport {
     test_path: String,
     #[serde(skip)]
     cargo_target: CargoTarget,
+    #[serde(skip)]
+    proof_script: Option<String>,
+    #[serde(skip)]
+    used_authored_proof: bool,
+    #[serde(skip)]
+    all_finite: bool,
+    #[serde(skip)]
+    cached_theorems: usize,
     file: String,
     line: usize,
     status: Status,
@@ -46,6 +57,402 @@ struct LawOutcomeReport {
     cases: usize,
     findings: Vec<Finding>,
     notes: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct ReceiptTaint {
+    code: &'static str,
+    message: String,
+}
+
+#[derive(Debug, Serialize)]
+struct ReceiptInput {
+    path: String,
+    role: &'static str,
+    sha256: String,
+}
+
+#[derive(Debug, Serialize)]
+struct ReceiptAuthoredProof {
+    law: String,
+    file: String,
+    line: usize,
+    proof_sha256: String,
+}
+
+#[derive(Debug, Serialize)]
+struct ReceiptLaw {
+    name: String,
+    file: String,
+    line: usize,
+    status: Status,
+    proof_mode: &'static str,
+    obligations: usize,
+    cases: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    proof_sha256: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct ReceiptCounts {
+    proved: usize,
+    checked: usize,
+    sampled: usize,
+    failed: usize,
+    skipped: usize,
+    todo: usize,
+}
+
+#[derive(Debug, Serialize)]
+struct ReceiptOptions {
+    strict: bool,
+    cross_check: bool,
+    cache: bool,
+    pre_check: bool,
+    package: Option<String>,
+    filters: Vec<String>,
+    name_filter: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct Receipt {
+    schema_version: u32,
+    verdict: &'static str,
+    ok: bool,
+    pudding_version: &'static str,
+    language: &'static str,
+    backend: &'static str,
+    compiler: &'static str,
+    lean_version: String,
+    lean_trust_level: u32,
+    options: ReceiptOptions,
+    taints: Vec<ReceiptTaint>,
+    counts: ReceiptCounts,
+    obligations: usize,
+    cached_obligations: usize,
+    cases: usize,
+    authored_proofs: Vec<ReceiptAuthoredProof>,
+    inputs: Vec<ReceiptInput>,
+    laws: Vec<ReceiptLaw>,
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(bytes);
+    format!("{:x}", h.finalize())
+}
+
+fn short_lean_version(raw: &str) -> String {
+    if let Some(rest) = raw.split("version ").nth(1) {
+        let ver = rest
+            .split(|c: char| c.is_whitespace() || c == ',')
+            .next()
+            .unwrap_or(raw);
+        if !ver.is_empty() {
+            return ver.to_string();
+        }
+    }
+    raw.to_string()
+}
+
+fn write_receipt_atomic(path: &Path, receipt: &Receipt) -> Result<(), String> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create directory for {}: {e}", path.display()))?;
+    }
+    let json = serde_json::to_string_pretty(receipt)
+        .map_err(|e| format!("failed to serialize receipt: {e}"))?
+        + "\n";
+    let mut tmp_os = path.as_os_str().to_os_string();
+    tmp_os.push(format!(".tmp.{}", std::process::id()));
+    let tmp = PathBuf::from(tmp_os);
+    fs::write(&tmp, json).map_err(|e| format!("failed to write {}: {e}", tmp.display()))?;
+    fs::rename(&tmp, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("failed to move receipt to {}: {e}", path.display())
+    })
+}
+
+fn write_failed_receipt(path: &Path, receipt: &Receipt) {
+    if let Err(e) = write_receipt_atomic(path, receipt) {
+        eprintln!("warning: could not write failure receipt: {e}");
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_failed_receipt(
+    strict: bool,
+    cross_check: bool,
+    use_cache: bool,
+    pre_check: bool,
+    package: Option<&str>,
+    name_filter: Option<&str>,
+    lean_version: &str,
+) -> Receipt {
+    let mut taints = Vec::new();
+    if !cross_check {
+        taints.push(ReceiptTaint {
+            code: "cross_check_disabled",
+            message: "laws were not executed against the real code (--no-cross-check)".into(),
+        });
+    }
+    if !pre_check {
+        taints.push(ReceiptTaint {
+            code: "pre_check_disabled",
+            message: "pre-proof `cargo check --tests` was skipped (--no-check)".into(),
+        });
+    }
+    if package.is_some() || name_filter.is_some() {
+        taints.push(ReceiptTaint {
+            code: "filtered_run",
+            message: "only a filtered subset of laws ran".into(),
+        });
+    }
+    Receipt {
+        schema_version: 1,
+        verdict: "failed",
+        ok: false,
+        pudding_version: env!("CARGO_PKG_VERSION"),
+        language: "rust",
+        backend: "rust",
+        compiler: "rustc",
+        lean_version: short_lean_version(lean_version),
+        lean_trust_level: 0,
+        options: ReceiptOptions {
+            strict,
+            cross_check,
+            cache: use_cache,
+            pre_check,
+            package: package.map(String::from),
+            filters: Vec::new(),
+            name_filter: name_filter.map(String::from),
+        },
+        taints,
+        counts: ReceiptCounts {
+            proved: 0,
+            checked: 0,
+            sampled: 0,
+            failed: 0,
+            skipped: 0,
+            todo: 0,
+        },
+        obligations: 0,
+        cached_obligations: 0,
+        cases: 0,
+        authored_proofs: Vec::new(),
+        inputs: Vec::new(),
+        laws: Vec::new(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_receipt(
+    index: &CrateIndex,
+    manifest_snapshot: Option<(PathBuf, String)>,
+    summary: &RunReport,
+    ok: bool,
+    had_parse_errors: bool,
+    crosscheck_skipped: Option<&str>,
+    strict: bool,
+    cross_check: bool,
+    use_cache: bool,
+    pre_check: bool,
+    package: Option<&str>,
+    name_filter: Option<&str>,
+) -> Receipt {
+    let mut taints = Vec::new();
+    if !cross_check {
+        taints.push(ReceiptTaint {
+            code: "cross_check_disabled",
+            message: "laws were not executed against the real code (--no-cross-check)".into(),
+        });
+    } else if let Some(reason) = crosscheck_skipped {
+        taints.push(ReceiptTaint {
+            code: "cross_check_skipped",
+            message: reason.to_string(),
+        });
+    }
+    if !pre_check {
+        taints.push(ReceiptTaint {
+            code: "pre_check_disabled",
+            message: "pre-proof `cargo check --tests` was skipped (--no-check)".into(),
+        });
+    }
+    if package.is_some() || name_filter.is_some() {
+        taints.push(ReceiptTaint {
+            code: "filtered_run",
+            message: "only a filtered subset of laws ran".into(),
+        });
+    }
+    let unproved = summary.checked + summary.sampled;
+    if unproved > 0 {
+        taints.push(ReceiptTaint {
+            code: "unproved_laws",
+            message: format!(
+                "{unproved} {} only executed, not proved",
+                if unproved == 1 { "law was" } else { "laws were" }
+            ),
+        });
+    }
+    if summary.skipped > 0 {
+        taints.push(ReceiptTaint {
+            code: "skipped_laws",
+            message: format!(
+                "{} {} skipped",
+                summary.skipped,
+                if summary.skipped == 1 { "law was" } else { "laws were" }
+            ),
+        });
+    }
+    if had_parse_errors {
+        taints.push(ReceiptTaint {
+            code: "parse_errors",
+            message: "one or more Rust source files had parse errors".into(),
+        });
+    }
+    if ok && summary.proved == 0 {
+        taints.push(ReceiptTaint {
+            code: "no_laws_proved",
+            message: "no laws were proved in this run".into(),
+        });
+    }
+
+    let law_files: HashSet<PathBuf> = index.laws.iter().map(|l| l.file.clone()).collect();
+    let mut input_map: BTreeMap<String, ReceiptInput> = BTreeMap::new();
+    let mut unhashed = 0usize;
+    let mut add_input = |file: &Path, role: &'static str, prehashed: Option<&str>| {
+        let digest = if let Some(h) = prehashed {
+            Some(h.to_string())
+        } else if let Some(h) = index.file_hashes.get(file) {
+            Some(h.clone())
+        } else {
+            fs::read(file).ok().map(|b| sha256_hex(&b))
+        };
+        let Some(sha256) = digest else {
+            unhashed += 1;
+            return;
+        };
+        let canon = fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
+        let path = rel_display(&index.root, &canon).replace('\\', "/");
+        input_map.entry(path.clone()).or_insert(ReceiptInput {
+            path,
+            role,
+            sha256,
+        });
+    };
+    for lf in &law_files {
+        add_input(lf, "law", None);
+    }
+    for file in index.file_crate.keys() {
+        if !law_files.contains(file) {
+            add_input(file, "source", None);
+        }
+    }
+    if let Some((manifest, digest)) = manifest_snapshot {
+        add_input(&manifest, "config", Some(&digest));
+    }
+    if unhashed > 0 {
+        taints.push(ReceiptTaint {
+            code: "unhashed_inputs",
+            message: format!(
+                "{unhashed} {} could not be hashed",
+                if unhashed == 1 { "input file" } else { "input files" }
+            ),
+        });
+    }
+
+    let mut authored_proofs = Vec::new();
+    let mut receipt_laws = Vec::with_capacity(summary.laws.len());
+    for l in &summary.laws {
+        let proof_sha256 = if l.used_authored_proof {
+            l.proof_script.as_deref().map(|s| sha256_hex(s.as_bytes()))
+        } else {
+            None
+        };
+        let norm_file = l.file.replace('\\', "/");
+        if let Some(digest) = &proof_sha256
+            && l.status == Status::Proved
+        {
+            authored_proofs.push(ReceiptAuthoredProof {
+                law: l.name.clone(),
+                file: norm_file.clone(),
+                line: l.line,
+                proof_sha256: digest.clone(),
+            });
+        }
+        let proof_mode = match l.status {
+            Status::Failed => "failed",
+            Status::Skipped | Status::Todo => "skipped",
+            Status::Checked | Status::Sampled => "executed",
+            Status::Proved => {
+                if proof_sha256.is_some() {
+                    "authored"
+                } else if l.all_finite {
+                    "finite"
+                } else {
+                    "automatic"
+                }
+            }
+        };
+        receipt_laws.push(ReceiptLaw {
+            name: l.name.clone(),
+            file: norm_file,
+            line: l.line,
+            status: l.status,
+            proof_mode,
+            obligations: l.theorems,
+            cases: l.cases,
+            proof_sha256,
+        });
+    }
+
+    let verdict = if !ok {
+        "failed"
+    } else if !taints.is_empty() {
+        "tainted"
+    } else {
+        "proved"
+    };
+
+    let cached_obligations: usize = summary.laws.iter().map(|l| l.cached_theorems).sum();
+
+    Receipt {
+        schema_version: 1,
+        verdict,
+        ok,
+        pudding_version: env!("CARGO_PKG_VERSION"),
+        language: "rust",
+        backend: "rust",
+        compiler: "rustc",
+        lean_version: short_lean_version(&summary.lean_version),
+        lean_trust_level: 0,
+        options: ReceiptOptions {
+            strict,
+            cross_check,
+            cache: use_cache,
+            pre_check,
+            package: package.map(String::from),
+            filters: Vec::new(),
+            name_filter: name_filter.map(String::from),
+        },
+        taints,
+        counts: ReceiptCounts {
+            proved: summary.proved,
+            checked: summary.checked,
+            sampled: summary.sampled,
+            failed: summary.failed,
+            skipped: summary.skipped,
+            todo: 0,
+        },
+        obligations: summary.theorems,
+        cached_obligations,
+        cases: summary.cases,
+        authored_proofs,
+        inputs: input_map.into_values().collect(),
+        laws: receipt_laws,
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -133,6 +540,11 @@ fn main() -> ExitCode {
         return run_rpc();
     }
 
+    if args.first().map(String::as_str) == Some("skill") {
+        print!("{BUNDLED_SKILL}");
+        return ExitCode::SUCCESS;
+    }
+
     if args.first().map(String::as_str) == Some("install-lean") {
         let full = args.iter().any(|a| a == "--full");
         let local = args.iter().any(|a| a == "--local");
@@ -156,6 +568,35 @@ fn main() -> ExitCode {
     let mut cross_check = true;
     let mut pre_check = true;
     let mut emit_path: Option<PathBuf> = None;
+    let mut receipt_path: Option<PathBuf> = None;
+    let mut scan = 0;
+    while scan < args.len() {
+        match args[scan].as_str() {
+            "--receipt" => {
+                if scan + 1 < args.len() {
+                    let p = PathBuf::from(&args[scan + 1]);
+                    let _ = fs::remove_file(&p);
+                    receipt_path = Some(p);
+                }
+                scan += 2;
+            }
+            other if other.starts_with("--receipt=") => {
+                let val = &other["--receipt=".len()..];
+                if !val.is_empty() {
+                    let p = PathBuf::from(val);
+                    let _ = fs::remove_file(&p);
+                    receipt_path = Some(p);
+                }
+                scan += 1;
+            }
+            "--emit" | "--reporter" | "-t" | "--name" | "-p" | "--package" => {
+                scan += 2;
+            }
+            _ => {
+                scan += 1;
+            }
+        }
+    }
     let mut reporter = if env::var("GITHUB_ACTIONS").ok().as_deref() == Some("true") {
         Reporter::Github
     } else {
@@ -174,37 +615,77 @@ fn main() -> ExitCode {
             "--no-check" => pre_check = false,
             "--emit" => {
                 i += 1;
-                if i < args.len() {
-                    emit_path = Some(PathBuf::from(&args[i]));
+                if i >= args.len() {
+                    eprintln!("missing value for --emit");
+                    return ExitCode::from(2);
                 }
+                emit_path = Some(PathBuf::from(&args[i]));
+            }
+            "--receipt" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("missing value for --receipt");
+                    return ExitCode::from(2);
+                }
+                let p = PathBuf::from(&args[i]);
+                let _ = fs::remove_file(&p);
+                receipt_path = Some(p);
+            }
+            other if other.starts_with("--receipt=") => {
+                let val = &other["--receipt=".len()..];
+                if val.is_empty() {
+                    eprintln!("missing value for --receipt");
+                    return ExitCode::from(2);
+                }
+                let p = PathBuf::from(val);
+                let _ = fs::remove_file(&p);
+                receipt_path = Some(p);
             }
             "--reporter" => {
                 i += 1;
-                if i < args.len() {
-                    reporter = match args[i].as_str() {
-                        "verbose" => Reporter::Verbose,
-                        "json" => Reporter::Json,
-                        "github" => Reporter::Github,
-                        _ => Reporter::Default,
-                    };
+                if i >= args.len() {
+                    eprintln!("missing value for --reporter");
+                    return ExitCode::from(2);
                 }
+                reporter = match args[i].as_str() {
+                    "verbose" => Reporter::Verbose,
+                    "json" => Reporter::Json,
+                    "github" => Reporter::Github,
+                    _ => Reporter::Default,
+                };
             }
             "-t" | "--name" => {
                 i += 1;
-                if i < args.len() {
-                    name_filter = Some(args[i].clone());
+                if i >= args.len() {
+                    eprintln!("missing value for {}", args[i - 1]);
+                    return ExitCode::from(2);
                 }
+                name_filter = Some(args[i].clone());
             }
             "-p" | "--package" => {
                 i += 1;
-                if i < args.len() {
-                    package = Some(args[i].clone());
+                if i >= args.len() {
+                    eprintln!("missing value for {}", args[i - 1]);
+                    return ExitCode::from(2);
                 }
+                package = Some(args[i].clone());
             }
             other if !other.starts_with('-') => {
                 target_path = Some(PathBuf::from(other));
             }
             other => {
+                if let Some(rp) = &receipt_path {
+                    let r = build_failed_receipt(
+                        strict,
+                        cross_check,
+                        use_cache,
+                        pre_check,
+                        package.as_deref(),
+                        name_filter.as_deref(),
+                        "none",
+                    );
+                    write_failed_receipt(rp, &r);
+                }
                 eprintln!("unknown option: {other}");
                 return ExitCode::from(2);
             }
@@ -225,6 +706,18 @@ fn main() -> ExitCode {
         check_cmd.current_dir(&cargo_dir);
         match check_cmd.output() {
             Ok(out) if !out.status.success() => {
+                if let Some(rp) = &receipt_path {
+                    let r = build_failed_receipt(
+                        strict,
+                        cross_check,
+                        use_cache,
+                        pre_check,
+                        package.as_deref(),
+                        name_filter.as_deref(),
+                        "none",
+                    );
+                    write_failed_receipt(rp, &r);
+                }
                 eprintln!(
                     "Rust type-check failed; fix compiler errors before proving laws:\n{}",
                     String::from_utf8_lossy(&out.stderr)
@@ -232,6 +725,18 @@ fn main() -> ExitCode {
                 return ExitCode::from(1);
             }
             Err(e) => {
+                if let Some(rp) = &receipt_path {
+                    let r = build_failed_receipt(
+                        strict,
+                        cross_check,
+                        use_cache,
+                        pre_check,
+                        package.as_deref(),
+                        name_filter.as_deref(),
+                        "none",
+                    );
+                    write_failed_receipt(rp, &r);
+                }
                 eprintln!(
                     "failed to run `cargo check --tests` (pass --no-check to skip): {e}"
                 );
@@ -240,9 +745,25 @@ fn main() -> ExitCode {
             Ok(_) => {}
         }
     }
+    let manifest_snapshot = cargo_dir_for(&root).and_then(|d| {
+        let m = d.join("Cargo.toml");
+        fs::read(&m).ok().map(|b| (m, sha256_hex(&b)))
+    });
     let index = match CrateIndex::load(&root) {
         Ok(idx) => idx,
         Err(e) => {
+            if let Some(rp) = &receipt_path {
+                let r = build_failed_receipt(
+                    strict,
+                    cross_check,
+                    use_cache,
+                    pre_check,
+                    package.as_deref(),
+                    name_filter.as_deref(),
+                    "none",
+                );
+                write_failed_receipt(rp, &r);
+            }
             eprintln!("error: {e}");
             return ExitCode::from(1);
         }
@@ -267,6 +788,35 @@ fn main() -> ExitCode {
         .collect();
 
     if laws.is_empty() {
+        if let Some(rp) = &receipt_path {
+            let empty = RunReport {
+                lean_version: "none".to_string(),
+                laws: Vec::new(),
+                proved: 0,
+                checked: 0,
+                sampled: 0,
+                skipped: 0,
+                failed: 0,
+                theorems: 0,
+                cases: 0,
+                elapsed_ms: started.elapsed().as_millis(),
+            };
+            let r = build_receipt(
+                &index,
+                manifest_snapshot,
+                &empty,
+                !had_parse_errors,
+                had_parse_errors,
+                None,
+                strict,
+                cross_check,
+                use_cache,
+                pre_check,
+                package.as_deref(),
+                name_filter.as_deref(),
+            );
+            write_failed_receipt(rp, &r);
+        }
         eprintln!("No #[pudding::law] functions found under {}", root.display());
         return if had_parse_errors {
             ExitCode::from(1)
@@ -321,6 +871,18 @@ fn main() -> ExitCode {
         }) {
             Ok(r) => Some(r),
             Err(e) => {
+                if let Some(rp) = &receipt_path {
+                    let r = build_failed_receipt(
+                        strict,
+                        cross_check,
+                        use_cache,
+                        pre_check,
+                        package.as_deref(),
+                        name_filter.as_deref(),
+                        "none",
+                    );
+                    write_failed_receipt(rp, &r);
+                }
                 eprintln!("error: {e}");
                 return ExitCode::from(1);
             }
@@ -359,11 +921,24 @@ fn main() -> ExitCode {
         match &prepared[idx] {
             Prepared::Translated => {
                 let res = prove_results.remove(&idx).unwrap();
+                let all_finite = !res.emitted_statements.is_empty()
+                    && res
+                        .emitted_statements
+                        .iter()
+                        .all(|s| pudding_core::lean::proof_kind(s) == pudding_core::lean::ProofKind::Finite);
+                let used_authored_proof = res
+                    .emitted_statements
+                    .iter()
+                    .any(|s| pudding_core::lean::proof_kind(s) == pudding_core::lean::ProofKind::Authored);
                 reports.push(LawOutcomeReport {
                     name: law.display_name.clone(),
                     fn_name: law.fn_name.clone(),
                     test_path,
                     cargo_target,
+                    proof_script: law.proof.clone(),
+                    used_authored_proof,
+                    all_finite,
+                    cached_theorems: res.cached_theorems,
                     file: rel,
                     line: law.line,
                     status: res.status,
@@ -399,6 +974,10 @@ fn main() -> ExitCode {
                     fn_name: law.fn_name.clone(),
                     test_path,
                     cargo_target,
+                    proof_script: law.proof.clone(),
+                    used_authored_proof: false,
+                    all_finite: false,
+                    cached_theorems: 0,
                     file: rel,
                     line: law.line,
                     status,
@@ -412,8 +991,18 @@ fn main() -> ExitCode {
     }
 
     // Step 3: Cross-check proved laws and execute refused laws via `cargo test`.
-    if cross_check && let Some(cargo_dir) = cargo_dir_for(&root) {
-        run_cargo_crosscheck(&cargo_dir, package.as_deref(), &mut reports);
+    let mut crosscheck_skipped: Option<String> = None;
+    if cross_check {
+        if let Some(cargo_dir) = cargo_dir_for(&root) {
+            if let Some(err) = run_cargo_crosscheck(&cargo_dir, package.as_deref(), &mut reports) {
+                crosscheck_skipped = Some(err);
+            }
+        } else {
+            crosscheck_skipped = Some(
+                "cross-check did not run because no Cargo.toml was found for the target path"
+                    .to_string(),
+            );
+        }
     }
 
     let proved = reports.iter().filter(|r| r.status == Status::Proved).count();
@@ -437,6 +1026,29 @@ fn main() -> ExitCode {
         elapsed_ms: started.elapsed().as_millis(),
     };
 
+    let ok = summary.failed == 0 && !had_parse_errors && !emit_failed;
+    let mut receipt_failed = false;
+    if let Some(rp) = &receipt_path {
+        let receipt = build_receipt(
+            &index,
+            manifest_snapshot,
+            &summary,
+            ok,
+            had_parse_errors,
+            crosscheck_skipped.as_deref(),
+            strict,
+            cross_check,
+            use_cache,
+            pre_check,
+            package.as_deref(),
+            name_filter.as_deref(),
+        );
+        if let Err(e) = write_receipt_atomic(rp, &receipt) {
+            eprintln!("error: {e}");
+            receipt_failed = true;
+        }
+    }
+
     match reporter {
         Reporter::Json => {
             println!("{}", serde_json::to_string_pretty(&summary).unwrap());
@@ -450,7 +1062,7 @@ fn main() -> ExitCode {
         }
     }
 
-    if summary.failed > 0 || had_parse_errors || emit_failed {
+    if !ok || receipt_failed {
         ExitCode::from(1)
     } else {
         ExitCode::SUCCESS
@@ -510,7 +1122,11 @@ fn escape_tsv(s: &str) -> String {
     out
 }
 
-fn run_cargo_crosscheck(root: &Path, package: Option<&str>, reports: &mut [LawOutcomeReport]) {
+fn run_cargo_crosscheck(
+    root: &Path,
+    package: Option<&str>,
+    reports: &mut [LawOutcomeReport],
+) -> Option<String> {
     let to_check: Vec<usize> = reports
         .iter()
         .enumerate()
@@ -518,11 +1134,13 @@ fn run_cargo_crosscheck(root: &Path, package: Option<&str>, reports: &mut [LawOu
         .map(|(i, _)| i)
         .collect();
     if to_check.is_empty() {
-        return;
+        return None;
     }
 
+    let mut skipped_reason: Option<String> = None;
+
     let Ok(mut verdict_file) = tempfile::NamedTempFile::new() else {
-        return;
+        return Some("cross-check skipped: could not create temporary verdict file".to_string());
     };
     for r in reports.iter() {
         let status_str = match r.status {
@@ -680,7 +1298,18 @@ fn run_cargo_crosscheck(root: &Path, package: Option<&str>, reports: &mut [LawOu
                                     .unwrap_or_else(|| stdout.trim().chars().take(1000).collect()),
                             ),
                         });
-                    } else if r.status == Status::Sampled
+                    } else if r.status == Status::Proved
+                        && !passed_tests.contains(&r.test_path)
+                    {
+                        let msg = format!(
+                            "cross-check skipped: `{}` did not execute under `cargo test`",
+                            r.test_path
+                        );
+                        if skipped_reason.is_none() {
+                            skipped_reason = Some(msg.clone());
+                        }
+                        r.notes.push(msg);
+                    } else if matches!(r.status, Status::Checked | Status::Sampled)
                         && !passed_tests.contains(&r.test_path)
                     {
                         r.status = Status::Failed;
@@ -700,17 +1329,20 @@ fn run_cargo_crosscheck(root: &Path, package: Option<&str>, reports: &mut [LawOu
                 }
             }
             Err(e) => {
+                let msg = format!("cross-check skipped: could not run `cargo test`: {e}");
+                if skipped_reason.is_none() {
+                    skipped_reason = Some(msg.clone());
+                }
                 for idx in idxs {
                     if reports[idx].status == Status::Sampled {
                         reports[idx].status = Status::Skipped;
                     }
-                    reports[idx]
-                        .notes
-                        .push(format!("cross-check skipped: could not run `cargo test`: {e}"));
+                    reports[idx].notes.push(msg.clone());
                 }
             }
         }
     }
+    skipped_reason
 }
 
 fn extract_test_failure(stdout: &str, test_path: &str, fn_name: &str) -> Option<String> {
@@ -858,6 +1490,7 @@ fn print_help() {
 USAGE:
   cargo pudding [OPTIONS] [PATH]
   cargo pudding install-lean [--full] [--local]
+  cargo pudding skill               Print the bundled agent SKILL.md
   cargo-pudding --bridge            Single-shot JSON prover bridge
   cargo-pudding --rpc               Persistent NDJSON RPC bridge for TS/external frontends
 
@@ -869,6 +1502,7 @@ OPTIONS:
   --no-check              Skip pre-proof `cargo check --tests`
   --no-cross-check        Skip running `cargo test` cross-checks
   --emit <file>           Write the generated Lean 4 theorems to <file>
+  --receipt <file>        Write a JSON verification receipt to <file>
   --reporter <kind>       default | verbose | json | github"
     );
 }

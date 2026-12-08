@@ -294,6 +294,9 @@ const FORBIDDEN_SCRIPT_KEYWORDS = new Set([
   'import',
   'namespace',
   'section',
+  'end',
+  'open',
+  'export',
   'universe',
   'variable',
   'attribute',
@@ -302,6 +305,32 @@ const FORBIDDEN_SCRIPT_KEYWORDS = new Set([
   'syntax',
   'elab',
   'elab_rules',
+  'elab_as_elim',
+  'by_elab',
+  'term_by_elab',
+  'run_tac',
+  'run_cmd',
+  'run_meta',
+  'run_elab',
+  'unif_hint',
+  'binder_predicate',
+  'simproc',
+  'builtin_simproc',
+  'simproc_decl',
+  'dsimproc_decl',
+  'builtin_simproc_decl',
+  'builtin_dsimproc_decl',
+  'grind_pattern',
+  'register_option',
+  'register_builtin_option',
+  'register_simp_attr',
+  'declare_simp_like_tactic',
+  'seal',
+  'unseal',
+  'include',
+  'omit',
+  'add_decl_doc',
+  'init_quot',
   'notation',
   'infix',
   'infixl',
@@ -311,17 +340,330 @@ const FORBIDDEN_SCRIPT_KEYWORDS = new Set([
   'declare_syntax_cat',
   'initialize',
   'builtin_initialize',
+  'native_decide',
+  'unsafe',
+  'partial',
+  'noncomputable',
+  'mutual',
+  'local',
+  'scoped',
+  'private',
+  'protected',
+  'deriving',
 ])
+
+const UNCONDITIONAL_FORBIDDEN_WORDS = new Set([
+  'skipKernelTC',
+  'unsafeCast',
+  'sorryAx',
+  'ofReduceBool',
+  'trustCompiler',
+  'implemented_by',
+  'csimp',
+  'run_tac',
+  'run_cmd',
+  'run_meta',
+  'run_elab',
+  'by_elab',
+  'term_by_elab',
+  'elab_as_elim',
+  'elab_rules',
+  'macro_rules',
+  'native_decide',
+  'unsafe',
+  'builtin_initialize',
+  'declare_syntax_cat',
+  'register_option',
+  'register_builtin_option',
+  'register_simp_attr',
+  'declare_simp_like_tactic',
+  'simproc',
+  'builtin_simproc',
+  'simproc_decl',
+  'dsimproc_decl',
+  'builtin_simproc_decl',
+  'builtin_dsimproc_decl',
+  'grind_pattern',
+  'unif_hint',
+  'binder_predicate',
+  'add_decl_doc',
+  'init_quot',
+])
+
+const ALLOWED_SCRIPT_OPTIONS = new Set(['maxRecDepth', 'maxHeartbeats'])
+const ALLOWED_SCRIPT_OPTION_PREFIXES = ['grind.', 'omega.', 'simp.', 'pp.']
+
+function isAllowedScriptOption(option: string): boolean {
+  return (
+    ALLOWED_SCRIPT_OPTIONS.has(option) ||
+    ALLOWED_SCRIPT_OPTION_PREFIXES.some((prefix) => option.startsWith(prefix))
+  )
+}
+
+function isLeanLetterLike(cp: number): boolean {
+  return (
+    (cp >= 0x03b1 && cp <= 0x03c9 && cp !== 0x03bb) ||
+    (cp >= 0x0391 && cp <= 0x03a9 && cp !== 0x03a0 && cp !== 0x03a3) ||
+    (cp >= 0x03ca && cp <= 0x03fb) ||
+    (cp >= 0x1f00 && cp <= 0x1ffe) ||
+    (cp >= 0x2100 && cp <= 0x214f) ||
+    (cp >= 0x1d49c && cp <= 0x1d59f) ||
+    (cp >= 0x00c0 && cp <= 0x00ff && cp !== 0x00d7 && cp !== 0x00f7) ||
+    (cp >= 0x0100 && cp <= 0x017f)
+  )
+}
+
+function isLeanSubScriptAlnum(cp: number): boolean {
+  return (
+    (cp >= 0x2080 && cp <= 0x2089) ||
+    (cp >= 0x2090 && cp <= 0x209c) ||
+    (cp >= 0x1d62 && cp <= 0x1d6a) ||
+    cp === 0x2c7c
+  )
+}
+
+function isLeanAlpha(cp: number): boolean {
+  return (cp >= 0x41 && cp <= 0x5a) || (cp >= 0x61 && cp <= 0x7a)
+}
+
+function isLeanDigit(cp: number): boolean {
+  return cp >= 0x30 && cp <= 0x39
+}
+
+function isIdFirst(cp: number): boolean {
+  return isLeanAlpha(cp) || cp === 0x5f || isLeanLetterLike(cp)
+}
+
+function isIdRest(cp: number): boolean {
+  return (
+    isLeanAlpha(cp) ||
+    isLeanDigit(cp) ||
+    cp === 0x5f ||
+    cp === 0x27 ||
+    cp === 0x21 ||
+    cp === 0x3f ||
+    isLeanLetterLike(cp) ||
+    isLeanSubScriptAlnum(cp)
+  )
+}
+
+function cpWidth(cp: number): number {
+  return cp > 0xffff ? 2 : 1
+}
+
+function skipScriptTrivia(script: string, start: number): number | undefined {
+  const n = script.length
+  let i = start
+
+  while (i < n) {
+    const ch = script[i]!
+
+    if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n') {
+      i++
+      continue
+    }
+
+    if (ch === '-' && script[i + 1] === '-') {
+      i += 2
+      while (i < n && script[i] !== '\n') i++
+      continue
+    }
+
+    if (ch === '/' && script[i + 1] === '-') {
+      let depth = 1
+      i += 2
+
+      while (i < n && depth > 0) {
+        if (script[i] === '/' && script[i + 1] === '-') {
+          depth++
+          i += 2
+        } else if (script[i] === '-' && script[i + 1] === '/') {
+          depth--
+          i += 2
+        } else i++
+      }
+
+      if (depth > 0) return undefined
+      continue
+    }
+
+    break
+  }
+
+  return i
+}
+
+function readIdentEnd(script: string, start: number): number {
+  const n = script.length
+  let i = start
+  const first = script.codePointAt(i)
+  if (first === undefined || !isIdFirst(first)) return start
+  i += cpWidth(first)
+
+  while (i < n) {
+    const cp = script.codePointAt(i)!
+    if (!isIdRest(cp)) break
+    i += cpWidth(cp)
+  }
+
+  return i
+}
+
+function readScriptOptionClause(
+  script: string,
+  start: number,
+): { name: string; end: number } | { error: string } {
+  const n = script.length
+  const nameStart = skipScriptTrivia(script, start)
+  if (nameStart === undefined || nameStart >= n) {
+    return { error: 'a proof script may not use `set_option` without an allowed option name' }
+  }
+
+  let i = readIdentEnd(script, nameStart)
+  if (i === nameStart) {
+    return { error: 'a proof script may not use `set_option` without an allowed option name' }
+  }
+
+  while (i + 1 < n && script[i] === '.') {
+    const nextEnd = readIdentEnd(script, i + 1)
+    if (nextEnd === i + 1) break
+    i = nextEnd
+  }
+
+  const name = script.slice(nameStart, i)
+  if (!isAllowedScriptOption(name)) {
+    return { error: `a proof script may not set option \`${name}\`` }
+  }
+
+  const valStart = skipScriptTrivia(script, i)
+  if (valStart === undefined || valStart >= n) {
+    return { error: 'a proof script may only use `set_option <option> <value> in <tactic>`' }
+  }
+
+  let valEnd = valStart
+  const firstCp = script.codePointAt(valStart)!
+
+  if (isLeanDigit(firstCp)) {
+    while (valEnd < n && isLeanDigit(script.codePointAt(valEnd)!)) valEnd++
+  } else if (isIdFirst(firstCp)) {
+    valEnd = readIdentEnd(script, valStart)
+  } else {
+    return { error: 'a proof script may only use `set_option <option> <value> in <tactic>`' }
+  }
+
+  const inStart = skipScriptTrivia(script, valEnd)
+  if (inStart === undefined || inStart >= n) {
+    return { error: 'a proof script may only use `set_option <option> <value> in <tactic>`' }
+  }
+
+  const inEnd = readIdentEnd(script, inStart)
+  if (inEnd === inStart || script.slice(inStart, inEnd) !== 'in') {
+    return { error: 'a proof script may only use `set_option <option> <value> in <tactic>`' }
+  }
+
+  return { name, end: inEnd }
+}
 
 const OPEN_DELIMS: Record<string, string> = { '(': ')', '[': ']', '{': '}', '⟨': '⟩' }
 const CLOSE_DELIMS: Record<string, string> = { ')': '(', ']': '[', '}': '{', '⟩': '⟨' }
-const IDENT_START = /^[\p{L}_]$/u
-const IDENT_CONT = /^[\p{L}\p{N}_'?!\u2070-\u209f]$/u
+
+function isQualifiedFieldInRaw(script: string, wordStart: number): boolean {
+  if (wordStart < 2 || script[wordStart - 1] !== '.') return false
+  let j = wordStart - 1
+
+  while (j > 0) {
+    const prev = script.charCodeAt(j - 1)
+    let cpStart = j - 1
+    if (prev >= 0xdc00 && prev <= 0xdfff && j >= 2) {
+      const hi = script.charCodeAt(j - 2)
+      if (hi >= 0xd800 && hi <= 0xdbff) cpStart = j - 2
+    }
+
+    const cp = script.codePointAt(cpStart)!
+    if (!isIdRest(cp)) break
+    j = cpStart
+  }
+
+  if (j === wordStart - 1) return false
+  return isIdFirst(script.codePointAt(j)!)
+}
+
+function scanRawScript(script: string): string | undefined {
+  const n = script.length
+  let i = 0
+
+  while (i < n) {
+    if (script[i] === '@' && script[i + 1] === '[') {
+      return 'a proof script may not contain attributes'
+    }
+
+    if (script[i] === '#' && i + 1 < n && isIdFirst(script.codePointAt(i + 1)!)) {
+      return 'a proof script may not contain Lean commands'
+    }
+
+    const cp = script.codePointAt(i)!
+
+    if (isIdFirst(cp)) {
+      const start = i
+      i = readIdentEnd(script, i)
+      const word = script.slice(start, i)
+
+      if (UNCONDITIONAL_FORBIDDEN_WORDS.has(word)) {
+        return `a proof script may not contain \`${word}\``
+      }
+
+      if (word === 'set_option') {
+        const parsed = readScriptOptionClause(script, i)
+        if ('error' in parsed) return parsed.error
+        continue
+      }
+
+      if (FORBIDDEN_SCRIPT_KEYWORDS.has(word) && !isQualifiedFieldInRaw(script, start)) {
+        return `a proof script may not contain \`${word}\``
+      }
+
+      continue
+    }
+
+    if (isLeanDigit(cp)) {
+      while (i < n && isIdRest(script.codePointAt(i)!)) {
+        i += cpWidth(script.codePointAt(i)!)
+      }
+
+      continue
+    }
+
+    i += cpWidth(cp)
+  }
+
+  return undefined
+}
+
+function isCommentOpenerAllowedAfter(ch: string | undefined): boolean {
+  return (
+    ch === undefined ||
+    ch === ' ' ||
+    ch === '\t' ||
+    ch === '\r' ||
+    ch === '\n' ||
+    ch === '(' ||
+    ch === ')' ||
+    ch === '[' ||
+    ch === ']' ||
+    ch === '{' ||
+    ch === '}' ||
+    ch === '⟨' ||
+    ch === '⟩' ||
+    ch === ',' ||
+    ch === ';'
+  )
+}
 
 export function scriptProblem(script: string): string | undefined {
   const stack: string[] = []
   let tokens = 0
   let afterDot = false
+  let prevEndedExpr = false
   let i = 0
   const n = script.length
 
@@ -330,19 +672,30 @@ export function scriptProblem(script: string): string | undefined {
 
     if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n') {
       afterDot = false
+      prevEndedExpr = false
       i++
       continue
     }
 
     if (ch === '-' && script[i + 1] === '-') {
+      if (!isCommentOpenerAllowedAfter(i > 0 ? script[i - 1] : undefined)) {
+        return 'ambiguous comment opener in the proof script'
+      }
+
       afterDot = false
+      prevEndedExpr = false
       i += 2
       while (i < n && script[i] !== '\n') i++
       continue
     }
 
     if (ch === '/' && script[i + 1] === '-') {
+      if (!isCommentOpenerAllowedAfter(i > 0 ? script[i - 1] : undefined)) {
+        return 'ambiguous comment opener in the proof script'
+      }
+
       afterDot = false
+      prevEndedExpr = false
       let depth = 1
       i += 2
 
@@ -360,7 +713,7 @@ export function scriptProblem(script: string): string | undefined {
       continue
     }
 
-    if (ch === 'r') {
+    if (ch === 'r' && !afterDot) {
       let j = i + 1
       while (j < n && script[j] === '#') j++
 
@@ -372,6 +725,7 @@ export function scriptProblem(script: string): string | undefined {
         i = end + close.length
         tokens++
         afterDot = false
+        prevEndedExpr = true
         continue
       }
     }
@@ -389,6 +743,10 @@ export function scriptProblem(script: string): string | undefined {
           continue
         }
 
+        if (c === '{') {
+          return 'interpolated strings are not allowed in proof scripts'
+        }
+
         if (c === '"') {
           closed = true
           i++
@@ -401,6 +759,7 @@ export function scriptProblem(script: string): string | undefined {
       if (!closed) return 'unterminated string literal in the proof script'
       tokens++
       afterDot = false
+      prevEndedExpr = true
       continue
     }
 
@@ -410,10 +769,18 @@ export function scriptProblem(script: string): string | undefined {
       if (i >= n || script[i] === '\n' || script[i] === "'")
         return 'unterminated character literal in the proof script'
 
+      if (script[i] === '"') {
+        return 'double-quote character literals are not allowed in proof scripts'
+      }
+
       if (script[i] === '\\') {
         i++
         if (i >= n) return 'unterminated character literal in the proof script'
         const esc = script[i]!
+
+        if (esc === '"') {
+          return 'double-quote character literals are not allowed in proof scripts'
+        }
 
         if (esc === 'x') {
           if (!/^[0-9a-fA-F]{2}'/.test(script.slice(i + 1, i + 4)))
@@ -432,13 +799,14 @@ export function scriptProblem(script: string): string | undefined {
         }
       } else {
         const cp = script.codePointAt(i)!
-        i += cp > 0xffff ? 2 : 1
+        i += cpWidth(cp)
         if (script[i] !== "'") return 'unterminated character literal in the proof script'
         i++
       }
 
       tokens++
       afterDot = false
+      prevEndedExpr = true
       continue
     }
 
@@ -448,13 +816,18 @@ export function scriptProblem(script: string): string | undefined {
       i = end + 1
       tokens++
       afterDot = false
+      prevEndedExpr = true
       continue
     }
 
     if (ch === '»') return 'unexpected `»` in the proof script'
 
-    if (ch === '#' && i + 1 < n && IDENT_START.test(script[i + 1]!)) {
+    if (ch === '#' && i + 1 < n && isIdFirst(script.codePointAt(i + 1)!)) {
       return 'a proof script may not contain Lean commands'
+    }
+
+    if (ch === '@' && script[i + 1] === '[') {
+      return 'a proof script may not contain attributes'
     }
 
     if (ch in OPEN_DELIMS) {
@@ -462,6 +835,7 @@ export function scriptProblem(script: string): string | undefined {
       i++
       tokens++
       afterDot = false
+      prevEndedExpr = false
       continue
     }
 
@@ -478,30 +852,71 @@ export function scriptProblem(script: string): string | undefined {
       i++
       tokens++
       afterDot = false
+      prevEndedExpr = true
       continue
     }
 
-    if (IDENT_START.test(ch)) {
+    const cp = script.codePointAt(i)!
+
+    if (isIdFirst(cp)) {
       const start = i
-      i++
-      while (i < n && IDENT_CONT.test(script[i]!)) i++
+      i = readIdentEnd(script, i)
       const word = script.slice(start, i)
 
-      if (word.endsWith('!') && script[i] === '"') {
-        return 'interpolated strings are not allowed in proof scripts'
+      if (word.endsWith('!')) {
+        const next = skipScriptTrivia(script, i)
+        if (next !== undefined && script[next] === '"') {
+          return 'interpolated strings are not allowed in proof scripts'
+        }
       }
 
       if (!afterDot && FORBIDDEN_SCRIPT_KEYWORDS.has(word)) {
         return `a proof script may not contain \`${word}\``
       }
 
+      if (!afterDot && word === 'set_option') {
+        const parsed = readScriptOptionClause(script, i)
+        if ('error' in parsed) return parsed.error
+        i = parsed.end
+        tokens += 4
+        afterDot = false
+        prevEndedExpr = false
+        continue
+      }
+
       tokens++
       afterDot = false
+      prevEndedExpr = true
       continue
     }
 
-    afterDot = ch === '.'
-    i++
+    if (isLeanDigit(cp)) {
+      if (ch === '0' && (script[i + 1] === 'x' || script[i + 1] === 'X')) {
+        i += 2
+        while (i < n && /[0-9a-fA-F_]/.test(script[i]!)) i++
+      } else if (ch === '0' && (script[i + 1] === 'b' || script[i + 1] === 'B')) {
+        i += 2
+        while (i < n && /[01_]/.test(script[i]!)) i++
+      } else if (ch === '0' && (script[i + 1] === 'o' || script[i + 1] === 'O')) {
+        i += 2
+        while (i < n && /[0-7_]/.test(script[i]!)) i++
+      } else {
+        while (i < n && (isLeanDigit(script.codePointAt(i)!) || script[i] === '_')) i++
+      }
+
+      if (i < n && isIdFirst(script.codePointAt(i)!)) {
+        return 'invalid numeric literal suffix in the proof script'
+      }
+
+      tokens++
+      afterDot = false
+      prevEndedExpr = false
+      continue
+    }
+
+    afterDot = ch === '.' && prevEndedExpr
+    prevEndedExpr = false
+    i += cpWidth(cp)
     tokens++
   }
 
@@ -512,7 +927,7 @@ export function scriptProblem(script: string): string | undefined {
   }
 
   if (tokens === 0) return 'the proof script is empty'
-  return undefined
+  return scanRawScript(script)
 }
 
 export function proofKind(statement: string): 'finite' | 'automatic' | 'authored' {
@@ -1342,7 +1757,7 @@ function headerSnapshotDir(lean: string, header: string): string | undefined {
         })()
       : ''
     const id = createHash('sha256')
-      .update(`${lean}:${stat.mtimeMs}:${stat.size}\0${libSig}\0${header}`)
+      .update(`${lean}:${stat.mtimeMs}:${stat.size}\0${libSig}\0trust=0\0${header}`)
       .digest('hex')
       .slice(0, 24)
     return join(cacheDirectory(), 'snapshots', id)
@@ -1376,7 +1791,7 @@ async function ensureHeaderSnapshot(
         await new Promise<void>((resolve, reject) => {
           execFile(
             lean,
-            [`--incr-header-save=${stagedSnap}`, '-DmaxErrors=0', '--json', probe],
+            ['--trust=0', `--incr-header-save=${stagedSnap}`, '-DmaxErrors=0', '--json', probe],
             { maxBuffer: 1 << 26, timeout: 20_000, killSignal: 'SIGKILL' },
             (error) => {
               if (error) reject(error)
@@ -1424,7 +1839,13 @@ function runFile(
     const file = join(directory, name)
     writeFile(file, source).then(() => {
       const invoke = (snap: string | undefined) => {
-        const args = [...(snap ? [`--incr-load=${snap}`] : []), '-DmaxErrors=0', '--json', file]
+        const args = [
+          '--trust=0',
+          ...(snap ? [`--incr-load=${snap}`] : []),
+          '-DmaxErrors=0',
+          '--json',
+          file,
+        ]
         execFile(
           lean,
           args,
