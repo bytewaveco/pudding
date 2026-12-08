@@ -27,6 +27,7 @@
     "dist/model.d.ts",
     "dist/runner.d.ts",
     "dist/vitest-plugin.d.ts",
+    "crates/cargo-pudding/skills/pudding/SKILL.md",
     "README.md",
     "LICENSE"
   ],

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { existsSync, readFileSync, watch as watchFiles } from 'node:fs'
+import { existsSync, readFileSync, rmSync, watch as watchFiles } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { createInterface } from 'node:readline/promises'
 import { fileURLToPath } from 'node:url'
@@ -15,6 +15,7 @@ Usage
   pudding [filters...] [options]   check law files; filters match parts of their paths
   pudding watch [filters...]       check again whenever a file changes
   pudding install-lean             download the Lean runtime
+  pudding skill                    print the bundled agent SKILL.md
 
 Options
   -t, --name <pattern>   only laws whose name matches this regular expression
@@ -24,6 +25,7 @@ Options
       --no-cache         ignore results from earlier runs
       --no-cross-check   do not execute laws against the real code
       --emit <file>      also write the generated Lean source to <file>
+      --receipt <file>   write a JSON verification receipt to <file>
       --cwd <dir>        project directory (default: current directory)
       --full             with install-lean: keep the whole toolchain
       --local            with install-lean: install into ./.toolchain, not the shared cache
@@ -34,7 +36,34 @@ Options
 const REPORTERS = ['default', 'verbose', 'json', 'github']
 const IGNORED = /(^|[\\/])(node_modules|\.git|dist|\.pudding|\.toolchain|\.lab)([\\/]|$)/
 
+function clearStaleReceiptFromArgv(argv: readonly string[]): void {
+  let cwd = process.cwd()
+  let receipt: string | undefined
+
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i]!
+    if (arg === '--cwd' && i + 1 < argv.length) cwd = resolve(argv[++i]!)
+    else if (arg.startsWith('--cwd=')) cwd = resolve(arg.slice('--cwd='.length))
+    else if (arg === '--receipt' && i + 1 < argv.length) receipt = argv[++i]!
+    else if (arg.startsWith('--receipt=')) receipt = arg.slice('--receipt='.length)
+    else if (
+      arg === '-t' ||
+      arg === '--name' ||
+      arg === '--reporter' ||
+      arg === '--emit'
+    )
+      i++
+  }
+
+  if (receipt) {
+    try {
+      rmSync(resolve(cwd, receipt), { force: true })
+    } catch {}
+  }
+}
+
 async function main(): Promise<void> {
+  clearStaleReceiptFromArgv(process.argv.slice(2))
   const { values, positionals } = parseArgs({
     allowPositionals: true,
     options: {
@@ -45,6 +74,7 @@ async function main(): Promise<void> {
       'no-cache': { type: 'boolean' },
       'no-cross-check': { type: 'boolean' },
       emit: { type: 'string' },
+      receipt: { type: 'string' },
       cwd: { type: 'string' },
       full: { type: 'boolean' },
       local: { type: 'boolean' },
@@ -72,6 +102,18 @@ async function main(): Promise<void> {
     }))
   }
 
+  if (positionals[0] === 'skill') {
+    const skillPath = join(
+      dirname(dirname(fileURLToPath(import.meta.url))),
+      'crates',
+      'cargo-pudding',
+      'skills',
+      'pudding',
+      'SKILL.md',
+    )
+    return void process.stdout.write(readFileSync(skillPath, 'utf8'))
+  }
+
   const watching = values.watch || positionals[0] === 'watch'
   const filters = positionals[0] === 'watch' ? positionals.slice(1) : positionals
   const named = values.reporter ?? (values.json ? 'json' : values.verbose ? 'verbose' : undefined)
@@ -87,6 +129,7 @@ async function main(): Promise<void> {
     ...(values['no-cache'] ? { cache: false } : {}),
     ...(values['no-cross-check'] ? { crossCheck: false } : {}),
     ...(values.emit ? { emit: values.emit } : {}),
+    ...(values.receipt ? { receipt: values.receipt } : {}),
   }
 
   const once = async (override?: Partial<RunOptions>) => {

@@ -111,6 +111,10 @@ law("FALSE: quantity is ignored", domain<Item>(), item => {
       fail(`exit code was ${result.status}, expected 1 because one law is false`)
 
     if (name === 'typescript') {
+      const skill = spawnSync('npx', ['pudding', 'skill'], { cwd: project, encoding: 'utf8' })
+      if (skill.status !== 0 || !/^---\r?\nname: pudding\r?\n/.test(skill.stdout))
+        fail(`npx pudding skill failed (exit ${skill.status}): ${skill.stderr}`)
+
       writeFileSync(
         join(project, 'src', 'types-check.ts'),
         `import type { Config, Integer } from "@bytewaveco/pudding"

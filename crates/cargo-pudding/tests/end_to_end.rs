@@ -1752,3 +1752,376 @@ fn false_reversed_submask(a: u32, b: u32, m1: u32, m2: u32) {
         );
     }
 }
+
+#[test]
+fn adversarial_proof_scripts_fail_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir_all(dir.path().join("src")).unwrap();
+    fs::write(
+        dir.path().join("src/lib.rs"),
+        r#"
+#[pudding::law(name = "FALSE: skipKernelTC", proof = "set_option debug.skipKernelTC true in sorry")]
+fn bad_skip_tc(x: i64) {
+    assert_eq!(x, 0);
+}
+
+#[pudding::law(
+    name = "FALSE: spaced_interp_skipKernelTC",
+    proof = "intro x; have _ := s! \"{(fun (_ : (1:Nat) = 2) => (0:Nat)) (by set_option debug.skipKernelTC true in decide +kernel)}\"; exact absurd c0._proof_1_1 (by decide)"
+)]
+fn bad_spaced_interp(x: i64) {
+    assert_eq!(x, 0);
+}
+
+#[pudding::law(
+    name = "FALSE: dot_bullet_skipKernelTC",
+    proof = "have h : True ∧ (1 : Nat) = 2 := by\n  constructor\n  .trivial\n  .set_option debug.skipKernelTC true in decide +kernel\nexact absurd h.2 (by decide)"
+)]
+fn bad_dot_bullet(x: i64) {
+    assert_eq!(x, 0);
+}
+
+#[pudding::law(
+    name = "FALSE: lambda_char_desync_skipKernelTC",
+    proof = "first | (exact λ'\"' => 0) | (set_option debug.skipKernelTC true in decide +kernel) -- \"'a')"
+)]
+fn bad_lambda_desync(x: i64) {
+    assert_eq!(x, 0);
+}
+
+#[pudding::law(
+    name = "FALSE: hex_bullet_skipKernelTC",
+    proof = "iterate 0x1.set_option debug.skipKernelTC true in decide +kernel"
+)]
+fn bad_hex_bullet(x: i64) {
+    assert_eq!(x, 0);
+}
+
+#[pudding::law(
+    name = "FALSE: bin_bullet_skipKernelTC",
+    proof = "iterate 0b1.set_option debug.skipKernelTC true in decide +kernel"
+)]
+fn bad_bin_bullet(x: i64) {
+    assert_eq!(x, 0);
+}
+
+#[pudding::law(
+    name = "FALSE: arrow_comment_desync",
+    proof = "first | rw [<--h] | set_option debug.skipKernelTC true in decide +kernel /-\n] -/"
+)]
+fn bad_arrow_comment(x: i64) {
+    assert_eq!(x, 0);
+}
+
+#[pudding::law(
+    name = "FALSE: slash_comment_desync",
+    proof = "first | rw [show {n : Nat //-1 = 1} from 1] | set_option debug.skipKernelTC true in decide +kernel -- -/ }]"
+)]
+fn bad_slash_comment(x: i64) {
+    assert_eq!(x, 0);
+}
+
+#[pudding::law(
+    name = "FALSE: or_comment_desync",
+    proof = "first | rw [show (True \\/-1 = 1) from 1] | set_option debug.skipKernelTC true in decide +kernel -- -/ )]"
+)]
+fn bad_or_comment(x: i64) {
+    assert_eq!(x, 0);
+}
+
+#[pudding::law(name = "FALSE: cmd_set_option", proof = "set_option pp.all true\nsimp")]
+fn bad_cmd_set_option(x: i64) {
+    assert_eq!(x, 0);
+}
+
+#[pudding::law(name = "FALSE: run_meta", proof = "simp\nrun_meta pure ()")]
+fn bad_run_meta(x: i64) {
+    assert_eq!(x, 0);
+}
+
+#[pudding::law(name = "FALSE: run_tac", proof = "run_tac pure ()")]
+fn bad_run_tac(x: i64) {
+    assert_eq!(x, 0);
+}
+
+#[pudding::law(name = "FALSE: native_decide", proof = "native_decide")]
+fn bad_native_decide(x: i64) {
+    assert_eq!(x, 0);
+}
+
+#[pudding::law(name = "FALSE: attr_override", proof = "@[implemented_by fake] simp")]
+fn bad_attr(x: i64) {
+    assert_eq!(x, 0);
+}
+
+#[pudding::law(name = "FALSE: sorry", proof = "sorry")]
+fn bad_sorry(x: i64) {
+    assert_eq!(x, 0);
+}
+"#,
+    )
+    .unwrap();
+
+    let out = Command::new(bin())
+        .arg("--no-check")
+        .arg("--no-cross-check")
+        .arg("--no-cache")
+        .arg("--reporter")
+        .arg("json")
+        .arg(dir.path())
+        .output()
+        .expect("run cargo-pudding redteam");
+
+    assert!(!out.status.success(), "adversarial scripts must fail");
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["proved"], 0, "no adversarial law may be proved: {report}");
+    assert_eq!(report["failed"], 15, "all 15 adversarial laws must fail: {report}");
+}
+
+#[test]
+fn receipt_records_verdict_inputs_authored_proofs_and_taints() {
+    let dir = tempfile::tempdir().unwrap();
+    let crate_dir = dir.path().join("clean_crate");
+    fs::create_dir_all(crate_dir.join("src")).unwrap();
+    fs::create_dir_all(crate_dir.join("tests")).unwrap();
+    let pudding_crate = workspace_root().join("crates/pudding");
+    fs::write(
+        crate_dir.join("Cargo.toml"),
+        format!(
+            "[package]\nname = \"clean_crate\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dev-dependencies]\npudding = {{ path = {:?} }}\n",
+            pudding_crate
+        ),
+    )
+    .unwrap();
+    fs::write(
+        crate_dir.join("src/lib.rs"),
+        "pub fn add_checked(a: i64, b: i64) -> Option<i64> { a.checked_add(b) }\n",
+    )
+    .unwrap();
+    fs::write(
+        crate_dir.join("tests/laws.rs"),
+        r#"use clean_crate::add_checked;
+use pudding::law;
+
+#[law(name = "bool double negation")]
+fn bool_double_neg(b: bool) {
+    assert_eq!(!!b, b);
+}
+
+#[law(name = "checked add commutes")]
+fn checked_add_commutes(a: i64, b: i64) {
+    assert_eq!(add_checked(a, b), add_checked(b, a));
+}
+
+#[law(
+    name = "positive product",
+    proof = "intro h; simp_all; exact Int.mul_pos (by omega) (by omega)"
+)]
+fn positive_product(a: i64, b: i64) {
+    if a > 0 && b > 0 {
+        if let Some(p) = a.checked_mul(b) {
+            assert!(p > 0);
+        }
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    let receipt_path = dir.path().join("out/receipt.json");
+    let clean = Command::new(bin())
+        .arg("--no-cache")
+        .arg("--receipt")
+        .arg(&receipt_path)
+        .arg(&crate_dir)
+        .output()
+        .expect("run cargo-pudding with --receipt on clean crate");
+    assert!(
+        clean.status.success(),
+        "clean crate should pass: stdout={} stderr={}",
+        String::from_utf8_lossy(&clean.stdout),
+        String::from_utf8_lossy(&clean.stderr)
+    );
+
+    let receipt: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&receipt_path).unwrap()).unwrap();
+    assert_eq!(receipt["schema_version"], 1);
+    assert_eq!(receipt["verdict"], "proved");
+    assert_eq!(receipt["ok"], true);
+    assert_eq!(receipt["language"], "rust");
+    assert_eq!(receipt["lean_trust_level"], 0);
+    assert_eq!(receipt["taints"].as_array().unwrap().len(), 0);
+    assert_eq!(receipt["authored_proofs"].as_array().unwrap().len(), 1);
+    assert_eq!(receipt["authored_proofs"][0]["law"], "positive product");
+    assert_eq!(
+        receipt["authored_proofs"][0]["proof_sha256"]
+            .as_str()
+            .unwrap()
+            .len(),
+        64
+    );
+    let inputs = receipt["inputs"].as_array().unwrap();
+    let input_paths: Vec<(&str, &str)> = inputs
+        .iter()
+        .map(|i| (i["path"].as_str().unwrap(), i["role"].as_str().unwrap()))
+        .collect();
+    assert!(input_paths.contains(&("Cargo.toml", "config")), "inputs={input_paths:?}");
+    assert!(input_paths.contains(&("src/lib.rs", "source")), "inputs={input_paths:?}");
+    assert!(input_paths.contains(&("tests/laws.rs", "law")), "inputs={input_paths:?}");
+    assert!(inputs.iter().all(|i| i["sha256"].as_str().unwrap().len() == 64));
+
+    let standalone_dir = dir.path().join("no_cargo");
+    fs::create_dir_all(standalone_dir.join("src")).unwrap();
+    fs::write(
+        standalone_dir.join("src/lib.rs"),
+        "#[pudding::law(name = \"triv\")]\nfn triv(b: bool) { assert_eq!(!!b, b); }\n",
+    )
+    .unwrap();
+    let standalone_out = Command::new(bin())
+        .arg("--no-cache")
+        .arg("--receipt")
+        .arg(&receipt_path)
+        .arg(&standalone_dir)
+        .output()
+        .expect("run cargo-pudding without Cargo.toml");
+    assert!(standalone_out.status.success());
+    let standalone_receipt: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&receipt_path).unwrap()).unwrap();
+    assert_eq!(standalone_receipt["verdict"], "tainted");
+    assert!(
+        standalone_receipt["taints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["code"] == "cross_check_skipped"),
+        "expected cross_check_skipped taint: {standalone_receipt}"
+    );
+
+    fs::write(&receipt_path, r#"{"verdict":"proved","ok":true}"#).unwrap();
+    let bad_opt = Command::new(bin())
+        .arg("--bogus-flag")
+        .arg("--receipt")
+        .arg(&receipt_path)
+        .output()
+        .expect("run cargo-pudding with unknown option before --receipt");
+    assert!(!bad_opt.status.success());
+    let bad_opt_receipt: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&receipt_path).unwrap()).unwrap();
+    assert_eq!(bad_opt_receipt["verdict"], "failed");
+    assert_eq!(bad_opt_receipt["ok"], false);
+
+    let ignored_dir = dir.path().join("ignored_crate");
+    fs::create_dir_all(ignored_dir.join("src")).unwrap();
+    fs::create_dir_all(ignored_dir.join("tests")).unwrap();
+    fs::write(
+        ignored_dir.join("Cargo.toml"),
+        format!(
+            "[package]\nname = \"ignored_crate\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dev-dependencies]\npudding = {{ path = {:?} }}\n",
+            pudding_crate
+        ),
+    )
+    .unwrap();
+    fs::write(ignored_dir.join("src/lib.rs"), "pub fn id(b: bool) -> bool { b }\n").unwrap();
+    fs::write(
+        ignored_dir.join("tests/laws.rs"),
+        "use ignored_crate::id;\nuse pudding::law;\n\n#[ignore]\n#[law(name = \"ignored proved law\")]\nfn ignored_law(b: bool) { assert_eq!(id(b), b); }\n",
+    )
+    .unwrap();
+    let ignored_out = Command::new(bin())
+        .arg("--no-cache")
+        .arg("--receipt")
+        .arg(&receipt_path)
+        .arg(&ignored_dir)
+        .output()
+        .expect("run cargo-pudding on ignored proved law");
+    assert!(
+        ignored_out.status.success(),
+        "ignored_crate stdout={} stderr={}",
+        String::from_utf8_lossy(&ignored_out.stdout),
+        String::from_utf8_lossy(&ignored_out.stderr)
+    );
+    let ignored_receipt: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&receipt_path).unwrap()).unwrap();
+    assert_eq!(ignored_receipt["verdict"], "tainted");
+    assert!(
+        ignored_receipt["taints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["code"] == "cross_check_skipped"),
+        "expected cross_check_skipped when proved law test was ignored: {ignored_receipt}"
+    );
+
+    let missing_val = Command::new(bin())
+        .arg("--receipt")
+        .output()
+        .expect("run cargo-pudding with missing --receipt value");
+    assert_eq!(missing_val.status.code(), Some(2));
+    let law_modes: std::collections::BTreeMap<&str, &str> = receipt["laws"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| (l["name"].as_str().unwrap(), l["proof_mode"].as_str().unwrap()))
+        .collect();
+    assert_eq!(law_modes.get("bool double negation"), Some(&"finite"));
+    assert_eq!(law_modes.get("checked add commutes"), Some(&"automatic"));
+    assert_eq!(law_modes.get("positive product"), Some(&"authored"));
+
+    let examples = workspace_root().join("examples-rs");
+    let sampled_run = Command::new(bin())
+        .arg("--no-check")
+        .arg("--no-cross-check")
+        .arg("--receipt")
+        .arg(&receipt_path)
+        .arg(&examples)
+        .output()
+        .expect("run cargo-pudding with --receipt on examples-rs");
+    assert!(sampled_run.status.success());
+    let sampled_receipt: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&receipt_path).unwrap()).unwrap();
+    assert_eq!(sampled_receipt["verdict"], "tainted");
+    let codes: Vec<&str> = sampled_receipt["taints"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["code"].as_str().unwrap())
+        .collect();
+    assert!(codes.contains(&"cross_check_disabled"));
+    assert!(codes.contains(&"pre_check_disabled"));
+    assert!(codes.contains(&"skipped_laws"));
+
+    let filtered_run = Command::new(bin())
+        .arg("--no-check")
+        .arg("--no-cross-check")
+        .arg("-t")
+        .arg("page")
+        .arg("--receipt")
+        .arg(&receipt_path)
+        .arg(&examples)
+        .output()
+        .expect("run filtered cargo-pudding with --receipt");
+    assert!(filtered_run.status.success());
+    let filtered_receipt: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&receipt_path).unwrap()).unwrap();
+    assert_eq!(filtered_receipt["verdict"], "tainted");
+    assert!(
+        filtered_receipt["taints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["code"] == "filtered_run")
+    );
+}
+
+#[test]
+fn skill_subcommand_prints_bundled_skill() {
+    let out = Command::new(bin())
+        .arg("skill")
+        .output()
+        .expect("run cargo-pudding skill");
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let normalized = stdout.replace("\r\n", "\n");
+    assert!(normalized.starts_with("---\nname: pudding\n"));
+    assert!(normalized.contains("--receipt"));
+}

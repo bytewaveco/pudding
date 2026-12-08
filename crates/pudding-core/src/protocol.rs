@@ -78,6 +78,8 @@ pub struct ProveLawResponse {
     #[serde(default)]
     pub notes: Vec<String>,
     pub theorems: usize,
+    #[serde(default)]
+    pub cached_theorems: usize,
     pub cases: usize,
     pub lean_version: String,
     #[serde(default)]
@@ -194,6 +196,7 @@ fn prove_single_law(
             }],
             notes: Vec::new(),
             theorems: 0,
+            cached_theorems: 0,
             cases: 0,
             lean_version: lean_ver.to_string(),
             emitted_statements: Vec::new(),
@@ -271,6 +274,7 @@ fn prove_single_law(
             findings,
             notes,
             theorems: 0,
+            cached_theorems: 0,
             cases: total_cases,
             lean_version: lean_ver.to_string(),
             emitted_statements: Vec::new(),
@@ -281,6 +285,7 @@ fn prove_single_law(
     let mut emitted_statements: Vec<String> = pending.iter().map(|p| p.statement.clone()).collect();
     let emitted_defs: Vec<Option<String>> = pending.iter().map(|p| p.defs.clone()).collect();
     let theorems = pending.len();
+    let cached_theorems = pending.iter().filter(|p| p.cached_ok).count();
 
     // Group uncached checks by (defs, authored)
     let mut outcomes: Vec<Option<lean::LeanOutcome>> = pending
@@ -598,6 +603,7 @@ fn prove_single_law(
         findings,
         notes,
         theorems,
+        cached_theorems,
         cases: total_cases,
         lean_version: lean_ver.to_string(),
         emitted_statements,

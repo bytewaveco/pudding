@@ -8,6 +8,7 @@ import {
   readdirSync,
   readFileSync,
   renameSync,
+  rmSync,
   statSync,
   writeFileSync,
 } from 'node:fs'
@@ -198,8 +199,68 @@ export interface RunOptions extends Config {
   lawFiles?: string[]
   name?: string
   emit?: string
+  receipt?: string
   session?: WatchSession
   changedFiles?: string[]
+}
+
+export type ReceiptVerdict = 'proved' | 'tainted' | 'failed'
+export type ReceiptProofMode = 'finite' | 'automatic' | 'authored' | 'executed' | 'skipped' | 'failed'
+
+export interface ReceiptTaint {
+  code: string
+  message: string
+}
+
+export interface ReceiptInput {
+  path: string
+  role: 'law' | 'source' | 'config'
+  sha256: string
+}
+
+export interface ReceiptAuthoredProof {
+  law: string
+  file: string
+  line: number
+  proof_sha256: string
+}
+
+export interface ReceiptLaw {
+  name: string
+  file: string
+  line: number
+  status: Status
+  proof_mode: ReceiptProofMode
+  obligations: number
+  cases: number
+  proof_sha256?: string
+}
+
+export interface Receipt {
+  schema_version: 1
+  verdict: ReceiptVerdict
+  ok: boolean
+  pudding_version: string
+  language: 'typescript' | 'rust'
+  backend: 'ts' | 'rust'
+  compiler: string
+  lean_version: string
+  lean_trust_level: number
+  options: {
+    strict: boolean
+    cross_check: boolean
+    cache: boolean
+    filters: string[]
+    name_filter: string | null
+  }
+  taints: ReceiptTaint[]
+  counts: Record<Status, number>
+  obligations: number
+  cached_obligations: number
+  cases: number
+  authored_proofs: ReceiptAuthoredProof[]
+  inputs: ReceiptInput[]
+  laws: ReceiptLaw[]
 }
 
 export type Status = 'proved' | 'checked' | 'sampled' | 'failed' | 'skipped' | 'todo'
@@ -263,11 +324,14 @@ export function displayPath(cwd: string, file: string): string {
 }
 
 const packageRoot = dirname(dirname(fileURLToPath(import.meta.url)))
-export const packageName = (
-  JSON.parse(readFileSync(join(packageRoot, 'package.json'), 'utf8')) as { name: string }
-).name
+const packageManifest = JSON.parse(
+  readFileSync(join(packageRoot, 'package.json'), 'utf8'),
+) as { name: string; version: string }
+export const packageName = packageManifest.name
+const packageVersion = packageManifest.version
 
 const hash = (text: string) => createHash('sha256').update(text).digest('hex').slice(0, 32)
+const sha256 = (content: string | Buffer) => createHash('sha256').update(content).digest('hex')
 
 async function loadConfig(cwd: string): Promise<{ config: Config; file: string | undefined }> {
   for (const name of [
@@ -372,8 +436,17 @@ function cachePath(cwd: string): string {
 
 function replaceFile(file: string, text: string): void {
   const partial = `${file}.${process.pid}.${threadId}.tmp`
-  writeFileSync(partial, text)
-  renameSync(partial, file)
+
+  try {
+    writeFileSync(partial, text)
+    renameSync(partial, file)
+  } catch (error) {
+    try {
+      rmSync(partial, { force: true })
+    } catch {}
+
+    throw error
+  }
 }
 
 function loadCache(file: string): Cache {
@@ -684,12 +757,27 @@ function emptyReport(lean: string): Report {
 export async function run(options: RunOptions = {}): Promise<Report> {
   const started = performance.now()
   const cwd = resolve(options.cwd ?? process.cwd())
+
+  if (options.receipt) {
+    try {
+      rmSync(resolve(cwd, options.receipt), { force: true })
+    } catch {}
+  }
+
   await ensureCompiler(cwd)
   const loaded = await loadConfig(cwd)
   const given = Object.fromEntries(
     Object.entries(options).filter(([, value]) => value !== undefined),
   ) as RunOptions
   const config: RunOptions = { ...loaded.config, ...given }
+  const receiptTarget = config.receipt ? resolve(cwd, config.receipt) : undefined
+
+  if (receiptTarget) {
+    try {
+      rmSync(receiptTarget, { force: true })
+    } catch {}
+  }
+
   const filters = config.files ?? []
   const lawFiles =
     config.lawFiles?.map((file) => resolve(cwd, file)) ??
@@ -706,15 +794,219 @@ export async function run(options: RunOptions = {}): Promise<Report> {
   const base = resolve(cwd, config.tsconfig ?? 'tsconfig.json')
   const cacheFile = cachePath(cwd)
   const cache = config.cache === false ? loadCache('') : loadCache(cacheFile)
-  const lean = locateLean(config, cwd)
-  const version = leanVersion(lean, cache)
-  const report = emptyReport(version)
+  const reachedSources = new Set<string>()
+  const inputHashes = new Map<string, string>()
+  const unhashedInputs = new Set<string>()
+  const lawMeta = new Map<
+    LawReport,
+    { proof?: string; usedAuthoredProof: boolean; allFinite: boolean }
+  >()
+
+  const snapshotDiskFile = (file: string) => {
+    const full = resolve(file)
+    if (inputHashes.has(full)) return
+
+    try {
+      inputHashes.set(full, sha256(readFileSync(full)))
+    } catch {
+      unhashedInputs.add(full)
+    }
+  }
+
+  if (receiptTarget) {
+    if (loaded.file) snapshotDiskFile(loaded.file)
+    if (existsSync(base)) snapshotDiskFile(base)
+  }
+
+  let report = emptyReport('none')
   if (config.reporter) report.reporter = config.reporter
+
+  const buildReceipt = (): Receipt => {
+    const taints: ReceiptTaint[] = []
+
+    if (config.crossCheck === false) {
+      taints.push({
+        code: 'cross_check_disabled',
+        message: 'laws were not executed against the real code (--no-cross-check)',
+      })
+    }
+
+    if (config.lawFiles !== undefined || filters.length > 0 || config.name !== undefined) {
+      taints.push({
+        code: 'filtered_run',
+        message: 'only a filtered subset of laws ran',
+      })
+    }
+
+    const unprovedCount = report.counts.checked + report.counts.sampled
+    if (unprovedCount > 0) {
+      taints.push({
+        code: 'unproved_laws',
+        message: `${unprovedCount} ${unprovedCount === 1 ? 'law was' : 'laws were'} only executed, not proved`,
+      })
+    }
+
+    const skippedCount = report.counts.skipped + report.counts.todo
+    if (skippedCount > 0) {
+      taints.push({
+        code: 'skipped_laws',
+        message: `${skippedCount} ${skippedCount === 1 ? 'law was' : 'laws were'} skipped or marked todo`,
+      })
+    }
+
+    if (report.warnings.length > 0) {
+      taints.push({
+        code: 'runtime_warnings',
+        message: `${report.warnings.length} ${report.warnings.length === 1 ? 'warning was' : 'warnings were'} emitted during the run`,
+      })
+    }
+
+    if (unhashedInputs.size > 0) {
+      taints.push({
+        code: 'unhashed_inputs',
+        message: `${unhashedInputs.size} ${unhashedInputs.size === 1 ? 'input file' : 'input files'} could not be hashed`,
+      })
+    }
+
+    if (report.ok && report.counts.proved === 0) {
+      taints.push({
+        code: 'no_laws_proved',
+        message: 'no laws were proved in this run',
+      })
+    }
+
+    const norm = (file: string) => displayPath(cwd, file).replaceAll('\\', '/')
+    const lawFileSet = new Set(lawFiles.map((file) => resolve(file)))
+    const inputEntries = new Map<string, ReceiptInput>()
+
+    const addInput = (file: string, role: ReceiptInput['role']) => {
+      const full = resolve(file)
+      const path = norm(full)
+      if (inputEntries.has(path)) return
+      let digest = inputHashes.get(full)
+
+      if (!digest) {
+        try {
+          digest = sha256(readFileSync(full))
+          inputHashes.set(full, digest)
+        } catch {
+          unhashedInputs.add(full)
+          return
+        }
+      }
+
+      inputEntries.set(path, { path, role, sha256: digest })
+    }
+
+    for (const file of lawFiles) addInput(file, 'law')
+    for (const file of reachedSources) if (!lawFileSet.has(resolve(file))) addInput(file, 'source')
+    if (loaded.file) addInput(loaded.file, 'config')
+    if (existsSync(base)) addInput(base, 'config')
+
+    if (unhashedInputs.size > 0 && !taints.some((t) => t.code === 'unhashed_inputs')) {
+      taints.push({
+        code: 'unhashed_inputs',
+        message: `${unhashedInputs.size} ${unhashedInputs.size === 1 ? 'input file' : 'input files'} could not be hashed`,
+      })
+    }
+
+    const authoredProofs: ReceiptAuthoredProof[] = []
+    const receiptLaws: ReceiptLaw[] = report.laws.map((entry) => {
+      const meta = lawMeta.get(entry)
+      const proofDigest =
+        meta?.usedAuthoredProof && meta.proof !== undefined ? sha256(meta.proof) : undefined
+      const file = norm(entry.file)
+
+      if (proofDigest && entry.status === 'proved') {
+        authoredProofs.push({
+          law: entry.name,
+          file,
+          line: entry.line,
+          proof_sha256: proofDigest,
+        })
+      }
+
+      const proofMode: ReceiptProofMode =
+        entry.status === 'failed'
+          ? 'failed'
+          : entry.status === 'skipped' || entry.status === 'todo'
+            ? 'skipped'
+            : entry.status === 'checked' || entry.status === 'sampled'
+              ? 'executed'
+              : proofDigest !== undefined
+                ? 'authored'
+                : meta?.allFinite
+                  ? 'finite'
+                  : 'automatic'
+
+      return {
+        name: entry.name,
+        file,
+        line: entry.line,
+        status: entry.status,
+        proof_mode: proofMode,
+        obligations: entry.obligations,
+        cases: entry.cases,
+        ...(proofDigest !== undefined ? { proof_sha256: proofDigest } : {}),
+      }
+    })
+
+    const verdict: ReceiptVerdict = !report.ok
+      ? 'failed'
+      : taints.length > 0
+        ? 'tainted'
+        : 'proved'
+
+    return {
+      schema_version: 1,
+      verdict,
+      ok: report.ok,
+      pudding_version: packageVersion,
+      language: 'typescript',
+      backend: useRustBackend() ? 'rust' : 'ts',
+      compiler: report.compiler,
+      lean_version: /version ([\d.]+[^\s,]*)/.exec(report.lean)?.[1] ?? report.lean,
+      lean_trust_level: 0,
+      options: {
+        strict: !!config.strict,
+        cross_check: config.crossCheck !== false,
+        cache: config.cache !== false,
+        filters: [...filters],
+        name_filter: config.name ?? null,
+      },
+      taints,
+      counts: { ...report.counts },
+      obligations: report.obligations,
+      cached_obligations: report.cachedObligations,
+      cases: report.cases,
+      authored_proofs: authoredProofs,
+      inputs: [...inputEntries.values()].sort((a, b) =>
+        a.path < b.path ? -1 : a.path > b.path ? 1 : 0,
+      ),
+      laws: receiptLaws,
+    }
+  }
+
+  let receiptWritten = false
+
+  const writeReceiptNow = () => {
+    if (!receiptTarget) return
+    mkdirSync(dirname(receiptTarget), { recursive: true })
+    replaceFile(receiptTarget, JSON.stringify(buildReceipt(), null, 2) + '\n')
+    receiptWritten = true
+  }
 
   const finish = () => {
     report.durationMs = Math.round(performance.now() - started)
+    writeReceiptNow()
     return report
   }
+
+  try {
+    const lean = locateLean(config, cwd)
+    const version = leanVersion(lean, cache)
+    report = emptyReport(version)
+    if (config.reporter) report.reporter = config.reporter
 
   if (compilerProblem) {
     report.errors.push(compilerProblem)
@@ -835,14 +1127,31 @@ export async function run(options: RunOptions = {}): Promise<Report> {
     for (const file of readable) {
       laws.push(...translator.translateFile(program.getSourceFile(file)!, selected))
 
-      if (session) {
+      if (session || config.receipt) {
         const deps = collectDependencies(program, checker, file)
         for (const reached of translator.fileReached.get(file) ?? []) deps.add(resolve(reached))
-        session.dependencies.set(resolve(file), deps)
+        if (session) session.dependencies.set(resolve(file), deps)
+        if (config.receipt) for (const dep of deps) reachedSources.add(dep)
       }
     }
 
-    for (const file of translator.reached) if (!readable.includes(file)) diagnose(file)
+    for (const file of translator.reached) {
+      reachedSources.add(resolve(file))
+      if (!readable.includes(file)) diagnose(file)
+    }
+
+    if (receiptTarget) {
+      const snapshotSource = (file: string) => {
+        const full = resolve(file)
+        if (inputHashes.has(full)) return
+        const sf = program.getSourceFile(file) ?? program.getSourceFile(full)
+        if (sf) inputHashes.set(full, sha256(sf.text))
+        else snapshotDiskFile(full)
+      }
+
+      for (const file of readable) snapshotSource(file)
+      for (const file of reachedSources) snapshotSource(file)
+    }
 
     if (report.errors.length) {
       session?.dependencies.clear()
@@ -922,6 +1231,14 @@ export async function run(options: RunOptions = {}): Promise<Report> {
       }
 
       pending.push(...batch)
+      lawMeta.set(entry, {
+        ...(law.proof !== undefined ? { proof: law.proof } : {}),
+        usedAuthoredProof:
+          law.proof !== undefined && batch.some((p) => !p.obligation.extraBinders),
+        allFinite:
+          batch.length > 0 &&
+          batch.every((p) => p.checks.every((c) => proofKind(c.statement) === 'finite')),
+      })
     } catch (error) {
       if (!(error instanceof TooLarge)) throw error
       law.problem = {
@@ -1613,5 +1930,17 @@ export async function run(options: RunOptions = {}): Promise<Report> {
     }
   }
 
-  return report
+    return report
+  } catch (error) {
+    if (receiptTarget && !receiptWritten) {
+      report.ok = false
+      report.errors.push(error instanceof Error ? error.message : String(error))
+
+      try {
+        writeReceiptNow()
+      } catch {}
+    }
+
+    throw error
+  }
 }

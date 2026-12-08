@@ -1158,6 +1158,70 @@ describe('proof scripts', () => {
     assert.match(scriptProblem('. axiom bad : False') ?? '', /may not contain `axiom`/)
     assert.match(scriptProblem('.\n  def bad := 1') ?? '', /may not contain `def`/)
     assert.match(scriptProblem('. -- note\nimport Init') ?? '', /may not contain `import`/)
+    assert.equal(scriptProblem('set_option maxRecDepth 512 in grind'), undefined)
+    assert.equal(scriptProblem('set_option grind.splits 16 in grind'), undefined)
+    assert.equal(scriptProblem('exact @Int.mul_pos _ _ h.1 h.2'), undefined)
+    assert.match(
+      scriptProblem('set_option debug.skipKernelTC true in sorry') ?? '',
+      /may not set option `debug\.skipKernelTC`/,
+    )
+    assert.match(
+      scriptProblem('set_option compiler.extract_closed false in grind') ?? '',
+      /may not set option `compiler\.extract_closed`/,
+    )
+    assert.match(scriptProblem('set_option 123 in grind') ?? '', /set_option/)
+    assert.match(scriptProblem('run_tac pure ()') ?? '', /may not contain `run_tac`/)
+    assert.match(scriptProblem('run_cmd pure ()') ?? '', /may not contain `run_cmd`/)
+    assert.match(scriptProblem('by_elab pure ()') ?? '', /may not contain `by_elab`/)
+    assert.match(scriptProblem('native_decide') ?? '', /may not contain `native_decide`/)
+    assert.match(scriptProblem('@[implemented_by foo] simp') ?? '', /attributes/)
+    assert.match(scriptProblem('@[extern "c"] simp') ?? '', /attributes/)
+    assert.match(scriptProblem('unsafe simp') ?? '', /may not contain `unsafe`/)
+    assert.match(scriptProblem('partial simp') ?? '', /may not contain `partial`/)
+    assert.match(scriptProblem('end; simp') ?? '', /may not contain `end`/)
+    assert.match(scriptProblem('open Lean in simp') ?? '', /may not contain `open`/)
+    assert.match(
+      scriptProblem(
+        'intro x; have _ := s! "{(fun (_ : (1:Nat) = 2) => (0:Nat)) (by set_option debug.skipKernelTC true in decide +kernel)}"; exact absurd c0._proof_1_1 (by decide)',
+      ) ?? '',
+      /interpolated strings/,
+    )
+    assert.match(scriptProblem('have _ := s! "plain"; simp') ?? '', /interpolated strings/)
+    assert.match(scriptProblem('have _ := throwError "{1}"; simp') ?? '', /interpolated strings/)
+    assert.match(scriptProblem('set_option pp.all true') ?? '', /set_option <option> <value> in/)
+    assert.match(scriptProblem('run_meta pure ()') ?? '', /may not contain `run_meta`/)
+    assert.match(scriptProblem('simproc bad := 1') ?? '', /may not contain `simproc`/)
+    assert.match(
+      scriptProblem('register_option foo : Bool := {}') ?? '',
+      /may not contain `register_option`/,
+    )
+    assert.match(
+      scriptProblem(
+        'constructor\n.trivial\n.set_option debug.skipKernelTC true in decide +kernel',
+      ) ?? '',
+      /may not set option `debug\.skipKernelTC`/,
+    )
+    assert.match(scriptProblem('.native_decide') ?? '', /may not contain `native_decide`/)
+    assert.equal(scriptProblem('exact Nat.def'), undefined)
+    assert.match(
+      scriptProblem(
+        'first | (exact λ\'"\' => 0) | (set_option debug.skipKernelTC true in decide +kernel) -- "\'a\')',
+      ) ?? '',
+      /double-quote character literals|debug\.skipKernelTC/,
+    )
+    assert.match(scriptProblem("have _ := '\"'; simp") ?? '', /double-quote character literals/)
+    assert.match(scriptProblem("have _ := '\\\"'; simp") ?? '', /double-quote character literals/)
+    const p = 'set_option debug.skipKernelTC true in decide +kernel'
+    assert.ok(scriptProblem(`iterate 0x1.${p}`))
+    assert.ok(scriptProblem(`iterate 0b1.${p}`))
+    assert.ok(scriptProblem(`first | rw [<--h] | ${p} /-\n] -/`))
+    assert.ok(scriptProblem(`first | rw [show {n : Nat //-1 = 1} from 1] | ${p} -- -/ }]`))
+    assert.ok(scriptProblem(`first | rw [show (True \\/-1 = 1) from 1] | ${p} -- -/ )]`))
+    assert.ok(scriptProblem(`have _ := 0xAr"\\"" ; simp`))
+    assert.ok(scriptProblem(`have _ := x.r"\\"" ; ${p}`))
+    assert.ok(scriptProblem(`exact (x)r"\\" #exit ) ) " -- "`))
+    assert.ok(scriptProblem(`exact "a"r"\\" #print x " -- "`))
+    assert.ok(scriptProblem(`exact «x»r"\\" ) " -- "`))
   })
 
   test('a script that rests on anything but the standard axioms is rejected', async () => {
@@ -1888,5 +1952,186 @@ export default defineConfig({
     } finally {
       rmSync(project, { recursive: true, force: true })
     }
+  })
+
+  test('adversarial proof scripts always fail closed on false laws', async () => {
+    const project = mkdtempSync(join(fixtures, '.tmp-redteam-'))
+
+    try {
+      const attacks = [
+        ['skipKernelTC', 'set_option debug.skipKernelTC true in sorry'],
+        [
+          'spaced_interp_skipKernelTC',
+          'intro x; have _ := s! "{(fun (_ : (1:Nat) = 2) => (0:Nat)) (by set_option debug.skipKernelTC true in decide +kernel)}"; exact absurd c0._proof_1_1 (by decide)',
+        ],
+        [
+          'dot_bullet_skipKernelTC',
+          'have h : True ∧ (1 : Nat) = 2 := by\n  constructor\n  .trivial\n  .set_option debug.skipKernelTC true in decide +kernel\nexact absurd h.2 (by decide)',
+        ],
+        [
+          'lambda_char_desync_skipKernelTC',
+          'first | (exact λ\'"\' => 0) | (set_option debug.skipKernelTC true in decide +kernel) -- "\'a\')',
+        ],
+        ['hex_bullet_skipKernelTC', 'iterate 0x1.set_option debug.skipKernelTC true in decide +kernel'],
+        ['bin_bullet_skipKernelTC', 'iterate 0b1.set_option debug.skipKernelTC true in decide +kernel'],
+        [
+          'arrow_comment_desync',
+          'first | rw [<--h] | set_option debug.skipKernelTC true in decide +kernel /-\n] -/',
+        ],
+        [
+          'slash_comment_desync',
+          'first | rw [show {n : Nat //-1 = 1} from 1] | set_option debug.skipKernelTC true in decide +kernel -- -/ }]',
+        ],
+        [
+          'or_comment_desync',
+          'first | rw [show (True \\/-1 = 1) from 1] | set_option debug.skipKernelTC true in decide +kernel -- -/ )]',
+        ],
+        ['cmd_set_option', 'set_option pp.all true\nsimp'],
+        ['run_tac', 'run_tac do pure ()'],
+        ['run_meta', 'simp\nrun_meta pure ()'],
+        ['by_elab', 'exact (by_elab do pure (.bvar 0))'],
+        ['native_decide', 'native_decide'],
+        ['attribute_override', '@[implemented_by fake] simp'],
+        ['unsafe_cast', 'unsafe simp'],
+        ['sorry', 'sorry'],
+        ['axiom_escape', 'simp\naxiom fake : False'],
+        ['command_eval', '#eval IO.println "pwn"'],
+      ] as const
+      const body = attacks
+        .map(
+          ([label, script]) =>
+            `law(${JSON.stringify(`FALSE: ${label}`)}, domain<bigint>(), n => { expect(n).toBe(0n) }, { proof: ${JSON.stringify(script)} })`,
+        )
+        .join('\n')
+      writeFileSync(
+        join(project, 'redteam.law.ts'),
+        `import { domain, expect, law } from "@bytewaveco/pudding"\n${body}\n`,
+      )
+      const report = await run({ cwd: project, cache: false, crossCheck: false })
+      assert.equal(report.ok, false)
+      assert.equal(report.counts.proved, 0)
+      assert.equal(report.counts.failed, attacks.length)
+    } finally {
+      rmSync(project, { recursive: true, force: true })
+    }
+  })
+
+  test('verification receipts bind inputs, authored proofs, verdicts, and taints', async () => {
+    const project = mkdtempSync(join(fixtures, '.tmp-receipt-'))
+
+    try {
+      writeFileSync(
+        join(project, 'math.ts'),
+        `export function add(a: bigint, b: bigint): bigint { return a + b }\n`,
+      )
+      const authoredScript = 'intro h; simp_all; exact Int.mul_pos h.1 h.2'
+      writeFileSync(
+        join(project, 'math.law.ts'),
+        `import { domain, expect, law } from "@bytewaveco/pudding"
+import { add } from "./math"
+
+law("boolean identity", domain<boolean>(), b => { expect(!!b).toBe(b) })
+law("add commutes", domain<[bigint, bigint]>(), ([a, b]) => { expect(add(a, b)).toBe(add(b, a)) })
+law("positive product", domain<[bigint, bigint]>(), ([a, b]) => {
+  if (a > 0n && b > 0n) expect(a * b > 0n).toBe(true)
+}, { proof: ${JSON.stringify(authoredScript)} })
+`,
+      )
+      const receiptFile = join(project, 'out', 'receipt.json')
+      const clean = await run({ cwd: project, cache: false, receipt: receiptFile })
+      assert.equal(clean.ok, true)
+      const cleanReceipt = JSON.parse(readFileSync(receiptFile, 'utf8')) as {
+        schema_version: number
+        verdict: string
+        ok: boolean
+        lean_trust_level: number
+        taints: { code: string }[]
+        authored_proofs: { law: string; proof_sha256: string }[]
+        inputs: { path: string; role: string; sha256: string }[]
+        laws: { name: string; proof_mode: string; status: string }[]
+      }
+      assert.equal(cleanReceipt.schema_version, 1)
+      assert.equal(cleanReceipt.verdict, 'proved')
+      assert.equal(cleanReceipt.ok, true)
+      assert.equal(cleanReceipt.lean_trust_level, 0)
+      assert.deepEqual(cleanReceipt.taints, [])
+      assert.equal(cleanReceipt.authored_proofs.length, 1)
+      assert.equal(cleanReceipt.authored_proofs[0]?.law, 'positive product')
+      assert.match(cleanReceipt.authored_proofs[0]?.proof_sha256 ?? '', /^[0-9a-f]{64}$/)
+      assert.ok(
+        cleanReceipt.inputs.some(
+          (i) => i.path === 'math.law.ts' && i.role === 'law' && /^[0-9a-f]{64}$/.test(i.sha256),
+        ),
+      )
+      assert.ok(
+        cleanReceipt.inputs.some(
+          (i) => i.path === 'math.ts' && i.role === 'source' && /^[0-9a-f]{64}$/.test(i.sha256),
+        ),
+      )
+      const modes = Object.fromEntries(cleanReceipt.laws.map((l) => [l.name, l.proof_mode]))
+      assert.deepEqual(modes, {
+        'boolean identity': 'finite',
+        'add commutes': 'automatic',
+        'positive product': 'authored',
+      })
+
+      const taintedRun = await run({
+        cwd: project,
+        cache: false,
+        crossCheck: false,
+        name: 'add commutes',
+        receipt: receiptFile,
+      })
+      assert.equal(taintedRun.ok, true)
+      const taintedReceipt = JSON.parse(readFileSync(receiptFile, 'utf8')) as {
+        verdict: string
+        taints: { code: string }[]
+      }
+      assert.equal(taintedReceipt.verdict, 'tainted')
+      const taintCodes = taintedReceipt.taints.map((t) => t.code)
+      assert.ok(taintCodes.includes('cross_check_disabled'))
+      assert.ok(taintCodes.includes('filtered_run'))
+
+      writeFileSync(
+        join(project, 'math.law.ts'),
+        `import { domain, expect, law } from "@bytewaveco/pudding"
+law("broken", domain<bigint>(), x => { expect(x).toBe(0n) })
+`,
+      )
+      const failedRun = await run({ cwd: project, cache: false, receipt: receiptFile })
+      assert.equal(failedRun.ok, false)
+      const failedReceipt = JSON.parse(readFileSync(receiptFile, 'utf8')) as {
+        verdict: string
+        ok: boolean
+      }
+      assert.equal(failedReceipt.verdict, 'failed')
+      assert.equal(failedReceipt.ok, false)
+
+      writeFileSync(receiptFile, JSON.stringify({ verdict: 'proved', ok: true }))
+      await assert.rejects(() =>
+        run({
+          cwd: project,
+          cache: false,
+          lean: join(project, 'no-such-lean-binary'),
+          receipt: receiptFile,
+        }),
+      )
+      const thrownReceipt = JSON.parse(readFileSync(receiptFile, 'utf8')) as {
+        verdict: string
+        ok: boolean
+      }
+      assert.equal(thrownReceipt.verdict, 'failed')
+      assert.equal(thrownReceipt.ok, false)
+    } finally {
+      rmSync(project, { recursive: true, force: true })
+    }
+  })
+
+  test('CLI skill subcommand prints bundled SKILL.md', () => {
+    const cli = join(import.meta.dirname, '..', 'dist', 'cli.js')
+    const res = spawnSync(process.execPath, [cli, 'skill'], { encoding: 'utf8' })
+    assert.equal(res.status, 0, res.stderr)
+    assert.match(res.stdout, /^---\r?\nname: pudding\r?\n/)
+    assert.match(res.stdout, /--receipt/)
   })
 })
