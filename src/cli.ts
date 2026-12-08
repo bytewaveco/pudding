@@ -42,6 +42,7 @@ function clearStaleReceiptFromArgv(argv: readonly string[]): void {
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!
+    if (arg === '--') break
     if (arg === '--cwd' && i + 1 < argv.length) cwd = resolve(argv[++i]!)
     else if (arg.startsWith('--cwd=')) cwd = resolve(arg.slice('--cwd='.length))
     else if (arg === '--receipt' && i + 1 < argv.length) receipt = argv[++i]!
@@ -55,7 +56,7 @@ function clearStaleReceiptFromArgv(argv: readonly string[]): void {
       i++
   }
 
-  if (receipt) {
+  if (receipt && receipt.trim() !== '') {
     try {
       rmSync(resolve(cwd, receipt), { force: true })
     } catch {}
@@ -121,6 +122,9 @@ async function main(): Promise<void> {
   if (named !== undefined && !REPORTERS.includes(named))
     throw new Error(`unknown reporter \`${named}\`; choose one of ${REPORTERS.join(', ')}`)
 
+  if (values.receipt !== undefined && values.receipt.trim() === '')
+    throw new Error('missing value for --receipt')
+
   const options: RunOptions = {
     cwd,
     ...(filters.length ? { files: filters } : {}),
@@ -129,7 +133,7 @@ async function main(): Promise<void> {
     ...(values['no-cache'] ? { cache: false } : {}),
     ...(values['no-cross-check'] ? { crossCheck: false } : {}),
     ...(values.emit ? { emit: values.emit } : {}),
-    ...(values.receipt ? { receipt: values.receipt } : {}),
+    ...(values.receipt !== undefined ? { receipt: values.receipt } : {}),
   }
 
   const once = async (override?: Partial<RunOptions>) => {
@@ -148,12 +152,14 @@ async function main(): Promise<void> {
   }
 
   if (!watching) return once().then((ok) => void (process.exitCode = ok ? 0 : 1))
-  return watch(cwd, once)
+  const ignoreReceipt = values.receipt ? resolve(cwd, values.receipt) : undefined
+  return watch(cwd, once, ignoreReceipt)
 }
 
 async function watch(
   cwd: string,
   once: (override?: Partial<RunOptions>) => Promise<boolean>,
+  ignoreReceipt?: string,
 ): Promise<void> {
   const session = createWatchSession()
   let running = false
@@ -220,6 +226,7 @@ async function watch(
   watchFiles(cwd, { recursive: true }, (event, file) => {
     if (!file || IGNORED.test(file) || !/\.(m?[jt]sx?|c[jt]s|json)$/.test(file)) return
     const full = resolve(cwd, file)
+    if (ignoreReceipt && (full === ignoreReceipt || full.startsWith(`${ignoreReceipt}.`))) return
     const tracked = (session.affected(full)?.length ?? 0) > 0
 
     if (

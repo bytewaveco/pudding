@@ -74,5 +74,5 @@ Pass `--receipt <path>` to emit a canonical `schema_version: 1` JSON receipt con
 
 - `verdict`: `"proved"` only when every law succeeded with zero `taints`; `"tainted"` when checks were weakened (`--no-cross-check`, `--no-check`, filtered run, `checked`/`sampled`/`skipped` laws, or warnings); `"failed"` otherwise.
 - `inputs`: SHA-256 digests (snapshotted as files are read) of law files, reached/indexed source files, and primary config/manifest files (`pudding.config.*` / `tsconfig.json` or `Cargo.toml`).
-- `authored_proofs`: inventory and SHA-256 digests of every explicit `{ proof }` script used.
+- `authored_proofs`: inventory and SHA-256 digests of explicit `{ proof }` scripts used by successfully proved laws (omits failed or unproved laws).
 - `lean_trust_level`: `0` (Lean runs with `--trust=0`).
