@@ -226,7 +226,7 @@ async function watch(
   watchFiles(cwd, { recursive: true }, (event, file) => {
     if (!file || IGNORED.test(file) || !/\.(m?[jt]sx?|c[jt]s|json)$/.test(file)) return
     const full = resolve(cwd, file)
-    if (ignoreReceipt && (full === ignoreReceipt || full.startsWith(`${ignoreReceipt}.`))) return
+    if (ignoreReceipt && full === ignoreReceipt) return
     const tracked = (session.affected(full)?.length ?? 0) > 0
 
     if (
