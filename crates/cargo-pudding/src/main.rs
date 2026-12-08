@@ -319,6 +319,11 @@ fn build_receipt(
         });
     }
 
+    let base_dir = if index.root.is_file() {
+        index.root.parent().unwrap_or(&index.root)
+    } else {
+        &index.root
+    };
     let law_files: HashSet<PathBuf> = index.laws.iter().map(|l| l.file.clone()).collect();
     let mut input_map: BTreeMap<String, ReceiptInput> = BTreeMap::new();
     let mut unhashed = 0usize;
@@ -335,7 +340,7 @@ fn build_receipt(
             return;
         };
         let canon = fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
-        let path = rel_display(&index.root, &canon).replace('\\', "/");
+        let path = rel_display(base_dir, &canon).replace('\\', "/");
         input_map.entry(path.clone()).or_insert(ReceiptInput {
             path,
             role,
@@ -572,6 +577,7 @@ fn main() -> ExitCode {
     let mut scan = 0;
     while scan < args.len() {
         match args[scan].as_str() {
+            "--" => break,
             "--receipt" => {
                 if scan + 1 < args.len() {
                     let p = PathBuf::from(&args[scan + 1]);
@@ -746,7 +752,10 @@ fn main() -> ExitCode {
         }
     }
     let manifest_snapshot = cargo_dir_for(&root).and_then(|d| {
-        let m = d.join("Cargo.toml");
+        let m = d
+            .ancestors()
+            .map(|a| a.join("Cargo.toml"))
+            .find(|p| p.is_file())?;
         fs::read(&m).ok().map(|b| (m, sha256_hex(&b)))
     });
     let index = match CrateIndex::load(&root) {
@@ -788,6 +797,7 @@ fn main() -> ExitCode {
         .collect();
 
     if laws.is_empty() {
+        let mut receipt_err = false;
         if let Some(rp) = &receipt_path {
             let empty = RunReport {
                 lean_version: "none".to_string(),
@@ -815,10 +825,13 @@ fn main() -> ExitCode {
                 package.as_deref(),
                 name_filter.as_deref(),
             );
-            write_failed_receipt(rp, &r);
+            if let Err(e) = write_receipt_atomic(rp, &r) {
+                eprintln!("error: {e}");
+                receipt_err = true;
+            }
         }
         eprintln!("No #[pudding::law] functions found under {}", root.display());
-        return if had_parse_errors {
+        return if had_parse_errors || receipt_err {
             ExitCode::from(1)
         } else {
             ExitCode::SUCCESS

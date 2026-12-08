@@ -1234,7 +1234,8 @@ export async function run(options: RunOptions = {}): Promise<Report> {
       lawMeta.set(entry, {
         ...(law.proof !== undefined ? { proof: law.proof } : {}),
         usedAuthoredProof:
-          law.proof !== undefined && batch.some((p) => !p.obligation.extraBinders),
+          law.proof !== undefined &&
+          batch.some((p) => p.checks.some((c) => proofKind(c.statement) === 'authored')),
         allFinite:
           batch.length > 0 &&
           batch.every((p) => p.checks.every((c) => proofKind(c.statement) === 'finite')),
@@ -1915,7 +1916,6 @@ export async function run(options: RunOptions = {}): Promise<Report> {
   }
 
   report.ok = report.counts.failed === 0 && report.errors.length === 0
-  finish()
 
   if (config.cache !== false) {
     saveProofs(
@@ -1930,7 +1930,7 @@ export async function run(options: RunOptions = {}): Promise<Report> {
     }
   }
 
-    return report
+  return finish()
   } catch (error) {
     if (receiptTarget && !receiptWritten) {
       report.ok = false
