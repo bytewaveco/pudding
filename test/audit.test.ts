@@ -7,6 +7,7 @@ import {
   readFileSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -141,6 +142,27 @@ function runCliAudit(cwd: string, args: string[]): string {
     env: process.env,
   })
 }
+
+test('audits extensionless imports when the temporary directory is a symlink', (t) => {
+  const cwd = makeTempProject({
+    'increment.ts': 'export function increment(x: bigint) { return x + 1n }',
+    'increment.law.ts': `import { domain, expect, law } from '@bytewaveco/pudding'
+import { increment } from './increment'
+law('increments', domain<bigint>(), x => expect(increment(x)).toBe(x + 1n))`,
+  })
+  t.after(() => rmSync(cwd, { recursive: true, force: true }))
+  const alias = join(cwd, 'temp')
+  symlinkSync(tmpdir(), alias, 'junction')
+  const output = execFileSync(
+    process.execPath,
+    [cliPath, 'audit', '--cwd', cwd, '--json', '--limit', '1'],
+    {
+      encoding: 'utf8',
+      env: { ...process.env, TMPDIR: alias, TEMP: alias, TMP: alias },
+    },
+  )
+  assert.equal((JSON.parse(output) as AuditReport).counts.killed, 1)
+})
 
 describe('specification mutation audit', () => {
   test('detects original money spec holes (clamp -> lo, abs -> 0n, applyBasisPoints -> amount) and kills genuine violations', async () => {
