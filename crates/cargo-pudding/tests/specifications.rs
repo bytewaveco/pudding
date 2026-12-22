@@ -63,6 +63,26 @@ pub fn positive(x:i8)->i8 { if x < 0 {return 0;} x }
 fn weak(x:i8) { pudding::contract!(x >= 0, positive(x), |y| y >= 0); }
 #[cfg(test)]
 #[pudding::law]
+fn dead_branch(x:i8) {
+    assert_eq!(x,x);
+    if false { let _r = pudding::using!(x >= 0, positive(x), |r| r >= 0); }
+}
+#[cfg(test)]
+#[pudding::law]
+fn dead_return(x:i8) {
+    assert_eq!(x,x);
+    return;
+    let _r = pudding::using!(x >= 0, positive(x), |r| r >= 0);
+}
+#[cfg(test)]
+#[pudding::law]
+fn dead_match(x:i8) {
+    assert_eq!(x,x);
+    return;
+    match x { _ => assert!(x > 100) }
+}
+#[cfg(test)]
+#[pudding::law]
 fn bad_pre(x:i8) { let _v = pudding::using!(x >= 0, positive(x), |r| r >= 0); }
 #[cfg(test)]
 #[pudding::law]
@@ -82,6 +102,9 @@ fn bad(x:pudding::Int<-5,5>) { pudding::reference!(buggy(*x), *x); }
         ("bad_pre", "counterexample"),
         ("bad_post", "counterexample"),
         ("empty", "vacuous"),
+        ("dead_branch", "vacuous"),
+        ("dead_return", "vacuous"),
+        ("dead_match", "vacuous"),
     ] {
         let entry = report["laws"]
             .as_array()

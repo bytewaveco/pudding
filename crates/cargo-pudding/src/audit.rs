@@ -370,8 +370,23 @@ fn classify(report: &Value, baseline: &[String]) -> (&'static str, Value) {
     }
     (
         "inconclusive",
-        findings.into_iter().next().cloned().unwrap_or_default(),
+        findings.into_iter().next().cloned().unwrap_or_else(|| {
+            let law = laws.iter().find(|l| l["status"] != "proved").unwrap();
+            json!(format!(
+                "{} was {} instead of proved",
+                law["name"].as_str().unwrap_or("law"),
+                law["status"].as_str().unwrap_or("unclassified")
+            ))
+        }),
     )
+}
+
+#[test]
+fn inconclusive_without_findings_names_the_law_and_status() {
+    let report = json!({"laws": [{"name": "nonnegative", "status": "sampled", "findings": []}]});
+    let (status, reason) = classify(&report, &identities(&report));
+    assert_eq!(status, "inconclusive");
+    assert!(reason.as_str().unwrap().contains("nonnegative was sampled"));
 }
 
 fn compare(audit: &Audit, t: &Target, edit: &Edit) -> Option<Value> {

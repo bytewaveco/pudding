@@ -10,6 +10,7 @@ use quote::ToTokens;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use syn::spanned::Spanned;
+use syn::visit::Visit;
 use syn::{
     BinOp, Block, Expr as SynExpr, ExprArray, ExprBinary, ExprBlock, ExprCall, ExprCast,
     ExprClosure, ExprField, ExprForLoop, ExprIf, ExprIndex, ExprLet, ExprLit, ExprMacro,
@@ -1499,6 +1500,27 @@ struct Translator<'a> {
     cur_file: PathBuf,
 }
 
+struct DeadAssertions<'t, 'a>(&'t mut Translator<'a>);
+
+impl<'ast> Visit<'ast> for DeadAssertions<'_, '_> {
+    fn visit_item(&mut self, _: &'ast syn::Item) {}
+
+    fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+        if let Some(name) = mac.path.segments.last().map(|s| s.ident.to_string())
+            && matches!(name.as_str(), "assert" | "assert_eq" | "assert_ne" | "reference" | "contract" | "using")
+        {
+            self.0.push_obligation(
+                ObligationKind::Expect,
+                ir::false_expr(),
+                ir::true_expr(),
+                mac.span(),
+                mac.to_token_stream().to_string(),
+                None,
+            );
+        }
+    }
+}
+
 impl<'a> Translator<'a> {
     fn new(index: &'a CrateIndex, file: PathBuf) -> Self {
         Self {
@@ -1859,19 +1881,8 @@ impl<'a> Translator<'a> {
             let is_last = i + 1 == block.stmts.len();
             let active = ir::and(guard.clone(), ir::not(frame.returned.clone()));
             if block_diverged || active.is_false() {
-                if self.call_depth == 0
-                    && let Stmt::Macro(sm) = stmt
-                    && let Some(mname) = sm.mac.path.segments.last().map(|s| s.ident.to_string())
-                    && matches!(mname.as_str(), "assert" | "assert_eq" | "assert_ne" | "reference" | "contract" | "using")
-                {
-                    self.push_obligation(
-                        ObligationKind::Expect,
-                        ir::false_expr(),
-                        ir::true_expr(),
-                        sm.span(),
-                        sm.to_token_stream().to_string(),
-                        None,
-                    );
+                if self.call_depth == 0 {
+                    DeadAssertions(self).visit_stmt(stmt);
                 }
                 continue;
             }
@@ -1924,7 +1935,7 @@ impl<'a> Translator<'a> {
                         let mut else_frame = frame.clone();
                         let else_val = if else_guard.is_false() {
                             if self.call_depth == 0 {
-                                self.record_dead_expr_asserts(diverge_expr);
+                                DeadAssertions(self).visit_expr(diverge_expr);
                             }
                             SVal::Never
                         } else {
@@ -3195,7 +3206,7 @@ impl<'a> Translator<'a> {
 
         let then_val = if then_guard.is_false() {
             if self.call_depth == 0 {
-                self.record_dead_block_asserts(&eif.then_branch);
+                DeadAssertions(self).visit_block(&eif.then_branch);
             }
             SVal::Unit
         } else {
@@ -3209,7 +3220,7 @@ impl<'a> Translator<'a> {
             if self.call_depth == 0
                 && let Some((_, else_expr)) = &eif.else_branch
             {
-                self.record_dead_expr_asserts(else_expr);
+                DeadAssertions(self).visit_expr(else_expr);
             }
             SVal::Unit
         } else if let Some((_, else_expr)) = &eif.else_branch {
@@ -3268,56 +3279,6 @@ impl<'a> Translator<'a> {
             .ok_or_else(|| self.unsup(eif.span(), "incompatible branch types in `if`"))
     }
 
-    fn record_dead_block_asserts(&mut self, block: &Block) {
-        for stmt in &block.stmts {
-            match stmt {
-                Stmt::Macro(sm) => {
-                    if let Some(mname) = sm.mac.path.segments.last().map(|s| s.ident.to_string())
-                        && matches!(mname.as_str(), "assert" | "assert_eq" | "assert_ne" | "reference" | "contract" | "using")
-                    {
-                        self.push_obligation(
-                            ObligationKind::Expect,
-                            ir::false_expr(),
-                            ir::true_expr(),
-                            sm.span(),
-                            sm.to_token_stream().to_string(),
-                            None,
-                        );
-                    }
-                }
-                Stmt::Expr(e, _) => self.record_dead_expr_asserts(e),
-                _ => {}
-            }
-        }
-    }
-
-    fn record_dead_expr_asserts(&mut self, expr: &SynExpr) {
-        match expr {
-            SynExpr::Block(eb) => self.record_dead_block_asserts(&eb.block),
-            SynExpr::If(eif) => {
-                self.record_dead_block_asserts(&eif.then_branch);
-                if let Some((_, eb)) = &eif.else_branch {
-                    self.record_dead_expr_asserts(eb);
-                }
-            }
-            SynExpr::Macro(em) => {
-                if let Some(mname) = em.mac.path.segments.last().map(|s| s.ident.to_string())
-                    && matches!(mname.as_str(), "assert" | "assert_eq" | "assert_ne" | "reference" | "contract" | "using")
-                {
-                    self.push_obligation(
-                        ObligationKind::Expect,
-                        ir::false_expr(),
-                        ir::true_expr(),
-                        em.span(),
-                        em.to_token_stream().to_string(),
-                        None,
-                    );
-                }
-            }
-            _ => {}
-        }
-    }
-
     fn eval_match(
         &mut self,
         em: &ExprMatch,
@@ -3368,7 +3329,7 @@ impl<'a> Translator<'a> {
                 arm_frame.pop_scope();
                 arm_results.push((arm_cond.clone(), val, arm_frame));
             } else if self.call_depth == 0 {
-                self.record_dead_expr_asserts(&arm.body);
+                DeadAssertions(self).visit_expr(&arm.body);
             }
             remaining = ir::and(remaining, ir::not(arm_cond));
         }
