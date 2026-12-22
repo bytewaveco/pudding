@@ -44,8 +44,30 @@ the subset grows.
 - Each optional property of an input, and each part of it that may be `null`, `undefined`, or a union alternative, multiplies the shapes the input can take. More than 64 shapes are refused, and so is an input type that refers to itself or has more than 10,000 parts.
 - Consuming a `Map`, a `Set`, or one of their iterators (looping over it, `.forEach`, spreading it, or passing it to `Array.from`) needs to know which of its keys are equal. Creating an iterator with `.keys()`, `.values()` or `.entries()` and passing it around does not; keys that are inputs are also fine for `.get`, `.has`, `.delete`, `.size`, `.isSubsetOf`, `.isSupersetOf` and `.isDisjointFrom`.
 - The compiler API Pudding uses is new in TypeScript 7 and changed between 7.0 and 7.1. Pudding is tested with `typescript` 7.0 and 7.1 and with `tsrs`; a later release may need a newer Pudding.
-- General nonlinear arithmetic (complex products of unknowns or divisions by an unknown) can exceed the built-in tactics; simple sign/square/monotonicity bounds and divisor sign splits are tried automatically as a third attempt, and any remaining unproved finding names the nonlinear operation so you can bound an input with a small `Integer<Min, Max>` or [supply a proof](../README.md#supplying-a-proof). Large consecutive linear `Integer<Min, Max>` combinations (over 256 cases) are quantified symbolically for `grind` instead of enumerated.
+- General nonlinear arithmetic (complex products of unknowns or divisions by an unknown) can exceed the built-in tactics; simple sign/square/monotonicity bounds and divisor sign splits are tried automatically as a third attempt, and any remaining unproved finding names the nonlinear operation so you can bound an input with a small `Integer<Min, Max>` or [supply a proof](typescript.md#supplying-a-proof). Large consecutive linear `Integer<Min, Max>` combinations (over 256 cases) are quantified symbolically for `grind` instead of enumerated.
 - Symbolic strings support equality, concatenation, exact UTF-16 `.length`, `.startsWith`, `.endsWith`, `.includes`, `.padStart`/`.padEnd` (to a known length up to 32 with a BMP filler), and `.slice` at literal prefix/suffix boundaries; character-level transforms (`.toUpperCase`, `.toLowerCase`, `.trim`, arbitrary-offset `.slice`) require a string whose value is known where it is used (such as a finite string union or literal).
 - Repeated subexpressions are shared with `let`-bindings when printing Lean theorems, keeping loop-accumulated expressions compact; expressions whose printed size still exceeds the limit are refused instead of handed to Lean.
 - Where a law is checked value by value, a string may grow to 500 characters. Past that Lean's kernel gives up, so the law is executed instead and reported as not proved.
 - Prebuilt Lean downloads exist for macOS and Linux only.
+
+## Contracts
+
+`reference` compares the results of two synchronous functions with the same
+deep equality as `expect(...).toEqual(...)`. A reference function should
+express the intended behavior independently. Keep both functions pure.
+Use named imports or inline functions. For namespace imports, wrap the
+call, for example `x => money.abs(x)`.
+
+For composition, declare one top-level `contract` per module-level function
+declaration before using it in a law or reference in the same file. Supply a
+nonempty tuple of unrestricted `bigint` arguments, a `bigint` result, and
+inline `requires` and `ensures` arrows. The latter takes the result first
+and must be a total predicate. Recursive definitions, calls in exception
+handlers and calls inside symbolic loops or arbitrary-length list callbacks
+are outside this subset. Ordinary laws can still inline functions without a contract.
+
+Pass `{ using: [fn] }` to request the verified relation. A name filter must
+include both the caller and its contract. Each call must satisfy the
+precondition along its path. A guarantee may be too weak to prove a true
+claim, such as the exact value of a result known only to be within bounds.
+Strengthen the specification or inline the implementation in that law.

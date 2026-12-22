@@ -7,7 +7,6 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
-  renameSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -15,8 +14,8 @@ import {
 import { createRequire } from 'node:module'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
-import { fileURLToPath, pathToFileURL } from 'node:url'
-import { threadId, Worker } from 'node:worker_threads'
+import { fileURLToPath } from 'node:url'
+import { Worker } from 'node:worker_threads'
 
 import {
   API,
@@ -46,6 +45,14 @@ import {
   withNonLinear,
   type Check,
 } from './lean.ts'
+import {
+  collectDependencies,
+  discoverLaws,
+  loadConfig,
+  openProject,
+  replaceFile,
+  writeProject,
+} from './project.ts'
 import {
   rustChecksFor,
   rustFindInput,
@@ -104,95 +111,6 @@ export function createWatchSession(): WatchSession {
   return session
 }
 
-function collectDependencies(program: Program, checker: Checker, entry: string): Set<string> {
-  type N = any
-  const visited = new Set<string>([resolve(entry)])
-  const queue = [entry]
-
-  while (queue.length) {
-    const current = queue.pop()!
-    const source = program.getSourceFile(current)
-    if (!source) continue
-
-    const addFile = (fileName: string) => {
-      const full = resolve(fileName)
-      if (visited.has(full)) return
-      const target = program.getSourceFile(fileName) ?? program.getSourceFile(full)
-
-      if (
-        target &&
-        (program.isSourceFileFromExternalLibrary(target) ||
-          program.isSourceFileDefaultLibrary(target))
-      )
-        return
-
-      visited.add(full)
-      queue.push(target ? target.fileName : full)
-    }
-
-    const addSpecifier = (specifier: N) => {
-      if (!specifier || specifier.kind !== K.StringLiteral) return
-      const symbol = checker.getSymbolAtLocation(specifier)
-      const target = (symbol?.valueDeclaration ?? symbol?.declarations[0])
-        ?.resolve()
-        ?.getSourceFile()
-
-      if (
-        !target ||
-        program.isSourceFileFromExternalLibrary(target) ||
-        program.isSourceFileDefaultLibrary(target)
-      )
-        return
-
-      addFile(target.fileName)
-    }
-
-    const visit = (node: N) => {
-      if (
-        (node.kind === K.ImportDeclaration || node.kind === K.ExportDeclaration) &&
-        node.moduleSpecifier
-      ) {
-        addSpecifier(node.moduleSpecifier)
-      } else if (
-        K.ImportType !== undefined &&
-        node.kind === K.ImportType &&
-        node.argument?.kind === K.LiteralType &&
-        node.argument.literal?.kind === K.StringLiteral
-      ) {
-        addSpecifier(node.argument.literal)
-      } else if (
-        K.ImportEqualsDeclaration !== undefined &&
-        node.kind === K.ImportEqualsDeclaration &&
-        node.moduleReference?.kind === K.ExternalModuleReference
-      ) {
-        addSpecifier(node.moduleReference.expression)
-      }
-
-      node.forEachChild(visit)
-    }
-
-    visit(source)
-    const referenced = (source as { referencedFiles?: readonly { fileName: string }[] })
-      .referencedFiles
-
-    if (referenced) {
-      for (const ref of referenced) {
-        const target = resolve(dirname(current), ref.fileName)
-        if (existsSync(target) || program.getSourceFile(target)) addFile(target)
-      }
-    }
-
-    for (const match of source.text.matchAll(
-      /^[ \t]*\/\/\/[ \t]*<reference[ \t]+path[ \t]*=[ \t]*["']([^"']+)["']/gm,
-    )) {
-      const target = resolve(dirname(current), match[1]!)
-      if (existsSync(target) || program.getSourceFile(target)) addFile(target)
-    }
-  }
-
-  return visited
-}
-
 export interface RunOptions extends Config {
   cwd?: string
   files?: string[]
@@ -205,7 +123,14 @@ export interface RunOptions extends Config {
 }
 
 export type ReceiptVerdict = 'proved' | 'tainted' | 'failed'
-export type ReceiptProofMode = 'finite' | 'automatic' | 'authored' | 'executed' | 'skipped' | 'failed'
+
+export type ReceiptProofMode =
+  | 'finite'
+  | 'automatic'
+  | 'authored'
+  | 'executed'
+  | 'skipped'
+  | 'failed'
 
 export interface ReceiptTaint {
   code: string
@@ -266,6 +191,8 @@ export interface Receipt {
 export type Status = 'proved' | 'checked' | 'sampled' | 'failed' | 'skipped' | 'todo'
 
 export interface Finding {
+  obligation?: string
+  goal?: string
   kind:
     | 'counterexample'
     | 'unproved'
@@ -324,32 +251,15 @@ export function displayPath(cwd: string, file: string): string {
 }
 
 const packageRoot = dirname(dirname(fileURLToPath(import.meta.url)))
-const packageManifest = JSON.parse(
-  readFileSync(join(packageRoot, 'package.json'), 'utf8'),
-) as { name: string; version: string }
+const packageManifest = JSON.parse(readFileSync(join(packageRoot, 'package.json'), 'utf8')) as {
+  name: string
+  version: string
+}
 export const packageName = packageManifest.name
 const packageVersion = packageManifest.version
 
 const hash = (text: string) => createHash('sha256').update(text).digest('hex').slice(0, 32)
 const sha256 = (content: string | Buffer) => createHash('sha256').update(content).digest('hex')
-
-async function loadConfig(cwd: string): Promise<{ config: Config; file: string | undefined }> {
-  for (const name of [
-    'pudding.config.ts',
-    'pudding.config.mts',
-    'pudding.config.js',
-    'pudding.config.mjs',
-  ]) {
-    const file = join(cwd, name)
-    if (!existsSync(file)) continue
-    const module = (await import(
-      `${pathToFileURL(file).href}?changed=${statSync(file).mtimeMs}`
-    )) as { default?: Config }
-    return { config: module.default ?? {}, file }
-  }
-
-  return { config: {}, file: undefined }
-}
 
 export class LeanMissing extends Error {}
 
@@ -434,21 +344,6 @@ function cachePath(cwd: string): string {
     : join(cwd, '.pudding', 'cache.json')
 }
 
-function replaceFile(file: string, text: string): void {
-  const partial = `${file}.${process.pid}.${threadId}.tmp`
-
-  try {
-    writeFileSync(partial, text)
-    renameSync(partial, file)
-  } catch (error) {
-    try {
-      rmSync(partial, { force: true })
-    } catch {}
-
-    throw error
-  }
-}
-
 function loadCache(file: string): Cache {
   try {
     const cache = JSON.parse(readFileSync(file, 'utf8')) as Cache
@@ -495,47 +390,6 @@ function saveProofs(known: { keys: Set<string>; lines: number }, added: string[]
       replaceFile(proofLog(), [...known.keys, ...added].slice(-CACHE_LIMIT).join('\n') + '\n')
     else appendFileSync(proofLog(), added.map((key) => key + '\n').join(''))
   } catch {}
-}
-
-function writeProject(
-  directory: string,
-  base: string | undefined,
-  lawFiles: string[],
-  partial: boolean,
-): string {
-  const defaults = join(directory, 'tsconfig.defaults.json')
-  const subset = createHash('sha256').update(lawFiles.join('\0')).digest('hex').slice(0, 12)
-  const project = join(directory, partial ? `tsconfig.${subset}.json` : 'tsconfig.json')
-
-  const write = (file: string, value: unknown) => {
-    const text = JSON.stringify(value, null, 2) + '\n'
-    if (!existsSync(file) || readFileSync(file, 'utf8') !== text) replaceFile(file, text)
-  }
-
-  mkdirSync(directory, { recursive: true })
-  write(defaults, {
-    compilerOptions: {
-      target: 'ESNext',
-      module: 'Preserve',
-      moduleResolution: 'Bundler',
-      strict: true,
-      skipLibCheck: true,
-    },
-  })
-  write(project, {
-    extends: base ? [defaults, base] : [defaults],
-    compilerOptions: {
-      noEmit: true,
-      allowImportingTsExtensions: true,
-      composite: false,
-      incremental: false,
-      declaration: false,
-    },
-    files: lawFiles,
-    include: [],
-    exclude: [],
-  })
-  return project
 }
 
 function runtimeMap(
@@ -729,10 +583,19 @@ function executeLaws(
   })
 }
 
+function failedGoal(statement: string) {
+  for (const match of statement.matchAll(/"(?:[^"\\]|\\.)*"| := by /g)) {
+    if (match[0][0] !== '"') return statement.slice(0, match.index).trim().replace(/^: /, '')
+  }
+
+  return statement
+}
+
 interface Pending {
   law: Law
   instance: LawInstance
   obligation: Obligation
+  goal: Obligation
   checks: Check[]
 }
 
@@ -781,16 +644,10 @@ export async function run(options: RunOptions = {}): Promise<Report> {
   const filters = config.files ?? []
   const lawFiles =
     config.lawFiles?.map((file) => resolve(cwd, file)) ??
-    globSync(config.include ?? ['**/*.law.ts'], {
-      cwd,
-      exclude: ['**/node_modules/**', '**/.toolchain/**', ...(config.exclude ?? [])],
-    })
-      .sort()
-      .map((file) => resolve(cwd, file))
-      .filter(
-        (file) =>
-          !filters.length || filters.some((filter) => displayPath(cwd, file).includes(filter)),
-      )
+    discoverLaws(cwd, config).filter(
+      (file) =>
+        !filters.length || filters.some((filter) => displayPath(cwd, file).includes(filter)),
+    )
   const base = resolve(cwd, config.tsconfig ?? 'tsconfig.json')
   const cacheFile = cachePath(cwd)
   const cache = config.cache === false ? loadCache('') : loadCache(cacheFile)
@@ -839,6 +696,7 @@ export async function run(options: RunOptions = {}): Promise<Report> {
     }
 
     const unprovedCount = report.counts.checked + report.counts.sampled
+
     if (unprovedCount > 0) {
       taints.push({
         code: 'unproved_laws',
@@ -847,6 +705,7 @@ export async function run(options: RunOptions = {}): Promise<Report> {
     }
 
     const skippedCount = report.counts.skipped + report.counts.todo
+
     if (skippedCount > 0) {
       taints.push({
         code: 'skipped_laws',
@@ -951,11 +810,7 @@ export async function run(options: RunOptions = {}): Promise<Report> {
       }
     })
 
-    const verdict: ReceiptVerdict = !report.ok
-      ? 'failed'
-      : taints.length > 0
-        ? 'tainted'
-        : 'proved'
+    const verdict: ReceiptVerdict = !report.ok ? 'failed' : taints.length > 0 ? 'tainted' : 'proved'
 
     return {
       schema_version: 1,
@@ -1008,743 +863,470 @@ export async function run(options: RunOptions = {}): Promise<Report> {
     report = emptyReport(version)
     if (config.reporter) report.reporter = config.reporter
 
-  if (compilerProblem) {
-    report.errors.push(compilerProblem)
-    return finish()
-  }
-
-  if (!lawFiles.length) {
-    if (options.session && config.lawFiles === undefined && !filters.length && !config.name)
-      sessionStates.get(options.session)?.dependencies.clear()
-
-    report.errors.push(
-      filters.length
-        ? `no law file matches ${filters.map((f) => `\`${f}\``).join(' or ')}`
-        : 'no law files were found',
-    )
-    return finish()
-  }
-
-  if (config.tsconfig && !existsSync(base)) {
-    report.errors.push(
-      `the tsconfig \`${config.tsconfig}\` named in the configuration was not found`,
-    )
-    return finish()
-  }
-
-  let selected: (name: string) => boolean = () => true
-
-  if (config.name) {
-    try {
-      const pattern = new RegExp(config.name)
-      selected = (name) => pattern.test(name)
-    } catch {
-      report.errors.push(`\`${config.name}\` is not a valid regular expression`)
+    if (compilerProblem) {
+      report.errors.push(compilerProblem)
       return finish()
     }
-  }
 
-  const partial = config.lawFiles !== undefined || filters.length > 0 || config.name !== undefined
-  const tsconfig = writeProject(
-    dirname(cacheFile),
-    existsSync(base) ? base : undefined,
-    lawFiles,
-    partial,
-  )
+    if (!lawFiles.length) {
+      if (options.session && config.lawFiles === undefined && !filters.length && !config.name)
+        sessionStates.get(options.session)?.dependencies.clear()
 
-  const reading = performance.now()
-  const session = options.session ? sessionStates.get(options.session) : undefined
-  const changed = config.changedFiles?.map((file) => resolve(cwd, file))
-  const reuseApi = !!(session && changed?.length && session.api && session.apiCwd === cwd)
-  let api: InstanceType<typeof API>
-
-  if (reuseApi) {
-    api = session!.api!
-    api.clearSourceFileCache?.()
-  } else {
-    session?.api?.close()
-    api = new API({ cwd })
-
-    if (session) {
-      session.api = api
-      session.apiCwd = cwd
-    }
-  }
-
-  let laws: Law[] = []
-  let executable: RuntimeMap | undefined
-
-  try {
-    const open = {
-      openProjects: [tsconfig],
-      ...(reuseApi && changed?.length ? { fileChanges: { changed } } : {}),
-    }
-    const snapshot =
-      'createSnapshot' in api && typeof api.createSnapshot === 'function'
-        ? api.createSnapshot(open)
-        : api.updateSnapshot(open)
-    const project = snapshot.getProject(tsconfig) ?? snapshot.getProjects()[0]
-
-    if (!project) {
       report.errors.push(
-        'TypeScript could not open the project Pudding generated for the law files',
+        filters.length
+          ? `no law file matches ${filters.map((f) => `\`${f}\``).join(' or ')}`
+          : 'no law files were found',
       )
       return finish()
     }
 
-    const { program, checker } = project
-
-    const diagnose = (file: string) => {
-      const source = program.getSourceFile(file)
-
-      for (const diagnostic of [
-        ...program.getSyntacticDiagnostics(file),
-        ...program.getSemanticDiagnostics(file),
-      ]) {
-        if (diagnostic.category !== DiagnosticCategory.Error) continue
-        const at = source?.getLineAndCharacterOfPosition(diagnostic.pos)
-        report.errors.push(
-          `${displayPath(cwd, file)}:${at ? `${at.line + 1}:${at.character + 1}` : '?'} TS${diagnostic.code}: ${diagnostic.text}`,
-        )
-      }
-    }
-
-    const readable = lawFiles.filter((file) => {
-      if (program.getSourceFile(file)) return true
-      report.errors.push(`${displayPath(cwd, file)} could not be read by TypeScript`)
-      return false
-    })
-    readable.forEach(diagnose)
-
-    if (report.errors.length) {
-      session?.dependencies.clear()
+    if (config.tsconfig && !existsSync(base)) {
+      report.errors.push(
+        `the tsconfig \`${config.tsconfig}\` named in the configuration was not found`,
+      )
       return finish()
     }
 
-    const translator = new Translator(program, checker, packageName)
-    if (session && !partial) session.dependencies.clear()
+    let selected: (name: string) => boolean = () => true
 
-    for (const file of readable) {
-      laws.push(...translator.translateFile(program.getSourceFile(file)!, selected))
-
-      if (session || config.receipt) {
-        const deps = collectDependencies(program, checker, file)
-        for (const reached of translator.fileReached.get(file) ?? []) deps.add(resolve(reached))
-        if (session) session.dependencies.set(resolve(file), deps)
-        if (config.receipt) for (const dep of deps) reachedSources.add(dep)
+    if (config.name) {
+      try {
+        const pattern = new RegExp(config.name)
+        selected = (name) => pattern.test(name)
+      } catch {
+        report.errors.push(`\`${config.name}\` is not a valid regular expression`)
+        return finish()
       }
     }
 
-    for (const file of translator.reached) {
-      reachedSources.add(resolve(file))
-      if (!readable.includes(file)) diagnose(file)
-    }
-
-    if (receiptTarget) {
-      const snapshotSource = (file: string) => {
-        const full = resolve(file)
-        if (inputHashes.has(full)) return
-        const sf = program.getSourceFile(file) ?? program.getSourceFile(full)
-        if (sf) inputHashes.set(full, sha256(sf.text))
-        else snapshotDiskFile(full)
-      }
-
-      for (const file of readable) snapshotSource(file)
-      for (const file of reachedSources) snapshotSource(file)
-    }
-
-    if (report.errors.length) {
-      session?.dependencies.clear()
-      return finish()
-    }
-
-    const map = runtimeMap(program, checker, (message) =>
-      report.errors.push(message.replaceAll(cwd + '/', '').replaceAll(cwd + '\\', '')),
+    const partial = config.lawFiles !== undefined || filters.length > 0 || config.name !== undefined
+    const tsconfig = writeProject(
+      dirname(cacheFile),
+      existsSync(base) ? base : undefined,
+      lawFiles,
+      partial,
     )
 
-    if (report.errors.length) {
-      session?.dependencies.clear()
-      return finish()
-    }
+    const reading = performance.now()
+    const session = options.session ? sessionStates.get(options.session) : undefined
+    const changed = config.changedFiles?.map((file) => resolve(cwd, file))
+    const reuseApi = !!(session && changed?.length && session.api && session.apiCwd === cwd)
+    let api: InstanceType<typeof API>
 
-    if (config.crossCheck !== false) executable = map
-  } finally {
-    if (!session) api.close()
-    report.timings.typescript = Math.round(performance.now() - reading)
-  }
+    if (reuseApi) {
+      api = session!.api!
+      api.clearSourceFileCache?.()
+    } else {
+      session?.api?.close()
+      api = new API({ cwd })
 
-  const rustBackend = useRustBackend()
-  const lawReports = new Map<Law, LawReport>()
-  const pending: Pending[] = []
-
-  for (const law of laws) {
-    const entry: LawReport = {
-      name: law.name,
-      file: law.file,
-      line: law.line,
-      column: law.column,
-      status: 'proved',
-      findings: [],
-      notes: [],
-      obligations: 0,
-      cases: 0,
-    }
-    lawReports.set(law, entry)
-    if (law.problem || law.mode !== 'run') continue
-    const unusable =
-      law.proof === undefined
-        ? undefined
-        : rustBackend
-          ? await rustScriptProblem(law.proof)
-          : scriptProblem(law.proof)
-
-    if (unusable) {
-      law.problem = {
-        kind: 'invalid',
-        message: unusable,
-        file: law.file,
-        line: law.line,
-        column: law.column,
+      if (session) {
+        session.api = api
+        session.apiCwd = cwd
       }
-      continue
     }
+
+    let laws: Law[] = []
+    let executable: RuntimeMap | undefined
 
     try {
-      const batch: Pending[] = []
+      const project = openProject(api, tsconfig, reuseApi ? changed : undefined)
 
-      for (const instance of law.instances) {
-        for (const obligation of instance.obligations) {
-          const binders = obligation.extraBinders
-            ? [...obligation.extraBinders, ...instance.binders]
-            : instance.binders
-          const proof = obligation.extraBinders ? undefined : law.proof
-          const checks = rustBackend
-            ? await rustChecksFor(binders, obligation.guard, obligation.claim, proof, instance.defs)
-            : checksFor(binders, obligation.guard, obligation.claim, proof, instance.defs)
-          batch.push({
-            law,
-            instance,
-            obligation,
-            checks,
-          })
+      if (!project) {
+        report.errors.push(
+          'TypeScript could not open the project Pudding generated for the law files',
+        )
+        return finish()
+      }
+
+      const { program, checker } = project
+
+      const diagnose = (file: string) => {
+        const source = program.getSourceFile(file)
+
+        for (const diagnostic of [
+          ...program.getSyntacticDiagnostics(file),
+          ...program.getSemanticDiagnostics(file),
+        ]) {
+          if (diagnostic.category !== DiagnosticCategory.Error) continue
+          const at = source?.getLineAndCharacterOfPosition(diagnostic.pos)
+          report.errors.push(
+            `${displayPath(cwd, file)}:${at ? `${at.line + 1}:${at.character + 1}` : '?'} TS${diagnostic.code}: ${diagnostic.text}`,
+          )
         }
       }
 
-      pending.push(...batch)
-      lawMeta.set(entry, {
-        ...(law.proof !== undefined ? { proof: law.proof } : {}),
-        usedAuthoredProof:
-          law.proof !== undefined &&
-          batch.some((p) => p.checks.some((c) => proofKind(c.statement) === 'authored')),
-        allFinite:
-          batch.length > 0 &&
-          batch.every((p) => p.checks.every((c) => proofKind(c.statement) === 'finite')),
+      const readable = lawFiles.filter((file) => {
+        if (program.getSourceFile(file)) return true
+        report.errors.push(`${displayPath(cwd, file)} could not be read by TypeScript`)
+        return false
       })
-    } catch (error) {
-      if (!(error instanceof TooLarge)) throw error
-      law.problem = {
-        kind: 'unsupported',
-        message: error.message,
+      readable.forEach(diagnose)
+
+      if (report.errors.length) {
+        session?.dependencies.clear()
+        return finish()
+      }
+
+      const translator = new Translator(program, checker, packageName)
+      if (session && !partial) session.dependencies.clear()
+
+      for (const file of readable) {
+        laws.push(...translator.translateFile(program.getSourceFile(file)!, selected))
+
+        if (session || config.receipt) {
+          const deps = collectDependencies(program, checker, file)
+          for (const reached of translator.fileReached.get(file) ?? []) deps.add(resolve(reached))
+          if (session) session.dependencies.set(resolve(file), deps)
+          if (config.receipt) for (const dep of deps) reachedSources.add(dep)
+        }
+      }
+
+      for (const file of translator.reached) {
+        reachedSources.add(resolve(file))
+        if (!readable.includes(file)) diagnose(file)
+      }
+
+      if (receiptTarget) {
+        const snapshotSource = (file: string) => {
+          const full = resolve(file)
+          if (inputHashes.has(full)) return
+          const sf = program.getSourceFile(file) ?? program.getSourceFile(full)
+
+          if (sf) inputHashes.set(full, sha256(sf.text))
+          else snapshotDiskFile(full)
+        }
+
+        for (const file of readable) snapshotSource(file)
+        for (const file of reachedSources) snapshotSource(file)
+      }
+
+      if (report.errors.length) {
+        session?.dependencies.clear()
+        return finish()
+      }
+
+      const map = runtimeMap(program, checker, (message) =>
+        report.errors.push(message.replaceAll(cwd + '/', '').replaceAll(cwd + '\\', '')),
+      )
+
+      if (report.errors.length) {
+        session?.dependencies.clear()
+        return finish()
+      }
+
+      if (config.crossCheck !== false) executable = map
+    } finally {
+      if (!session) api.close()
+      report.timings.typescript = Math.round(performance.now() - reading)
+    }
+
+    const rustBackend = useRustBackend()
+    const lawReports = new Map<Law, LawReport>()
+    const pending: Pending[] = []
+
+    for (const law of laws) {
+      const entry: LawReport = {
+        name: law.name,
         file: law.file,
         line: law.line,
         column: law.column,
+        status: 'proved',
+        findings: [],
+        notes: [],
+        obligations: 0,
+        cases: 0,
       }
-      for (const instance of law.instances) instance.obligations = []
-    }
-  }
+      lawReports.set(law, entry)
+      if (law.problem || law.mode !== 'run') continue
+      const unusable =
+        law.proof === undefined
+          ? undefined
+          : rustBackend
+            ? await rustScriptProblem(law.proof)
+            : scriptProblem(law.proof)
 
-  const executing = performance.now()
-  const candidates = laws.filter((law) => law.index >= 0)
-  const job: Job | undefined = executable && {
-    map: executable,
-    budget: FALLBACK_RUNTIME_BUDGET,
-    files: lawFiles.map((file) => ({
-      file,
-      registered: candidates.filter((law) => law.file === file).length,
-      laws: candidates
-        .filter((law) => law.file === file && law.mode === 'run' && law.problem?.kind !== 'invalid')
-        .map((law) => ({
-          index: law.index,
-          unproved: law.problem !== undefined,
-          budget: law.problem ? FALLBACK_RUNTIME_BUDGET : PROVED_RUNTIME_BUDGET,
-          mentioned: law.mentioned,
-          instances: law.instances.map((instance) => ({
-            binders: instance.binders,
-            arg: instance.arg,
-            ...(instance.defs ? { defs: instance.defs } : {}),
-            obligations: instance.obligations
-              .filter((o) => !o.extraBinders)
-              .map((o) => ({
-                guard: o.guard,
-                claim: o.claim,
-                inexact:
-                  o.kind === 'overflow' ||
-                  o.kind === 'nan' ||
-                  o.kind === 'round' ||
-                  o.kind === 'inherited',
-              })),
-          })),
-        })),
-    })),
-  }
-  const execution =
-    job &&
-    executeLaws(job).then((result) => {
-      report.timings.crossCheck = Math.round(performance.now() - executing)
-      return result
-    })
-
-  const known = config.cache === false ? { keys: new Set<string>(), lines: 0 } : loadProofs()
-  const proved = known.keys
-  const build = buildDigest()
-
-  const checkKey = (statement: string, defs?: string) =>
-    defs ? `${defs}\0${statement}` : statement
-
-  const keyOf = (id: string) => hash(build + '\0' + version + '\0' + id)
-  const uniqueChecks = new Map<string, { statement: string; defs?: string }>()
-
-  for (const p of pending) {
-    for (const c of p.checks) {
-      const id = checkKey(c.statement, c.defs)
-
-      if (!uniqueChecks.has(id))
-        uniqueChecks.set(id, { statement: c.statement, ...(c.defs ? { defs: c.defs } : {}) })
-    }
-  }
-
-  const ids = [...uniqueChecks.keys()]
-  const outcomes = new Map<string, { ok: boolean; message: string }>()
-  const fresh: string[] = []
-
-  for (const id of ids) {
-    if (proved.has(keyOf(id))) outcomes.set(id, { ok: true, message: '' })
-    else fresh.push(id)
-  }
-
-  report.obligations = ids.length
-  report.cachedObligations = ids.length - fresh.length
-
-  if (config.emit) {
-    const comments = new Map<string, string>()
-
-    for (const { law, instance, obligation, checks } of pending) {
-      const mapping = instance.binders
-        .filter((b) => b.label !== b.name)
-        .map((b) => `${b.name} = ${b.label}`)
-        .join(', ')
-      const note = `${displayPath(cwd, obligation.file)}:${obligation.line} "${law.name.replace(/\r?\n/g, '\\n')}"${mapping ? ` (${mapping})` : ''}`
-
-      for (const check of checks) {
-        const id = checkKey(check.statement, check.defs)
-        if (!comments.has(id)) comments.set(id, note)
+      if (unusable) {
+        law.problem = {
+          kind: 'invalid',
+          message: unusable,
+          file: law.file,
+          line: law.line,
+          column: law.column,
+        }
+        continue
       }
-    }
 
-    mkdirSync(dirname(resolve(cwd, config.emit)), { recursive: true })
-    writeFileSync(
-      resolve(cwd, config.emit),
-      render(
-        FAST_HEADER,
-        ids.map((id) => uniqueChecks.get(id)!.statement),
-        comments,
-        ids.map((id) => uniqueChecks.get(id)!.defs),
-      ),
-    )
-  }
+      try {
+        const batch: Pending[] = []
 
-  const proving = performance.now()
+        for (const instance of law.instances) {
+          for (const [i, obligation] of instance.obligations.entries()) {
+            const goal = instance.composed?.abstract[i] ?? obligation
+            const inputs = instance.composed?.binders ?? instance.binders
+            const binders = obligation.extraBinders
+              ? [...obligation.extraBinders, ...inputs]
+              : inputs
+            const proof = obligation.extraBinders ? undefined : law.proof
+            const checks = rustBackend
+              ? await rustChecksFor(binders, goal.guard, goal.claim, proof, instance.defs)
+              : checksFor(binders, goal.guard, goal.claim, proof, instance.defs)
+            batch.push({
+              law,
+              instance,
+              obligation,
+              goal,
+              checks,
+            })
+          }
+        }
 
-  const proveGrouped = async (
-    header: string,
-    targetIds: string[],
-    transform: (s: string) => string,
-    alone: boolean,
-  ) => {
-    const groups = new Map<string, string[]>()
-
-    for (const id of targetIds) {
-      const defs = uniqueChecks.get(id)!.defs ?? ''
-      let list = groups.get(defs)
-      if (!list) groups.set(defs, (list = []))
-      list.push(id)
-    }
-
-    await Promise.all(
-      [...groups].map(async ([defs, groupIds]) => {
-        const statements = groupIds.map((id) => transform(uniqueChecks.get(id)!.statement))
-        const res = rustBackend
-          ? await rustProve(lean, header, statements, alone, defs || undefined)
-          : await prove(lean, header, statements, undefined, alone, defs || undefined)
-        groupIds.forEach((id, i) => outcomes.set(id, res[i]!))
-      }),
-    )
-  }
-
-  const generated = fresh.filter((id) => proofKind(uniqueChecks.get(id)!.statement) !== 'authored')
-  const scripted = fresh.filter((id) => proofKind(uniqueChecks.get(id)!.statement) === 'authored')
-  await Promise.all([
-    proveGrouped(FAST_HEADER, generated, (s) => s, false),
-    proveGrouped(FAST_HEADER, scripted, (s) => s, true),
-  ])
-  const authored = scripted.filter((id) => !outcomes.get(id)!.ok)
-
-  if (authored.length) {
-    try {
-      await proveGrouped(FULL_HEADER, authored, (s) => s, true)
-    } catch {
-      for (const id of authored) {
-        const outcome = outcomes.get(id)!
-        outcome.message +=
-          '\n(This Lean installation holds only the part of the library Pudding itself uses. A proof that needs more of it needs a full Lean: run `pudding install-lean --full`, or set PUDDING_LEAN.)'
-      }
-    }
-  }
-
-  report.timings.prove = Math.round(performance.now() - proving)
-  const retrying = performance.now()
-  const counterexamples = new Map<Obligation, ReturnType<typeof findInput>['found']>()
-  const unexplained = new Set<string>()
-
-  for (const { instance, obligation, checks } of pending) {
-    const rejected = checks.filter((c) => !outcomes.get(checkKey(c.statement, c.defs))!.ok)
-    if (!rejected.length) continue
-
-    if (
-      rejected.some((c) =>
-        outcomes.get(checkKey(c.statement, c.defs))!.message.startsWith('termination:'),
-      )
-    )
-      continue
-
-    const binders = obligation.extraBinders
-      ? [...obligation.extraBinders, ...instance.binders]
-      : instance.binders
-    const defsMap = instance.defs?.length
-      ? new Map(instance.defs.map((d) => [d.name, d]))
-      : undefined
-    const { found } = rustBackend
-      ? await rustFindInput(binders, ir.and(obligation.guard, ir.not(obligation.claim)), defsMap)
-      : findInput(binders, ir.and(obligation.guard, ir.not(obligation.claim)), defsMap)
-    counterexamples.set(obligation, found)
-    if (!found) for (const check of rejected) unexplained.add(checkKey(check.statement, check.defs))
-  }
-
-  const retry = generated.filter(
-    (id) =>
-      !outcomes.get(id)!.ok &&
-      proofKind(uniqueChecks.get(id)!.statement) === 'automatic' &&
-      unexplained.has(id),
-  )
-
-  if (retry.length) {
-    const firstMessages = new Map(retry.map((id) => [id, outcomes.get(id)!]))
-    await proveGrouped(FALLBACK_HEADER, retry, withFallback, false)
-    for (const id of retry) if (!outcomes.get(id)!.ok) outcomes.set(id, firstMessages.get(id)!)
-  }
-
-  const obligationById = new Map<string, Obligation>()
-
-  for (const { obligation, checks } of pending) {
-    for (const check of checks) {
-      const id = checkKey(check.statement, check.defs)
-      if (!obligationById.has(id)) obligationById.set(id, obligation)
-    }
-  }
-
-  const nonLinear: { id: string; attempt: string; defs?: string }[] = []
-
-  for (const id of retry) {
-    if (outcomes.get(id)!.ok) continue
-    const obligation = obligationById.get(id)
-    const entry = uniqueChecks.get(id)!
-    const attempt = obligation
-      ? withNonLinear(entry.statement, obligation.guard, obligation.claim)
-      : undefined
-    if (attempt) nonLinear.push({ id, attempt, ...(entry.defs ? { defs: entry.defs } : {}) })
-  }
-
-  if (nonLinear.length) {
-    const groups = new Map<string, typeof nonLinear>()
-
-    for (const item of nonLinear) {
-      const d = item.defs ?? ''
-      let list = groups.get(d)
-      if (!list) groups.set(d, (list = []))
-      list.push(item)
-    }
-
-    await Promise.all(
-      [...groups].map(async ([defs, group]) => {
-        const attempts = group.map((entry) => entry.attempt)
-        const third = rustBackend
-          ? await rustProve(lean, FALLBACK_HEADER, attempts, false, defs || undefined)
-          : await prove(lean, FALLBACK_HEADER, attempts, undefined, false, defs || undefined)
-        group.forEach(({ id }, i) => {
-          if (third[i]!.ok) outcomes.set(id, third[i]!)
+        pending.push(...batch)
+        lawMeta.set(entry, {
+          ...(law.proof !== undefined ? { proof: law.proof } : {}),
+          usedAuthoredProof:
+            law.proof !== undefined &&
+            batch.some((p) => p.checks.some((c) => proofKind(c.statement) === 'authored')),
+          allFinite:
+            batch.length > 0 &&
+            batch.every((p) => p.checks.every((c) => proofKind(c.statement) === 'finite')),
         })
-      }),
-    )
-  }
-
-  report.timings.retry = Math.round(performance.now() - retrying)
-  report.retried = retry.length
-  const used = new Set<string>()
-  for (const id of ids) if (outcomes.get(id)!.ok) used.add(keyOf(id))
-
-  for (const { law, instance, obligation, checks } of pending) {
-    const entry = lawReports.get(law)!
-    entry.obligations += checks.length
-    entry.cases += checks.reduce((n, c) => n + c.cases, 0)
-    const rejected = checks
-      .map((c) => outcomes.get(checkKey(c.statement, c.defs))!)
-      .find((o) => !o.ok)
-    if (!rejected) continue
-    const at = {
-      file: obligation.file,
-      line: obligation.line,
-      column: obligation.column,
-      text: obligation.text,
-    }
-
-    if (rejected.message.startsWith('termination:')) {
-      law.problem ??= {
-        kind: 'unsupported',
-        message: 'Lean could not prove that this recursive function terminates',
-        ...at,
+      } catch (error) {
+        if (!(error instanceof TooLarge)) throw error
+        law.problem = {
+          kind: 'unsupported',
+          message: error.message,
+          file: law.file,
+          line: law.line,
+          column: law.column,
+        }
+        for (const instance of law.instances) instance.obligations = []
       }
-      continue
     }
 
-    const found = counterexamples.get(obligation)
+    const executing = performance.now()
+    const candidates = laws.filter((law) => law.index >= 0)
+    const job: Job | undefined = executable && {
+      map: executable,
+      budget: FALLBACK_RUNTIME_BUDGET,
+      files: lawFiles.map((file) => ({
+        file,
+        registered: candidates.filter((law) => law.file === file).length,
+        laws: candidates
+          .filter(
+            (law) => law.file === file && law.mode === 'run' && law.problem?.kind !== 'invalid',
+          )
+          .map((law) => ({
+            index: law.index,
+            unproved: law.problem !== undefined,
+            budget: law.problem ? FALLBACK_RUNTIME_BUDGET : PROVED_RUNTIME_BUDGET,
+            mentioned: law.mentioned,
+            instances: law.instances.map((instance) => ({
+              binders: instance.binders,
+              arg: instance.arg,
+              ...(instance.defs ? { defs: instance.defs } : {}),
+              obligations: instance.obligations
+                .filter((o) => !o.extraBinders)
+                .map((o) => ({
+                  guard: o.guard,
+                  claim: o.claim,
+                  inexact:
+                    o.kind === 'requires' ||
+                    o.kind === 'overflow' ||
+                    o.kind === 'nan' ||
+                    o.kind === 'round' ||
+                    o.kind === 'inherited',
+                })),
+            })),
+          })),
+      })),
+    }
+    const execution =
+      job &&
+      executeLaws(job).then((result) => {
+        report.timings.crossCheck = Math.round(performance.now() - executing)
+        return result
+      })
 
-    if (found) {
-      const assignment = new Map(found)
+    const known = config.cache === false ? { keys: new Set<string>(), lines: 0 } : loadProofs()
+    const proved = known.keys
+    const build = buildDigest()
 
-      for (const [name, value] of instance.fixed)
-        if (!assignment.has(name) && value.t === 'lit') assignment.set(name, value.value)
+    const checkKey = (statement: string, defs?: string) =>
+      defs ? `${defs}\0${statement}` : statement
+
+    const keyOf = (id: string) => hash(build + '\0' + version + '\0' + id)
+    const uniqueChecks = new Map<string, { statement: string; defs?: string }>()
+
+    for (const p of pending) {
+      for (const c of p.checks) {
+        const id = checkKey(c.statement, c.defs)
+
+        if (!uniqueChecks.has(id))
+          uniqueChecks.set(id, { statement: c.statement, ...(c.defs ? { defs: c.defs } : {}) })
+      }
+    }
+
+    const ids = [...uniqueChecks.keys()]
+    const outcomes = new Map<string, { ok: boolean; message: string }>()
+    const fresh: string[] = []
+
+    for (const id of ids) {
+      if (proved.has(keyOf(id))) outcomes.set(id, { ok: true, message: '' })
+      else fresh.push(id)
+    }
+
+    report.obligations = ids.length
+    report.cachedObligations = ids.length - fresh.length
+
+    if (config.emit) {
+      const comments = new Map<string, string>()
+
+      for (const { law, instance, obligation, checks } of pending) {
+        const mapping = instance.binders
+          .filter((b) => b.label !== b.name)
+          .map((b) => `${b.name} = ${b.label}`)
+          .join(', ')
+        const note = `${displayPath(cwd, obligation.file)}:${obligation.line} "${law.name.replace(/\r?\n/g, '\\n')}"${mapping ? ` (${mapping})` : ''}`
+
+        for (const check of checks) {
+          const id = checkKey(check.statement, check.defs)
+          if (!comments.has(id)) comments.set(id, note)
+        }
+      }
+
+      mkdirSync(dirname(resolve(cwd, config.emit)), { recursive: true })
+      writeFileSync(
+        resolve(cwd, config.emit),
+        render(
+          FAST_HEADER,
+          ids.map((id) => uniqueChecks.get(id)!.statement),
+          comments,
+          ids.map((id) => uniqueChecks.get(id)!.defs),
+        ),
+      )
+    }
+
+    const proving = performance.now()
+
+    const proveGrouped = async (
+      header: string,
+      targetIds: string[],
+      transform: (s: string) => string,
+      alone: boolean,
+    ) => {
+      const groups = new Map<string, string[]>()
+
+      for (const id of targetIds) {
+        const defs = uniqueChecks.get(id)!.defs ?? ''
+        let list = groups.get(defs)
+        if (!list) groups.set(defs, (list = []))
+        list.push(id)
+      }
+
+      await Promise.all(
+        [...groups].map(async ([defs, groupIds]) => {
+          const statements = groupIds.map((id) => transform(uniqueChecks.get(id)!.statement))
+          const res = rustBackend
+            ? await rustProve(lean, header, statements, alone, defs || undefined)
+            : await prove(lean, header, statements, undefined, alone, defs || undefined)
+          groupIds.forEach((id, i) => outcomes.set(id, res[i]!))
+        }),
+      )
+    }
+
+    const generated = fresh.filter(
+      (id) => proofKind(uniqueChecks.get(id)!.statement) !== 'authored',
+    )
+    const scripted = fresh.filter((id) => proofKind(uniqueChecks.get(id)!.statement) === 'authored')
+    await Promise.all([
+      proveGrouped(FAST_HEADER, generated, (s) => s, false),
+      proveGrouped(FAST_HEADER, scripted, (s) => s, true),
+    ])
+    const authored = scripted.filter((id) => !outcomes.get(id)!.ok)
+
+    if (authored.length) {
+      try {
+        await proveGrouped(FULL_HEADER, authored, (s) => s, true)
+      } catch {
+        for (const id of authored) {
+          const outcome = outcomes.get(id)!
+          outcome.message +=
+            '\n(This Lean installation holds only the part of the library Pudding itself uses. A proof that needs more of it needs a full Lean: run `pudding install-lean --full`, or set PUDDING_LEAN.)'
+        }
+      }
+    }
+
+    report.timings.prove = Math.round(performance.now() - proving)
+    const retrying = performance.now()
+    const counterexamples = new Map<Obligation, ReturnType<typeof findInput>['found']>()
+    const unexplained = new Set<string>()
+
+    for (const { instance, obligation, checks } of pending) {
+      const rejected = checks.filter((c) => !outcomes.get(checkKey(c.statement, c.defs))!.ok)
+      if (!rejected.length) continue
+
+      if (
+        rejected.some((c) =>
+          outcomes.get(checkKey(c.statement, c.defs))!.message.startsWith('termination:'),
+        )
+      )
+        continue
 
       const binders = obligation.extraBinders
         ? [...obligation.extraBinders, ...instance.binders]
         : instance.binders
-      const inputs = showInputs(binders, assignment)
       const defsMap = instance.defs?.length
         ? new Map(instance.defs.map((d) => [d.name, d]))
         : undefined
+      const { found } = rustBackend
+        ? await rustFindInput(binders, ir.and(obligation.guard, ir.not(obligation.claim)), defsMap)
+        : findInput(binders, ir.and(obligation.guard, ir.not(obligation.claim)), defsMap)
+      counterexamples.set(obligation, found)
 
-      if (obligation.kind === 'expect') {
-        const sides = obligation.sides
-        const flip: Record<string, string> = { '>': '<=', '>=': '<', '<': '>=', '<=': '>' }
-        const prefix = sides?.relation
-          ? `${sides.negated ? flip[sides.relation]! : sides.relation} `
-          : sides?.negated
-            ? 'anything but '
-            : ''
-        entry.findings.push({
-          kind: 'counterexample',
-          message: 'the expectation does not hold',
-          ...at,
-          inputs,
-          ...(sides
-            ? {
-                detail: `actual:   ${showValue(sides.actual, found, sides.num, defsMap)}\nexpected: ${prefix}${showValue(sides.expected, found, sides.num, defsMap)}`,
-              }
-            : {}),
-        })
-      } else {
-        entry.findings.push(
-          obligation.kind === 'overflow' ||
-            obligation.kind === 'nan' ||
-            obligation.kind === 'round' ||
-            obligation.kind === 'inherited'
-            ? {
-                kind: 'inexact',
-                ...at,
-                inputs,
-                message:
-                  obligation.kind === 'nan'
-                    ? 'this divides a number by zero, which does not give a whole number'
-                    : obligation.kind === 'inherited'
-                      ? 'this reads a property that every object inherits, which is not modeled'
-                      : obligation.kind === 'round'
-                        ? 'this number is too large for Math.round to round its quotient exactly (2^52 or beyond)'
-                        : 'this result is too large for a number to hold exactly (beyond 2^53 - 1)',
-              }
-            : {
-                kind: 'throws',
-                ...at,
-                inputs,
-                message:
-                  obligation.kind === 'nothrow'
-                    ? 'this divides by zero'
-                    : obligation.kind === 'falloff'
-                      ? 'this function reaches its end without returning a value'
-                      : obligation.kind === 'missing'
-                        ? 'this reads a property the object does not have'
-                        : obligation.kind === 'null'
-                          ? 'this reads a property of null, or calls it'
-                          : obligation.kind === 'undefined'
-                            ? 'this reads a property of undefined, or calls it'
-                            : obligation.kind === 'tdz'
-                              ? `\`${obligation.text}\` is read before its declaration has run, which throws`
-                              : 'this throw is reached',
-              },
-        )
-      }
-    } else if (rejected.message.includes('(kernel) deep recursion detected')) {
-      law.problem ??= {
-        kind: 'unsupported',
-        message: 'the values here are too large to check: Lean ran out of depth on them',
-        ...at,
-      }
-    } else {
-      const message =
-        obligation.kind === 'expect'
-          ? 'Lean could not prove this, and no counterexample was found'
-          : obligation.kind === 'nothrow' || obligation.kind === 'nan'
-            ? 'Lean could not prove that the divisor is never zero'
-            : obligation.kind === 'overflow'
-              ? 'Lean could not prove that this result stays small enough for a number to hold exactly'
-              : obligation.kind === 'round'
-                ? 'Lean could not prove that this number stays small enough for Math.round to round its quotient exactly'
-                : obligation.kind === 'null'
-                  ? 'Lean could not prove that this value is never null'
-                  : obligation.kind === 'undefined'
-                    ? 'Lean could not prove that this value is never undefined'
-                    : obligation.kind === 'tdz'
-                      ? `Lean could not prove that \`${obligation.text}\` is initialized before it is read`
-                      : obligation.kind === 'falloff'
-                        ? 'Lean could not prove that this function always returns a value'
-                        : obligation.kind === 'missing'
-                          ? 'Lean could not prove that this key is always a property of the object'
-                          : obligation.kind === 'inherited'
-                            ? 'Lean could not prove that this key never names a property every object inherits'
-                            : 'Lean could not prove that this throw is never reached'
-      const mapping = instance.binders
-        .filter((b) => b.label !== b.name)
-        .map((b) => `${b.name} = ${b.label}`)
-        .join(', ')
-      const stopped = describeNonLinearOps(obligation.guard, obligation.claim, instance.binders)
-      const leanDetail = rejected.message.split('\n').slice(0, 8).join('\n')
-      const hints = [
-        mapping ? `where ${mapping}` : '',
-        stopped
-          ? `stopped by: ${stopped} (bound an input with Integer<Min, Max> or pass { proof })`
-          : '',
-      ]
-        .filter(Boolean)
-        .join('\n')
-      entry.findings.push({
-        kind: 'unproved',
-        message,
-        ...at,
-        detail: hints ? `${hints}\n${leanDetail}` : leanDetail,
-      })
+      if (!found)
+        for (const check of rejected) unexplained.add(checkKey(check.statement, check.defs))
     }
-  }
 
-  const vacuityChecks: {
-    entry: LawReport
-    site: { file: string; line: number; column: number; text: string }
-    law: Law
-    checks: Check[]
-  }[] = []
+    const retry = generated.filter(
+      (id) =>
+        !outcomes.get(id)!.ok &&
+        proofKind(uniqueChecks.get(id)!.statement) === 'automatic' &&
+        unexplained.has(id),
+    )
 
-  for (const law of laws) {
-    if (law.problem || law.mode !== 'run') continue
-    const entry = lawReports.get(law)!
+    if (retry.length) {
+      const firstMessages = new Map(retry.map((id) => [id, outcomes.get(id)!]))
+      await proveGrouped(FALLBACK_HEADER, retry, withFallback, false)
+      for (const id of retry) if (!outcomes.get(id)!.ok) outcomes.set(id, firstMessages.get(id)!)
+    }
 
-    for (const [key, site] of law.expectSites) {
-      const reaching = law.instances.flatMap((instance) =>
-        instance.obligations
-          .filter((o) => o.kind === 'expect' && `${o.file}:${o.line}:${o.column}` === key)
-          .map((obligation) => ({ instance, obligation })),
-      )
+    const obligationById = new Map<string, Obligation>()
 
-      const vacuous = () =>
-        entry.findings.push({
-          kind: 'vacuous',
-          message: 'this expectation is never reached, so it proves nothing',
-          ...site,
-        })
-
-      if (!reaching.length) {
-        vacuous()
-        continue
-      }
-
-      const searches = await Promise.all(
-        reaching.map(async ({ instance, obligation }) => {
-          const defsMap = instance.defs?.length
-            ? new Map(instance.defs.map((d) => [d.name, d]))
-            : undefined
-          return rustBackend
-            ? await rustFindInput(instance.binders, obligation.guard, defsMap)
-            : findInput(instance.binders, obligation.guard, defsMap)
-        }),
-      )
-      if (searches.some((s) => s.found)) continue
-
-      if (searches.every((s) => s.exhaustive)) vacuous()
-      else {
-        try {
-          const checks = (
-            await Promise.all(
-              reaching.map(async ({ instance, obligation }) =>
-                rustBackend
-                  ? await rustChecksFor(
-                      instance.binders,
-                      obligation.guard,
-                      ir.FALSE,
-                      undefined,
-                      instance.defs,
-                    )
-                  : checksFor(
-                      instance.binders,
-                      obligation.guard,
-                      ir.FALSE,
-                      undefined,
-                      instance.defs,
-                    ),
-              ),
-            )
-          ).flat()
-          vacuityChecks.push({ entry, site, law, checks })
-        } catch (error) {
-          if (!(error instanceof TooLarge)) throw error
-          entry.notes.push(
-            `line ${site.line}: no input satisfying the condition was found by sampling`,
-          )
+    if (retry.length)
+      for (const { goal, checks } of pending) {
+        for (const check of checks) {
+          const id = checkKey(check.statement, check.defs)
+          if (!obligationById.has(id)) obligationById.set(id, goal)
         }
       }
-    }
-  }
 
-  if (vacuityChecks.length) {
-    const uniqueVacuity = new Map<string, { statement: string; defs?: string }>()
+    const nonLinear: { id: string; attempt: string; defs?: string }[] = []
 
-    for (const v of vacuityChecks) {
-      for (const c of v.checks) {
-        const id = checkKey(c.statement, c.defs)
-
-        if (!uniqueVacuity.has(id))
-          uniqueVacuity.set(id, { statement: c.statement, ...(c.defs ? { defs: c.defs } : {}) })
-      }
+    for (const id of retry) {
+      if (outcomes.get(id)!.ok) continue
+      const obligation = obligationById.get(id)
+      const entry = uniqueChecks.get(id)!
+      const attempt = obligation
+        ? withNonLinear(entry.statement, obligation.guard, obligation.claim)
+        : undefined
+      if (attempt) nonLinear.push({ id, attempt, ...(entry.defs ? { defs: entry.defs } : {}) })
     }
 
-    const neverTrue = new Set<string>()
-    const freshVacuity: { id: string; statement: string; defs?: string }[] = []
+    if (nonLinear.length) {
+      const groups = new Map<string, typeof nonLinear>()
 
-    for (const [id, item] of uniqueVacuity) {
-      if (proved.has(keyOf(id))) neverTrue.add(id)
-      else freshVacuity.push({ id, ...item })
-    }
-
-    if (freshVacuity.length) {
-      const vacuityStart = performance.now()
-      const groups = new Map<string, typeof freshVacuity>()
-
-      for (const item of freshVacuity) {
+      for (const item of nonLinear) {
         const d = item.defs ?? ''
         let list = groups.get(d)
         if (!list) groups.set(d, (list = []))
@@ -1753,184 +1335,490 @@ export async function run(options: RunOptions = {}): Promise<Report> {
 
       await Promise.all(
         [...groups].map(async ([defs, group]) => {
-          const stmts = group.map((item) => item.statement)
-          const results = rustBackend
-            ? await rustProve(lean, FAST_HEADER, stmts, false, defs || undefined)
-            : await prove(lean, FAST_HEADER, stmts, undefined, false, defs || undefined)
+          const attempts = group.map((entry) => entry.attempt)
+          const third = rustBackend
+            ? await rustProve(lean, FALLBACK_HEADER, attempts, false, defs || undefined)
+            : await prove(lean, FALLBACK_HEADER, attempts, undefined, false, defs || undefined)
           group.forEach(({ id }, i) => {
-            if (results[i]!.ok) {
-              neverTrue.add(id)
-              used.add(keyOf(id))
-            }
+            if (third[i]!.ok) outcomes.set(id, third[i]!)
           })
         }),
       )
-      report.timings.prove += Math.round(performance.now() - vacuityStart)
     }
 
-    for (const { entry, site, checks } of vacuityChecks) {
-      if (checks.every((c) => neverTrue.has(checkKey(c.statement, c.defs)))) {
-        entry.findings.push({
-          kind: 'vacuous',
-          message: 'the condition guarding this expectation is never true, so it proves nothing',
-          ...site,
-        })
-      } else
-        entry.notes.push(
-          `line ${site.line}: no input satisfying the condition was found by sampling`,
-        )
-    }
-  }
+    report.timings.retry = Math.round(performance.now() - retrying)
+    report.retried = retry.length
+    const used = new Set<string>()
+    for (const id of ids) if (outcomes.get(id)!.ok) used.add(keyOf(id))
 
-  const executedOnly = new Map<Law, boolean>()
-
-  if (job && execution) {
-    const { outcomes, timedOut, workerError } = await execution
-
-    for (const { file } of job.files) {
-      const outcome = outcomes.get(file)
-
-      for (const note of outcome?.rerouted ?? []) {
-        report.warnings.push(
-          `the laws ran against the files TypeScript read, which are not the ones Node would load: ${note.replaceAll(cwd + '/', '').replaceAll(cwd + '\\', '')}`,
-        )
+    for (const { law, instance, obligation, goal, checks } of pending) {
+      const entry = lawReports.get(law)!
+      entry.obligations += checks.length
+      entry.cases += checks.reduce((n, c) => n + c.cases, 0)
+      const failed = checks.find((c) => !outcomes.get(checkKey(c.statement, c.defs))!.ok)
+      if (!failed) continue
+      const rejected = outcomes.get(checkKey(failed.statement, failed.defs))!
+      const at = {
+        file: obligation.file,
+        line: obligation.line,
+        column: obligation.column,
+        text: obligation.text,
+        obligation: obligation.kind,
+        goal: failedGoal(failed.statement),
       }
 
-      const reason =
-        outcome?.error ??
-        (outcome
-          ? undefined
-          : timedOut
-            ? `executing the laws took longer than ${RUNTIME_TIMEOUT_MS / 1000} s`
-            : (workerError ?? 'the worker that executes laws stopped unexpectedly'))
-
-      if (outcome?.throws) {
-        for (const law of candidates.filter(
-          (candidate) => candidate.file === file && candidate.mode === 'run',
-        )) {
-          lawReports.get(law)!.findings.push({
-            kind: 'throws',
-            message: `the law file throws when it is loaded (${reason})`,
-            file: law.file,
-            line: law.line,
-            column: law.column,
-          })
+      if (rejected.message.startsWith('termination:')) {
+        law.problem ??= {
+          kind: 'unsupported',
+          message: 'Lean could not prove that this recursive function terminates',
+          ...at,
         }
-      } else if (outcome?.miscounted) {
-        report.errors.push(
-          `${displayPath(cwd, file)} registers ${outcome.miscounted.ran} ${outcome.miscounted.ran === 1 ? 'law' : 'laws'} when it runs, but Pudding read ${outcome.miscounted.read} from it; write each law as a plain law() or describe() call`,
-        )
-      } else if (reason)
-        report.warnings.push(
-          `${displayPath(cwd, file)} was not compared with the running code: ${reason}`,
-        )
+        continue
+      }
 
-      for (const result of outcome?.laws ?? []) {
-        const law = candidates.find(
-          (candidate) => candidate.file === file && candidate.index === result.index,
-        )!
-        const entry = lawReports.get(law)!
+      const found = counterexamples.get(obligation)
 
-        if (result.failure) {
-          const { kind, inputs, actual, expected } = result.failure
-          entry.findings.push({
-            kind,
-            inputs,
-            file: law.file,
-            line: law.line,
-            column: law.column,
-            message:
-              kind === 'counterexample'
-                ? 'the law fails when executed'
-                : `the running code ${actual ? 'satisfies' : 'violates'} the law for this input, but the model Pudding proved things about ${expected ? 'satisfies' : 'violates'} it; the proof cannot be trusted`,
-          })
-        }
+      if (found) {
+        const assignment = new Map(found)
 
-        if (law.problem && result.executed)
-          executedOnly.set(law, result.exhaustive && !law.narrowed)
+        for (const [name, value] of instance.fixed)
+          if (!assignment.has(name) && value.t === 'lit') assignment.set(name, value.value)
 
-        if (law.problem && !result.failure && result.modelFails) {
+        const binders = obligation.extraBinders
+          ? [...obligation.extraBinders, ...instance.binders]
+          : instance.binders
+        const inputs = showInputs(binders, assignment)
+        const defsMap = instance.defs?.length
+          ? new Map(instance.defs.map((d) => [d.name, d]))
+          : undefined
+
+        if (obligation.kind === 'expect' || obligation.kind === 'requires') {
+          const sides = obligation.sides
+          const flip: Record<string, string> = { '>': '<=', '>=': '<', '<': '>=', '<=': '>' }
+          const prefix = sides?.relation
+            ? `${sides.negated ? flip[sides.relation]! : sides.relation} `
+            : sides?.negated
+              ? 'anything but '
+              : ''
           entry.findings.push({
             kind: 'counterexample',
-            inputs: result.modelFails,
-            file: law.file,
-            line: law.line,
-            column: law.column,
-            message: 'the law fails when executed',
-          })
-        }
-
-        if (!law.problem && !entry.findings.length && result.modelFails) {
-          entry.findings.push({
-            kind: 'mismatch',
-            inputs: result.modelFails,
-            file: law.file,
-            line: law.line,
-            column: law.column,
             message:
-              'Lean accepted the proof, but evaluating the same model on this input says the law fails; the proof cannot be trusted',
+              obligation.precondition !== undefined
+                ? `call does not satisfy the precondition of "${obligation.precondition}"`
+                : 'the expectation does not hold',
+            ...at,
+            inputs,
+            ...(sides
+              ? {
+                  detail: `actual:   ${showValue(sides.actual, found, sides.num, defsMap)}\nexpected: ${prefix}${showValue(sides.expected, found, sides.num, defsMap)}`,
+                }
+              : {}),
           })
+        } else {
+          entry.findings.push(
+            obligation.kind === 'overflow' ||
+              obligation.kind === 'nan' ||
+              obligation.kind === 'round' ||
+              obligation.kind === 'inherited'
+              ? {
+                  kind: 'inexact',
+                  ...at,
+                  inputs,
+                  message:
+                    obligation.kind === 'nan'
+                      ? 'this divides a number by zero, which does not give a whole number'
+                      : obligation.kind === 'inherited'
+                        ? 'this reads a property that every object inherits, which is not modeled'
+                        : obligation.kind === 'round'
+                          ? 'this number is too large for Math.round to round its quotient exactly (2^52 or beyond)'
+                          : 'this result is too large for a number to hold exactly (beyond 2^53 - 1)',
+                }
+              : {
+                  kind: 'throws',
+                  ...at,
+                  inputs,
+                  message:
+                    obligation.kind === 'nothrow'
+                      ? 'this divides by zero'
+                      : obligation.kind === 'falloff'
+                        ? 'this function reaches its end without returning a value'
+                        : obligation.kind === 'missing'
+                          ? 'this reads a property the object does not have'
+                          : obligation.kind === 'null'
+                            ? 'this reads a property of null, or calls it'
+                            : obligation.kind === 'undefined'
+                              ? 'this reads a property of undefined, or calls it'
+                              : obligation.kind === 'tdz'
+                                ? `\`${obligation.text}\` is read before its declaration has run, which throws`
+                                : 'this throw is reached',
+                },
+          )
+        }
+      } else if (rejected.message.includes('(kernel) deep recursion detected')) {
+        law.problem ??= {
+          kind: 'unsupported',
+          message: 'the values here are too large to check: Lean ran out of depth on them',
+          ...at,
+        }
+      } else {
+        const message =
+          obligation.kind === 'expect' || obligation.kind === 'requires'
+            ? obligation.kind === 'requires'
+              ? `Lean could not establish the precondition of "${obligation.precondition}"`
+              : instance.composed
+                ? 'Lean could not prove this using the declared contracts. Check whether their guarantees are sufficient.'
+                : 'Lean could not prove this, and no counterexample was found'
+            : obligation.kind === 'nothrow' || obligation.kind === 'nan'
+              ? 'Lean could not prove that the divisor is never zero'
+              : obligation.kind === 'overflow'
+                ? 'Lean could not prove that this result stays small enough for a number to hold exactly'
+                : obligation.kind === 'round'
+                  ? 'Lean could not prove that this number stays small enough for Math.round to round its quotient exactly'
+                  : obligation.kind === 'null'
+                    ? 'Lean could not prove that this value is never null'
+                    : obligation.kind === 'undefined'
+                      ? 'Lean could not prove that this value is never undefined'
+                      : obligation.kind === 'tdz'
+                        ? `Lean could not prove that \`${obligation.text}\` is initialized before it is read`
+                        : obligation.kind === 'falloff'
+                          ? 'Lean could not prove that this function always returns a value'
+                          : obligation.kind === 'missing'
+                            ? 'Lean could not prove that this key is always a property of the object'
+                            : obligation.kind === 'inherited'
+                              ? 'Lean could not prove that this key never names a property every object inherits'
+                              : 'Lean could not prove that this throw is never reached'
+        const mapping = instance.binders
+          .filter((b) => b.label !== b.name)
+          .map((b) => `${b.name} = ${b.label}`)
+          .join(', ')
+        const stopped = describeNonLinearOps(
+          goal.guard,
+          goal.claim,
+          instance.composed?.binders ?? instance.binders,
+        )
+        const leanDetail = rejected.message.split('\n').slice(0, 8).join('\n')
+        const hints = [
+          mapping ? `where ${mapping}` : '',
+          stopped
+            ? `stopped by: ${stopped} (bound an input with Integer<Min, Max> or pass { proof })`
+            : '',
+        ]
+          .filter(Boolean)
+          .join('\n')
+        entry.findings.push({
+          kind: 'unproved',
+          message,
+          ...at,
+          detail: hints ? `${hints}\n${leanDetail}` : leanDetail,
+        })
+      }
+    }
+
+    const vacuityChecks: {
+      entry: LawReport
+      site: { file: string; line: number; column: number; text: string }
+      law: Law
+      checks: Check[]
+    }[] = []
+
+    for (const law of laws) {
+      if (law.problem || law.mode !== 'run') continue
+      const entry = lawReports.get(law)!
+
+      for (const [key, site] of law.expectSites) {
+        const reaching = law.instances.flatMap((instance) =>
+          instance.obligations
+            .filter((o) => o.kind === 'expect' && `${o.file}:${o.line}:${o.column}` === key)
+            .map((obligation) => ({ instance, obligation })),
+        )
+
+        const vacuous = () =>
+          entry.findings.push({
+            kind: 'vacuous',
+            message: 'this expectation is never reached, so it proves nothing',
+            ...site,
+          })
+
+        if (!reaching.length) {
+          vacuous()
+          continue
+        }
+
+        const searches = await Promise.all(
+          reaching.map(async ({ instance, obligation }) => {
+            const defsMap = instance.defs?.length
+              ? new Map(instance.defs.map((d) => [d.name, d]))
+              : undefined
+            return rustBackend
+              ? await rustFindInput(instance.binders, obligation.guard, defsMap)
+              : findInput(instance.binders, obligation.guard, defsMap)
+          }),
+        )
+        if (searches.some((s) => s.found)) continue
+
+        if (searches.every((s) => s.exhaustive)) vacuous()
+        else {
+          try {
+            const checks = (
+              await Promise.all(
+                reaching.map(async ({ instance, obligation }) =>
+                  rustBackend
+                    ? await rustChecksFor(
+                        instance.binders,
+                        obligation.guard,
+                        ir.FALSE,
+                        undefined,
+                        instance.defs,
+                      )
+                    : checksFor(
+                        instance.binders,
+                        obligation.guard,
+                        ir.FALSE,
+                        undefined,
+                        instance.defs,
+                      ),
+                ),
+              )
+            ).flat()
+            vacuityChecks.push({ entry, site, law, checks })
+          } catch (error) {
+            if (!(error instanceof TooLarge)) throw error
+            entry.notes.push(
+              `line ${site.line}: no input satisfying the condition was found by sampling`,
+            )
+          }
         }
       }
     }
-  }
 
-  for (const law of laws) {
-    const entry = lawReports.get(law)!
-    if (law.mode !== 'run') entry.status = law.mode === 'todo' ? 'todo' : 'skipped'
+    if (vacuityChecks.length) {
+      const uniqueVacuity = new Map<string, { statement: string; defs?: string }>()
 
-    if (law.problem) {
-      const { kind, message, file, line, column } = law.problem
+      for (const v of vacuityChecks) {
+        for (const c of v.checks) {
+          const id = checkKey(c.statement, c.defs)
 
-      if (kind === 'invalid') entry.findings.push({ kind, message, file, line, column })
-      else if (!executedOnly.has(law)) {
-        entry.findings.push({
-          kind,
-          message: `${message}; the law could not be executed instead, so nothing was checked`,
-          file,
-          line,
-          column,
-        })
-      } else {
-        entry.status = executedOnly.get(law) ? 'checked' : 'sampled'
-        entry.notes.unshift(`not proved: ${message} (${displayPath(cwd, file)}:${line}:${column})`)
+          if (!uniqueVacuity.has(id))
+            uniqueVacuity.set(id, { statement: c.statement, ...(c.defs ? { defs: c.defs } : {}) })
+        }
+      }
+
+      const neverTrue = new Set<string>()
+      const freshVacuity: { id: string; statement: string; defs?: string }[] = []
+
+      for (const [id, item] of uniqueVacuity) {
+        if (proved.has(keyOf(id))) neverTrue.add(id)
+        else freshVacuity.push({ id, ...item })
+      }
+
+      if (freshVacuity.length) {
+        const vacuityStart = performance.now()
+        const groups = new Map<string, typeof freshVacuity>()
+
+        for (const item of freshVacuity) {
+          const d = item.defs ?? ''
+          let list = groups.get(d)
+          if (!list) groups.set(d, (list = []))
+          list.push(item)
+        }
+
+        await Promise.all(
+          [...groups].map(async ([defs, group]) => {
+            const stmts = group.map((item) => item.statement)
+            const results = rustBackend
+              ? await rustProve(lean, FAST_HEADER, stmts, false, defs || undefined)
+              : await prove(lean, FAST_HEADER, stmts, undefined, false, defs || undefined)
+            group.forEach(({ id }, i) => {
+              if (results[i]!.ok) {
+                neverTrue.add(id)
+                used.add(keyOf(id))
+              }
+            })
+          }),
+        )
+        report.timings.prove += Math.round(performance.now() - vacuityStart)
+      }
+
+      for (const { entry, site, checks } of vacuityChecks) {
+        if (checks.every((c) => neverTrue.has(checkKey(c.statement, c.defs)))) {
+          entry.findings.push({
+            kind: 'vacuous',
+            message: 'the condition guarding this expectation is never true, so it proves nothing',
+            ...site,
+          })
+        } else
+          entry.notes.push(
+            `line ${site.line}: no input satisfying the condition was found by sampling`,
+          )
       }
     }
 
-    if (entry.findings.length) entry.status = 'failed'
+    const executedOnly = new Map<Law, boolean>()
 
-    if (config.strict && (entry.status === 'checked' || entry.status === 'sampled')) {
-      entry.status = 'failed'
-      entry.findings.push({
-        kind: 'unsupported',
-        message: 'strict mode requires a proof, and this law was only executed',
-        file: law.file,
-        line: law.line,
-        column: law.column,
-      })
+    if (job && execution) {
+      const { outcomes, timedOut, workerError } = await execution
+
+      for (const { file } of job.files) {
+        const outcome = outcomes.get(file)
+
+        for (const note of outcome?.rerouted ?? []) {
+          report.warnings.push(
+            `the laws ran against the files TypeScript read, which are not the ones Node would load: ${note.replaceAll(cwd + '/', '').replaceAll(cwd + '\\', '')}`,
+          )
+        }
+
+        const reason =
+          outcome?.error ??
+          (outcome
+            ? undefined
+            : timedOut
+              ? `executing the laws took longer than ${RUNTIME_TIMEOUT_MS / 1000} s`
+              : (workerError ?? 'the worker that executes laws stopped unexpectedly'))
+
+        if (outcome?.throws) {
+          for (const law of candidates.filter(
+            (candidate) => candidate.file === file && candidate.mode === 'run',
+          )) {
+            lawReports.get(law)!.findings.push({
+              kind: 'throws',
+              message: `the law file throws when it is loaded (${reason})`,
+              file: law.file,
+              line: law.line,
+              column: law.column,
+            })
+          }
+        } else if (outcome?.miscounted) {
+          report.errors.push(
+            `${displayPath(cwd, file)} registers ${outcome.miscounted.ran} ${outcome.miscounted.ran === 1 ? 'law' : 'laws'} when it runs, but Pudding read ${outcome.miscounted.read} from it; write each law as a plain law() or describe() call`,
+          )
+        } else if (reason)
+          report.warnings.push(
+            `${displayPath(cwd, file)} was not compared with the running code: ${reason}`,
+          )
+
+        for (const result of outcome?.laws ?? []) {
+          const law = candidates.find(
+            (candidate) => candidate.file === file && candidate.index === result.index,
+          )!
+          const entry = lawReports.get(law)!
+
+          if (result.failure) {
+            const { kind, inputs, actual, expected } = result.failure
+            entry.findings.push({
+              kind,
+              inputs,
+              file: law.file,
+              line: law.line,
+              column: law.column,
+              message:
+                kind === 'counterexample'
+                  ? 'the law fails when executed'
+                  : `the running code ${actual ? 'satisfies' : 'violates'} the law for this input, but the model Pudding proved things about ${expected ? 'satisfies' : 'violates'} it; the proof cannot be trusted`,
+            })
+          }
+
+          if (law.problem && result.executed)
+            executedOnly.set(law, result.exhaustive && !law.narrowed)
+
+          if (law.problem && !result.failure && result.modelFails) {
+            entry.findings.push({
+              kind: 'counterexample',
+              inputs: result.modelFails,
+              file: law.file,
+              line: law.line,
+              column: law.column,
+              message: 'the law fails when executed',
+            })
+          }
+
+          if (!law.problem && !entry.findings.length && result.modelFails) {
+            entry.findings.push({
+              kind: 'mismatch',
+              inputs: result.modelFails,
+              file: law.file,
+              line: law.line,
+              column: law.column,
+              message:
+                'Lean accepted the proof, but evaluating the same model on this input says the law fails; the proof cannot be trusted',
+            })
+          }
+        }
+      }
     }
 
-    report.counts[entry.status]++
-    report.cases += entry.cases
-    report.laws.push(entry)
-  }
+    for (const law of laws) {
+      const entry = lawReports.get(law)!
+      if (law.mode !== 'run') entry.status = law.mode === 'todo' ? 'todo' : 'skipped'
 
-  report.ok = report.counts.failed === 0 && report.errors.length === 0
+      if (law.problem) {
+        const { kind, message, file, line, column } = law.problem
 
-  if (config.cache !== false) {
-    saveProofs(
-      known,
-      [...used].filter((key) => !proved.has(key)),
-    )
-    const saved: Cache = { version: CACHE_VERSION, lean: cache.lean }
+        if (kind === 'invalid') entry.findings.push({ kind, message, file, line, column })
+        else if (!executedOnly.has(law)) {
+          entry.findings.push({
+            kind,
+            message: `${message}; the law could not be executed instead, so nothing was checked`,
+            file,
+            line,
+            column,
+          })
+        } else {
+          entry.status = executedOnly.get(law) ? 'checked' : 'sampled'
+          entry.notes.unshift(
+            `not proved: ${message} (${displayPath(cwd, file)}:${line}:${column})`,
+          )
+        }
+      }
 
-    if (JSON.stringify(saved) !== JSON.stringify(loadCache(cacheFile))) {
-      mkdirSync(dirname(cacheFile), { recursive: true })
-      replaceFile(cacheFile, JSON.stringify(saved))
+      if (law.mode === 'run' && !law.problem && law.dependencies) {
+        for (const dependency of law.dependencies) {
+          const status = lawReports.get(dependency)!.status
+
+          if (status !== 'proved')
+            entry.findings.push({
+              kind: 'unproved',
+              file: law.file,
+              line: law.line,
+              column: law.column,
+              message: `required contract "${dependency.name}" was ${status}`,
+            })
+        }
+      }
+
+      if (entry.findings.length) entry.status = 'failed'
+
+      if (config.strict && (entry.status === 'checked' || entry.status === 'sampled')) {
+        entry.status = 'failed'
+        entry.findings.push({
+          kind: 'unsupported',
+          message: 'strict mode requires a proof, and this law was only executed',
+          file: law.file,
+          line: law.line,
+          column: law.column,
+        })
+      }
+
+      report.counts[entry.status]++
+      report.cases += entry.cases
+      report.laws.push(entry)
     }
-  }
 
-  return finish()
+    report.ok = report.counts.failed === 0 && report.errors.length === 0
+
+    if (config.cache !== false) {
+      saveProofs(
+        known,
+        [...used].filter((key) => !proved.has(key)),
+      )
+      const saved: Cache = { version: CACHE_VERSION, lean: cache.lean }
+
+      if (JSON.stringify(saved) !== JSON.stringify(loadCache(cacheFile))) {
+        mkdirSync(dirname(cacheFile), { recursive: true })
+        replaceFile(cacheFile, JSON.stringify(saved))
+      }
+    }
+
+    return finish()
   } catch (error) {
     if (receiptTarget && !receiptWritten) {
       report.ok = false

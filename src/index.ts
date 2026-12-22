@@ -22,6 +22,7 @@ export interface Domain<T> {
 }
 
 export interface LawOptions {
+  using?: readonly ((...args: never[]) => unknown)[]
   proof?: string
 }
 
@@ -99,6 +100,28 @@ export const law: Law = Object.assign(register('run') as LawFunction, {
   only: register('only') as LawFunction,
   todo: register('todo') as (name: string) => void,
 })
+
+export function reference<T, R>(
+  name: string,
+  inputs: Domain<T>,
+  actual: (input: T) => R,
+  oracle: (input: T) => NoInfer<R>,
+  options?: LawOptions,
+): void {
+  law(name, inputs, (input) => expect(actual(input)).toEqual(oracle(input)), options)
+}
+
+export function contract<A extends bigint[]>(
+  name: string,
+  inputs: Domain<A>,
+  fn: (...args: A) => bigint,
+  spec: { requires: (...args: A) => boolean; ensures: (result: bigint, ...args: A) => boolean },
+): void {
+  const { requires, ensures } = spec
+  law(name, inputs, (args) => {
+    if (requires(...args)) expect(ensures(fn(...args), ...args)).toBe(true)
+  })
+}
 
 export interface Describe {
   (name: string, body: () => void): void

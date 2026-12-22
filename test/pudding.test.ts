@@ -881,7 +881,7 @@ export default defineConfig({
 })
 `,
     )
-    const result = spawnSync('npx', ['vitest', 'run', '--root', project], {
+    const result = spawnSync('npx', ['vitest', 'run', '--root', project, '--reporter=default'], {
       encoding: 'utf8',
       cwd: join(import.meta.dirname, '..'),
     })
@@ -1205,7 +1205,7 @@ describe('proof scripts', () => {
     assert.equal(scriptProblem('exact Nat.def'), undefined)
     assert.match(
       scriptProblem(
-        'first | (exact λ\'"\' => 0) | (set_option debug.skipKernelTC true in decide +kernel) -- "\'a\')',
+        "first | (exact λ'\"' => 0) | (set_option debug.skipKernelTC true in decide +kernel) -- \"'a')",
       ) ?? '',
       /double-quote character literals|debug\.skipKernelTC/,
     )
@@ -1970,10 +1970,16 @@ export default defineConfig({
         ],
         [
           'lambda_char_desync_skipKernelTC',
-          'first | (exact λ\'"\' => 0) | (set_option debug.skipKernelTC true in decide +kernel) -- "\'a\')',
+          "first | (exact λ'\"' => 0) | (set_option debug.skipKernelTC true in decide +kernel) -- \"'a')",
         ],
-        ['hex_bullet_skipKernelTC', 'iterate 0x1.set_option debug.skipKernelTC true in decide +kernel'],
-        ['bin_bullet_skipKernelTC', 'iterate 0b1.set_option debug.skipKernelTC true in decide +kernel'],
+        [
+          'hex_bullet_skipKernelTC',
+          'iterate 0x1.set_option debug.skipKernelTC true in decide +kernel',
+        ],
+        [
+          'bin_bullet_skipKernelTC',
+          'iterate 0b1.set_option debug.skipKernelTC true in decide +kernel',
+        ],
         [
           'arrow_comment_desync',
           'first | rw [<--h] | set_option debug.skipKernelTC true in decide +kernel /-\n] -/',

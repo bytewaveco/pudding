@@ -515,11 +515,13 @@ function readScriptOptionClause(
 ): { name: string; end: number } | { error: string } {
   const n = script.length
   const nameStart = skipScriptTrivia(script, start)
+
   if (nameStart === undefined || nameStart >= n) {
     return { error: 'a proof script may not use `set_option` without an allowed option name' }
   }
 
   let i = readIdentEnd(script, nameStart)
+
   if (i === nameStart) {
     return { error: 'a proof script may not use `set_option` without an allowed option name' }
   }
@@ -531,11 +533,13 @@ function readScriptOptionClause(
   }
 
   const name = script.slice(nameStart, i)
+
   if (!isAllowedScriptOption(name)) {
     return { error: `a proof script may not set option \`${name}\`` }
   }
 
   const valStart = skipScriptTrivia(script, i)
+
   if (valStart === undefined || valStart >= n) {
     return { error: 'a proof script may only use `set_option <option> <value> in <tactic>`' }
   }
@@ -552,11 +556,13 @@ function readScriptOptionClause(
   }
 
   const inStart = skipScriptTrivia(script, valEnd)
+
   if (inStart === undefined || inStart >= n) {
     return { error: 'a proof script may only use `set_option <option> <value> in <tactic>`' }
   }
 
   const inEnd = readIdentEnd(script, inStart)
+
   if (inEnd === inStart || script.slice(inStart, inEnd) !== 'in') {
     return { error: 'a proof script may only use `set_option <option> <value> in <tactic>`' }
   }
@@ -574,6 +580,7 @@ function isQualifiedFieldInRaw(script: string, wordStart: number): boolean {
   while (j > 0) {
     const prev = script.charCodeAt(j - 1)
     let cpStart = j - 1
+
     if (prev >= 0xdc00 && prev <= 0xdfff && j >= 2) {
       const hi = script.charCodeAt(j - 2)
       if (hi >= 0xd800 && hi <= 0xdbff) cpStart = j - 2
@@ -865,6 +872,7 @@ export function scriptProblem(script: string): string | undefined {
 
       if (word.endsWith('!')) {
         const next = skipScriptTrivia(script, i)
+
         if (next !== undefined && script[next] === '"') {
           return 'interpolated strings are not allowed in proof scripts'
         }

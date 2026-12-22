@@ -47,3 +47,26 @@ law(
   },
   { proof: 'intro h; simp_all; exact Int.mul_pos h.1 h.2' },
 )
+
+law(
+  'clamp selects the closest point in an ordered interval',
+  domain<[bigint, bigint, bigint]>(),
+  ([x, lo, hi]) => {
+    if (lo <= hi) {
+      const capped = x > hi ? hi : x
+      expect(clamp(x, lo, hi)).toEqual(capped < lo ? lo : capped)
+    }
+  },
+)
+
+law('abs preserves nonnegative inputs', domain<bigint>(), (x) => {
+  if (x >= 0n) expect(abs(x)).toEqual(x)
+})
+
+law('whole units scale by the rate', domain<[bigint, bigint]>(), ([units, bps]) => {
+  expect(applyBasisPoints(units * 10_000n, bps)).toEqual(units * bps)
+})
+
+law('shares and the remainder recover the total', domain<[bigint, bigint]>(), ([total, parts]) => {
+  if (parts !== 0n) expect(parts * perPart(total, parts) + (total % parts)).toEqual(total)
+})

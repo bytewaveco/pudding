@@ -5,14 +5,15 @@ import { createInterface } from 'node:readline/promises'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
 
-import { installLean, LEAN_VERSION } from './install.ts'
-import { format, type Reporter } from './report.ts'
-import { createWatchSession, LeanMissing, run, type RunOptions } from './runner.ts'
+import type { Reporter } from './report.ts'
+import type { RunOptions } from './runner.ts'
 
 const HELP = `pudding: prove laws about TypeScript functions
 
 Usage
   pudding [filters...] [options]   check law files; filters match parts of their paths
+  pudding audit [filters...]       check laws against mutations of their implementations
+  pudding diff <base>              compare law declarations with a Git revision
   pudding watch [filters...]       check again whenever a file changes
   pudding install-lean             download the Lean runtime
   pudding skill                    print the bundled agent SKILL.md
@@ -20,6 +21,8 @@ Usage
 Options
   -t, --name <pattern>   only laws whose name matches this regular expression
   -w, --watch            same as the watch command
+      --limit <n>        maximum mutations to check with audit (default: 24)
+      --json             write machine-readable results
       --strict           fail when a law was only executed, not proved
       --reporter <name>  default, verbose, json or github
       --no-cache         ignore results from earlier runs
@@ -39,10 +42,18 @@ const IGNORED = /(^|[\\/])(node_modules|\.git|dist|\.pudding|\.toolchain|\.lab)(
 function clearStaleReceiptFromArgv(argv: readonly string[]): void {
   let cwd = process.cwd()
   let receipt: string | undefined
+  let command: string | undefined
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!
-    if (arg === '--') break
+
+    if (arg === '--') {
+      command ??= argv[i + 1]
+      break
+    }
+
+    if (!arg.startsWith('-')) command ??= arg
+
     if (arg === '--cwd' && i + 1 < argv.length) cwd = resolve(argv[++i]!)
     else if (arg.startsWith('--cwd=')) cwd = resolve(arg.slice('--cwd='.length))
     else if (arg === '--receipt' && i + 1 < argv.length) receipt = argv[++i]!
@@ -51,10 +62,13 @@ function clearStaleReceiptFromArgv(argv: readonly string[]): void {
       arg === '-t' ||
       arg === '--name' ||
       arg === '--reporter' ||
+      arg === '--limit' ||
       arg === '--emit'
     )
       i++
   }
+
+  if (command === 'diff' || command === 'audit') return
 
   if (receipt && receipt.trim() !== '') {
     try {
@@ -69,6 +83,7 @@ async function main(): Promise<void> {
     allowPositionals: true,
     options: {
       name: { type: 'string', short: 't' },
+      limit: { type: 'string' },
       watch: { type: 'boolean', short: 'w' },
       strict: { type: 'boolean' },
       reporter: { type: 'string' },
@@ -96,6 +111,7 @@ async function main(): Promise<void> {
   }
 
   if (positionals[0] === 'install-lean') {
+    const { installLean } = await import('./install.ts')
     return void (await installLean(cwd, {
       full: !!values.full,
       local: !!values.local,
@@ -125,6 +141,35 @@ async function main(): Promise<void> {
   if (values.receipt !== undefined && values.receipt.trim() === '')
     throw new Error('missing value for --receipt')
 
+  const [command, ...rest] = positionals
+
+  if (values.limit !== undefined && command !== 'audit') throw new Error('--limit requires audit')
+
+  if (command === 'audit' || command === 'diff') {
+    for (const key of Object.keys(values)) {
+      if (!['cwd', 'json', 'reporter', 'limit'].includes(key))
+        throw new Error(`--${key} does not apply to ${command}`)
+    }
+
+    if (named && named !== 'json' && named !== 'default')
+      throw new Error(`${command} supports the default and json reporters`)
+
+    if (command === 'diff') {
+      if (rest.length !== 1 || !rest[0]) throw new Error('usage: pudding diff <base>')
+      const { diff } = await import('./diff.ts')
+      return diff(cwd, rest[0], named === 'json')
+    }
+
+    const limit = Number(values.limit ?? 24)
+
+    if (!Number.isSafeInteger(limit) || limit < 1)
+      throw new Error('--limit needs a positive integer')
+
+    const { audit } = await import('./audit.ts')
+    return audit(cwd, rest, named === 'json', limit)
+  }
+
+  const [{ run }, { format }] = await Promise.all([import('./runner.ts'), import('./report.ts')])
   const options: RunOptions = {
     cwd,
     ...(filters.length ? { files: filters } : {}),
@@ -161,6 +206,7 @@ async function watch(
   once: (override?: Partial<RunOptions>) => Promise<boolean>,
   ignoreReceipt?: string,
 ): Promise<void> {
+  const { createWatchSession } = await import('./runner.ts')
   const session = createWatchSession()
   let running = false
   let again = false
@@ -268,7 +314,7 @@ async function watch(
 }
 
 async function offerInstall(): Promise<boolean> {
-  if (!process.stdin.isTTY || !process.stdout.isTTY) return false
+  const { installLean, LEAN_VERSION } = await import('./install.ts')
   const prompt = createInterface({ input: process.stdin, output: process.stdout })
   const answer = await prompt.question(
     `Lean ${LEAN_VERSION} is not installed. Download it now? [Y/n] `,
@@ -282,7 +328,13 @@ async function offerInstall(): Promise<boolean> {
 try {
   await main()
 } catch (error) {
-  if (error instanceof LeanMissing && (await offerInstall())) await main()
+  if (
+    process.stdin.isTTY &&
+    process.stdout.isTTY &&
+    error instanceof (await import('./runner.ts')).LeanMissing &&
+    (await offerInstall())
+  )
+    await main()
   else {
     process.stderr.write(`pudding: ${error instanceof Error ? error.message : String(error)}\n`)
     process.exitCode = 2
