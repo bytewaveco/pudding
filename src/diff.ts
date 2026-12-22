@@ -47,6 +47,7 @@ export type ChangeKind =
   | 'ensures'
   | 'proof'
   | 'options'
+  | 'imports'
 
 export interface ChangeDetail {
   kind: ChangeKind
@@ -195,7 +196,7 @@ interface ExtractedSpec {
   proof: string | null
   extraOptions: Map<string, ExtractedExpr>
   localHelpers: Map<string, { canonical: string; display: string }>
-  referencedImports: Set<string>
+  referencedImports: Map<string, string>
   extraArgs?: string[]
 }
 
@@ -828,13 +829,13 @@ function extractImports(sf: SourceFile): {
   puddingBindings: Map<string, string>
   puddingNamespaces: Set<string>
   hasPuddingImport: boolean
-  importedByLocal: Map<string, { specifier: string; isType: boolean }>
+  importedByLocal: Map<string, string>
   hasDynamicImport: boolean
 } {
   const imports: ImportEntry[] = []
   const puddingBindings = new Map<string, string>()
   const puddingNamespaces = new Set<string>()
-  const importedByLocal = new Map<string, { specifier: string; isType: boolean }>()
+  const importedByLocal = new Map<string, string>()
   let hasPuddingImport = false
   let hasDynamicImport = false
 
@@ -898,7 +899,10 @@ function extractImports(sf: SourceFile): {
       if (isPuddingSpec(specifier)) hasPuddingImport = true
 
       for (const b of bindings) {
-        importedByLocal.set(b.local, { specifier, isType: b.isType })
+        importedByLocal.set(
+          b.local,
+          `${b.isType ? 'type ' : ''}${b.imported} from ${JSON.stringify(specifier)}`,
+        )
       }
 
       imports.push({
@@ -947,7 +951,7 @@ function extractImports(sf: SourceFile): {
       if (!specifier) continue
       const local = stmt.name?.text
       const bindings = local ? [{ local, imported: '*', isType: false }] : []
-      if (local) importedByLocal.set(local, { specifier, isType: false })
+      if (local) importedByLocal.set(local, `* from ${JSON.stringify(specifier)}`)
       imports.push({
         specifier,
         isTypeOnly: false,
@@ -1045,7 +1049,8 @@ function collectScopeDecls(
     if (
       (stmt.kind === K.TypeAliasDeclaration ||
         stmt.kind === K.InterfaceDeclaration ||
-        stmt.kind === K.EnumDeclaration) &&
+        stmt.kind === K.EnumDeclaration ||
+        stmt.kind === K.ClassDeclaration) &&
       stmt.name?.text
     ) {
       const name = stmt.name.text
@@ -1061,7 +1066,9 @@ function collectScopeDecls(
         sf,
       }
       localTypes.set(name, decl)
-      if (stmt.kind === K.EnumDeclaration) localValues.set(name, { ...decl, isType: false })
+
+      if (stmt.kind === K.EnumDeclaration || stmt.kind === K.ClassDeclaration)
+        localValues.set(name, { ...decl, isType: false })
     } else if (stmt.kind === K.FunctionDeclaration && stmt.name?.text) {
       const name = stmt.name.text
       const refs = collectIdentifierNames(stmt)
@@ -1077,17 +1084,26 @@ function collectScopeDecls(
       })
     } else if (stmt.kind === K.VariableStatement && stmt.declarationList?.declarations) {
       for (const declNode of stmt.declarationList.declarations) {
-        if (declNode.name?.kind === K.Identifier && declNode.name.text) {
-          const name = declNode.name.text
-          const refs = declNode.initializer
-            ? collectIdentifierNames(declNode.initializer)
-            : new Set<string>()
+        if (!declNode.name) continue
+        const bindings: string[] = []
+
+        const collect = (node: AstNode) => {
+          if (node.kind === K.Identifier && node.text) bindings.push(node.text)
+          else for (const element of node.elements ?? []) if (element.name) collect(element.name)
+        }
+
+        collect(declNode.name)
+        const refs = collectIdentifierNames(declNode)
+        const canonical = canonicalAst(declNode)
+        const display = formatNode(declNode, sf)
+
+        for (const name of bindings) {
           refs.delete(name)
           localValues.set(name, {
             name,
             isType: false,
-            canonical: canonicalAst(declNode),
-            display: formatNode(declNode, sf),
+            canonical,
+            display,
             refs,
             node: declNode,
             sf,
@@ -1103,7 +1119,7 @@ function collectScopeDecls(
 function closeLocalDecls(
   seeds: ReadonlySet<string>,
   table: ReadonlyMap<string, LocalDecl>,
-  importedByLocal: ReadonlyMap<string, { specifier: string; isType: boolean }>,
+  importedByLocal: ReadonlyMap<string, string>,
 ): { locals: Map<string, { canonical: string; display: string }>; imports: Set<string> } {
   const locals = new Map<string, { canonical: string; display: string }>()
   const imports = new Set<string>()
@@ -1397,19 +1413,7 @@ function extractFileSpecs(sf: SourceFile, syntaxErrors: string[]): ExtractedFile
 
     for (const stmt of statements) {
       if (stmt.kind !== K.ExpressionStatement) {
-        if (
-          stmt.kind === K.IfStatement ||
-          stmt.kind === K.ForStatement ||
-          stmt.kind === K.ForOfStatement ||
-          stmt.kind === K.ForInStatement ||
-          stmt.kind === K.WhileStatement ||
-          stmt.kind === K.DoStatement ||
-          stmt.kind === K.SwitchStatement ||
-          stmt.kind === K.Block
-        ) {
-          scanNonTopLevelSpecs(stmt)
-        }
-
+        scanNonTopLevelSpecs(stmt)
         continue
       }
 
@@ -1496,7 +1500,7 @@ function extractFileSpecs(sf: SourceFile, syntaxErrors: string[]): ExtractedFile
         proof: null,
         extraOptions: new Map(),
         localHelpers: new Map(),
-        referencedImports: new Set(),
+        referencedImports: new Map(),
       }
 
       if (rawModifier === 'todo') {
@@ -1826,10 +1830,12 @@ function extractFileSpecs(sf: SourceFile, syntaxErrors: string[]): ExtractedFile
       const closedHelpers = closeLocalDecls(bodyRefs, localValues, importedByLocal)
       baseSpec.localHelpers = closedHelpers.locals
 
-      for (const imp of closedHelpers.imports) baseSpec.referencedImports.add(imp)
+      for (const imp of closedHelpers.imports)
+        baseSpec.referencedImports.set(imp, importedByLocal.get(imp)!)
 
       if (baseSpec.domain) {
-        for (const imp of baseSpec.domain.importedRefs) baseSpec.referencedImports.add(imp)
+        for (const imp of baseSpec.domain.importedRefs)
+          baseSpec.referencedImports.set(imp, importedByLocal.get(imp)!)
       }
 
       specs.push(baseSpec)
@@ -1972,6 +1978,18 @@ function diffSpecPair(
       headMode: after.effectiveMode,
       changes,
     }
+  }
+
+  for (const [name, origin] of before.referencedImports) {
+    const current = after.referencedImports.get(name)
+
+    if (current !== undefined && current !== origin)
+      changes.push({
+        kind: 'imports',
+        summary: `${name} changed from ${origin} to ${current}`,
+        before: origin,
+        after: current,
+      })
   }
 
   const beforeDomain = before.domain
@@ -2726,7 +2744,9 @@ export async function computeDiff(cwdInput: string, base: string): Promise<DiffR
 
       for (const [depRepoRel, via] of visited) {
         if (depRepoRel === pair.headRepoRel) continue
-        const gitChange = gitChanges.get(depRepoRel)
+        const gitChange =
+          gitChanges.get(depRepoRel) ??
+          (renamedOld.has(depRepoRel) ? { status: 'renamed' as const } : undefined)
         if (!gitChange) continue
         const directInfo = directMap.get(depRepoRel)
         const direct = directInfo !== undefined
