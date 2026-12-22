@@ -63,8 +63,11 @@ from mutation edits. It does not sandbox arbitrary code or its side effects.
 
 Pudding discovers the local functions reached from the selected law files.
 It stages the relevant source files, adjusted TypeScript configuration and
-module metadata under the system temporary directory. External packages are
-linked. Law files, declaration files and external packages are never mutated.
+module metadata under the system temporary directory. Relative configuration
+inheritance, absolute path aliases and nested package imports follow the staged
+source tree. If a selected law misses its mutation target, a passing run is
+inconclusive. External packages are linked. Law files, declaration files and
+external packages are never mutated.
 Audit does not emit Lean files or verification receipts.
 
 The staged baseline must pass strict mode with runtime cross-checks and

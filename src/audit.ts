@@ -14,7 +14,7 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { availableParallelism, tmpdir } from 'node:os'
-import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
+import { basename, dirname, isAbsolute, join, parse, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import {
@@ -227,33 +227,6 @@ function parseJsonc(text: string): Record<string, unknown> | undefined {
   } catch {
     return undefined
   }
-}
-
-function commonAncestor(paths: readonly string[]): string {
-  if (!paths.length) return process.cwd()
-  const split = paths.map((p) => resolve(p).split(/[\\/]/))
-  const first = split[0]!
-  let prefix = first.length
-
-  for (let i = 1; i < split.length; i++) {
-    const parts = split[i]!
-    prefix = Math.min(prefix, parts.length)
-
-    for (let j = 0; j < prefix; j++) {
-      if (parts[j] !== first[j]) {
-        prefix = j
-        break
-      }
-    }
-  }
-
-  const joined = first.slice(0, prefix).join('/')
-  return joined === '' ? '/' : joined
-}
-
-function isWithin(parent: string, child: string): boolean {
-  const rel = relative(parent, child)
-  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel))
 }
 
 interface TopLevelFunction {
@@ -966,7 +939,6 @@ function changedScope(cwd: string, base: string) {
 
 interface DiscoveryResult {
   lawFiles: string[]
-  copyFiles: string[]
   sourceContents: Map<string, string>
   baseTsconfig: string | undefined
   candidates: MutantSpec[]
@@ -1116,7 +1088,6 @@ function discoverProject(
 
     return {
       lawFiles: readable,
-      copyFiles,
       sourceContents,
       baseTsconfig,
       candidates,
@@ -1244,109 +1215,7 @@ function linkNodeModules(tmpCwd: string, originalCwd: string): void {
   linkEntry(packageName, packageRoot)
 }
 
-function writeStagePackageJson(tmpCwd: string, originalCwd: string): void {
-  const ancestors = findAncestorDirs(originalCwd)
-
-  for (const dir of ancestors) {
-    const pkgPath = join(dir, 'package.json')
-    if (!existsSync(pkgPath)) continue
-
-    try {
-      const pkg = JSON.parse(readFileSync(pkgPath, 'utf8')) as Record<string, unknown>
-      const minimal: Record<string, unknown> = {}
-      if (typeof pkg['type'] === 'string') minimal['type'] = pkg['type']
-
-      if (dir === originalCwd && pkg['imports'] && typeof pkg['imports'] === 'object')
-        minimal['imports'] = pkg['imports']
-
-      if (Object.keys(minimal).length > 0) {
-        writeFileSync(join(tmpCwd, 'package.json'), JSON.stringify(minimal, null, 2) + '\n')
-      }
-
-      return
-    } catch {
-      return
-    }
-  }
-}
-
-function stageTsconfig(
-  stageRoot: string,
-  projectRoot: string,
-  sourceTsconfig: string,
-  relaxUnused: boolean,
-  copied: Set<string>,
-): string {
-  const full = resolve(sourceTsconfig)
-  const dest = join(stageRoot, relative(projectRoot, full))
-  if (copied.has(dest)) return dest
-  copied.add(dest)
-
-  const raw = readFileSync(full, 'utf8')
-  const parsed = parseJsonc(raw)
-  mkdirSync(dirname(dest), { recursive: true })
-
-  if (!parsed) {
-    writeFileSync(dest, raw)
-    return dest
-  }
-
-  const resolveExtend = (spec: string): string => {
-    if (!spec.startsWith('.') && !isAbsolute(spec)) return spec
-    const candidate = resolve(dirname(full), spec)
-    const target = existsSync(candidate)
-      ? candidate
-      : existsSync(candidate + '.json')
-        ? candidate + '.json'
-        : candidate
-
-    if (existsSync(target) && isWithin(projectRoot, target)) {
-      stageTsconfig(stageRoot, projectRoot, target, false, copied)
-      return spec
-    }
-
-    return target
-  }
-
-  let modified = false
-
-  if (typeof parsed['extends'] === 'string') {
-    const next = resolveExtend(parsed['extends'])
-
-    if (next !== parsed['extends']) {
-      parsed['extends'] = next
-      modified = true
-    }
-  } else if (Array.isArray(parsed['extends'])) {
-    const next = parsed['extends'].map((item) =>
-      typeof item === 'string' ? resolveExtend(item) : item,
-    )
-
-    if (JSON.stringify(next) !== JSON.stringify(parsed['extends'])) {
-      parsed['extends'] = next
-      modified = true
-    }
-  }
-
-  if (relaxUnused) {
-    const compilerOptions =
-      parsed['compilerOptions'] &&
-      typeof parsed['compilerOptions'] === 'object' &&
-      !Array.isArray(parsed['compilerOptions'])
-        ? { ...(parsed['compilerOptions'] as Record<string, unknown>) }
-        : {}
-    compilerOptions['noUnusedLocals'] = false
-    compilerOptions['noUnusedParameters'] = false
-    parsed['compilerOptions'] = compilerOptions
-    modified = true
-  }
-
-  writeFileSync(dest, modified ? JSON.stringify(parsed, null, 2) + '\n' : raw)
-  return dest
-}
-
 interface StagedWorkspace {
-  root: string
   cwd: string
   tsconfig: string | undefined
   mapFile(originalFile: string): string
@@ -1355,63 +1224,105 @@ interface StagedWorkspace {
 function stageWorkspace(
   stageRoot: string,
   originalCwd: string,
-  projectRoot: string,
   sourceContents: ReadonlyMap<string, string>,
   baseTsconfig: string | undefined,
   relaxUnused: boolean,
 ): StagedWorkspace {
-  const tmpCwd = join(stageRoot, relative(projectRoot, originalCwd))
+  // WARNING: Preserve the directory hierarchy above cwd so inherited aliases resolve to staged sources.
+  const mapFile = (file: string) => {
+    const absolute = resolve(file)
+    const root = parse(absolute).root
+    return join(stageRoot, root.replace(/[^a-z0-9]/gi, '_'), relative(root, absolute))
+  }
+
+  const tmpCwd = mapFile(originalCwd)
   mkdirSync(tmpCwd, { recursive: true })
+  const visited = new Set<string>()
+
+  const stagePackage = (start: string) => {
+    for (const dir of findAncestorDirs(start)) {
+      if (visited.has(dir)) return
+      visited.add(dir)
+      const file = join(dir, 'package.json')
+      if (!existsSync(file)) continue
+      const { type, imports } = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>
+      writeFileSync(mapFile(file), JSON.stringify({ type, imports }))
+      return
+    }
+  }
 
   for (const [originalFile, content] of sourceContents) {
-    const dest = join(stageRoot, relative(projectRoot, originalFile))
+    const dest = mapFile(originalFile)
     mkdirSync(dirname(dest), { recursive: true })
     writeFileSync(dest, content)
+    stagePackage(dirname(originalFile))
   }
 
-  writeStagePackageJson(tmpCwd, originalCwd)
-  linkNodeModules(tmpCwd, originalCwd)
+  const copied = new Set<string>()
 
-  let stagedTsconfig: string | undefined
+  const stageConfig = (file: string): string => {
+    const dest = mapFile(file)
+    if (copied.has(file)) return dest
+    copied.add(file)
+    const config = parseJsonc(readFileSync(file, 'utf8'))
+    if (!config) throw new Error(`Cannot stage TypeScript configuration ${file}`)
 
-  if (baseTsconfig) {
-    if (isWithin(projectRoot, baseTsconfig)) {
-      stagedTsconfig = stageTsconfig(stageRoot, projectRoot, baseTsconfig, relaxUnused, new Set())
-    } else {
-      stagedTsconfig = join(tmpCwd, 'tsconfig.audit.json')
-      writeFileSync(
-        stagedTsconfig,
-        JSON.stringify(
-          {
-            extends: baseTsconfig,
-            ...(relaxUnused
-              ? { compilerOptions: { noUnusedLocals: false, noUnusedParameters: false } }
-              : {}),
-          },
-          null,
-          2,
-        ) + '\n',
+    const inherited = (spec: unknown) => {
+      if (typeof spec !== 'string' || (!spec.startsWith('.') && !isAbsolute(spec))) return spec
+      const candidate = resolve(dirname(file), spec)
+      const target = [candidate, candidate + '.json', join(candidate, 'tsconfig.json')].find(
+        (f) => existsSync(f) && statSync(f).isFile(),
       )
+      return target ? stageConfig(target) : mapFile(candidate)
     }
-  } else if (relaxUnused) {
-    stagedTsconfig = join(tmpCwd, 'tsconfig.audit.json')
-    writeFileSync(
-      stagedTsconfig,
-      JSON.stringify(
-        { compilerOptions: { noUnusedLocals: false, noUnusedParameters: false } },
-        null,
-        2,
-      ) + '\n',
-    )
+
+    const parent = config['extends']
+
+    if (parent)
+      config['extends'] = Array.isArray(parent) ? parent.map(inherited) : inherited(parent)
+
+    const opts = (config['compilerOptions'] ??= {}) as Record<string, unknown>
+
+    const remap = (value: unknown) =>
+      typeof value === 'string' && isAbsolute(value) ? mapFile(value) : value
+
+    if (opts['baseUrl']) opts['baseUrl'] = remap(opts['baseUrl'])
+    if (Array.isArray(opts['rootDirs'])) opts['rootDirs'] = opts['rootDirs'].map(remap)
+    const paths = opts['paths'] as Record<string, unknown> | undefined
+
+    if (paths)
+      for (const [key, values] of Object.entries(paths))
+        if (Array.isArray(values)) paths[key] = values.map(remap)
+
+    mkdirSync(dirname(dest), { recursive: true })
+    writeFileSync(dest, JSON.stringify(config))
+    return dest
   }
 
-  return {
-    root: stageRoot,
-    cwd: tmpCwd,
-    tsconfig: stagedTsconfig,
-    mapFile: (originalFile: string) =>
-      join(stageRoot, relative(projectRoot, resolve(originalFile))),
+  let tsconfig = baseTsconfig ? stageConfig(baseTsconfig) : undefined
+
+  if (relaxUnused) {
+    const wrapper = join(stageRoot, 'tsconfig.audit.json')
+    writeFileSync(
+      wrapper,
+      JSON.stringify({
+        extends: tsconfig,
+        compilerOptions: { noUnusedLocals: false, noUnusedParameters: false },
+      }),
+    )
+    tsconfig = wrapper
   }
+
+  const dependencyRoots = new Set([originalCwd])
+
+  for (const file of copied) {
+    const dir = dirname(file)
+    const fromCwd = relative(originalCwd, dir)
+    if (fromCwd.startsWith('..') || isAbsolute(fromCwd)) dependencyRoots.add(dir)
+  }
+
+  for (const dir of dependencyRoots) linkNodeModules(mapFile(dir), dir)
+  return { cwd: tmpCwd, tsconfig, mapFile }
 }
 
 function formatKillDetail(cwd: string, law: LawReport, finding: Finding): KilledDetail {
@@ -1791,6 +1702,13 @@ async function runWorkerLoop(): Promise<void> {
         ...(message.tsconfig ? { tsconfig: message.tsconfig } : {}),
       })
 
+      if (report.ok) {
+        const affected = new Set(session.affected(message.changedFiles[0]!))
+
+        if (message.lawFiles.some((file) => !affected.has(file)))
+          throw new Error('A selected law did not resolve the staged mutation target')
+      }
+
       process.send?.({
         type: 'result',
         mutantId: message.mutantId,
@@ -1902,19 +1820,10 @@ export async function runAudit(options: AuditOptions): Promise<AuditReport> {
     const discovered = discoverProject(cwd, filters, workRoot, config, changes)
     const discoverMs = Math.round(performance.now() - discoverStart)
 
-    const projectRoot = commonAncestor([
-      cwd,
-      ...discovered.copyFiles,
-      ...(discovered.baseTsconfig && isWithin(cwd, discovered.baseTsconfig)
-        ? [discovered.baseTsconfig]
-        : []),
-    ])
-
     const stageStart = performance.now()
     const baselineStage = stageWorkspace(
       join(workRoot, 'baseline'),
       cwd,
-      projectRoot,
       discovered.sourceContents,
       discovered.baseTsconfig,
       false,
@@ -2004,7 +1913,6 @@ export async function runAudit(options: AuditOptions): Promise<AuditReport> {
         const ws = stageWorkspace(
           join(workRoot, `worker-${i}`),
           cwd,
-          projectRoot,
           discovered.sourceContents,
           discovered.baseTsconfig,
           true,
