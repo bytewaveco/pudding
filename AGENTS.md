@@ -1,14 +1,15 @@
 # AGENTS.md
 
-Pudding proves laws about TypeScript functions. It reads `*.law.ts` files with
-the project's TypeScript 7 compiler, translates each law into obligations, and
-has Lean 4 check them. Laws also run as Vitest tests.
+Pudding proves laws about TypeScript and Rust functions with Lean 4.
+The [Pudding skill](crates/cargo-pudding/skills/pudding/SKILL.md) covers
+writing laws, diagnosing failures and supplying proofs in both languages.
+The [TypeScript guide](docs/typescript.md) covers `*.law.ts` and Vitest.
+The [Rust guide](docs/rust.md) covers `#[pudding::law]` and Cargo.
 
 [README.md](README.md) is the user-facing overview.
-[docs/supported-subset.md](docs/supported-subset.md) lists what can be proved,
-[docs/what-a-proof-means.md](docs/what-a-proof-means.md) what a proof rests on,
-and [docs/rust.md](docs/rust.md) covers the Rust workspace (`pudding-core`,
-`pudding`, `cargo-pudding`, `pudding-napi`) and `PUDDING_BACKEND=rust`.
+[docs/supported-subset.md](docs/supported-subset.md) lists supported TypeScript
+and [docs/what-a-proof-means.md](docs/what-a-proof-means.md) explains what
+a proof rests on.
 [CONTRIBUTING.md](CONTRIBUTING.md) has the file map, the fuzzer, the
 Lean runtime packages and releasing. Read it before touching any of those.
 

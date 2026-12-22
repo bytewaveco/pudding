@@ -17,7 +17,12 @@ npm run fuzz -- --seed 3 --programs 2000
 ```
 
 The tests and the examples import the build in `dist/`, so run them through
-these scripts, which build first.
+these scripts, which build first. The build compacts the emitted JavaScript
+without renaming identifiers or enabling compression transforms. Use
+`npm run build:debug` for readable output. After building, run
+`node scripts/bench-contracts.mjs` to compare 40 callers with and without
+contract composition. It reports five-run median time, distinct goals and
+generated Lean bytes with the proof cache disabled.
 
 CI (`.github/workflows/ci.yml`) runs the type check, the tests, the examples,
 the package smoke test (`npm run test:package`) and a short fuzzing run on
@@ -33,6 +38,11 @@ Commit messages follow `type(scope): summary`, as in
 - [src/translate.ts](src/translate.ts): TypeScript to obligations.
 - [src/ir.ts](src/ir.ts): the expression language, its simplifier and its evaluator.
 - [src/lean.ts](src/lean.ts): obligations to Lean theorems, and running Lean.
+- [src/project.ts](src/project.ts) shares compiler setup, discovery and dependencies across checks and audits.
+- [src/composition.ts](src/composition.ts) constructs ordered contract goals and their concrete counterparts.
+- [src/audit.ts](src/audit.ts) stages and evaluates implementation mutations.
+- [src/diff.ts](src/diff.ts) compares specification syntax across Git revisions.
+- [src/replay.ts](src/replay.ts) replays and shrinks legal model histories against implementation adapters.
 - [src/runner.ts](src/runner.ts): the run, caching and explaining failures.
 - [src/crosscheck.ts](src/crosscheck.ts): executing laws against the real code.
 - [src/vitest.ts](src/vitest.ts): the bridge that turns each law into a Vitest test.

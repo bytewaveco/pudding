@@ -1,3 +1,7 @@
+import { formatReplayFailureImpl, runCheckImplementation } from './replay.ts'
+
+import type { ReplayInternals } from './replay.ts'
+
 const BRANCH = Symbol.for('pudding.model.branch')
 const STEP = Symbol.for('pudding.model.step')
 
@@ -607,17 +611,25 @@ interface MutationBaseline {
 interface Node<State> {
   id: number
   state: State
+  key: string
   mutationBaseline?: MutationBaseline
   depth: number
   parent: number
+  parentEdgeId: number
+  initIndex: number
+  initLabel?: string
   parentAction?: string
 }
 
-interface Edge {
+interface Edge<State = unknown> {
+  id: number
   from: number
   to: number
   action: string
+  stepLabel?: string
   label: string
+  branchIndex: number
+  concreteNext?: State
 }
 
 function errorMessage(error: unknown): string {
@@ -1193,106 +1205,97 @@ function checkLivenessProperty<State>(
   return undefined
 }
 
-export function checkModel<State>(spec: ModelSpec<State>): ModelReport<State> {
+interface ExploreHooks<State> {
+  maxStatesOverride?: number | undefined
+  maxDepthOverride?: number | undefined
+  onState?: (node: Node<State>, nodes: readonly Node<State>[]) => void
+  onTransition?: (
+    fromNode: Node<State>,
+    toState: State,
+    action: string,
+    label: string,
+    nodes: readonly Node<State>[],
+  ) => void
+  onExpanded?: (
+    node: Node<State>,
+    hadPrunedOrErroredEdge: boolean,
+    outEdgeCount: number,
+    nodes: readonly Node<State>[],
+    recordError: (violation: ModelViolation<State>) => void,
+  ) => void
+  onError?: (violation: ModelViolation<State>) => void
+}
+
+interface ExploreResult<State> {
+  readonly nodes: readonly Node<State>[]
+  readonly edges: readonly Edge<State>[]
+  readonly outEdges: readonly (readonly Edge<State>[])[]
+  readonly initNodeIds: readonly number[]
+  readonly actionNames: readonly string[]
+  readonly weakFair: readonly string[]
+  readonly strongFair: readonly string[]
+  readonly collapsed: boolean
+  readonly keyOf: (state: State) => string
+  readonly expandedStates: number
+  readonly maxDepthReached: number
+  readonly stopReason?: StopReason
+  readonly unusedActions: readonly string[]
+  readonly errors: readonly ModelViolation<State>[]
+  readonly durationMs: number
+}
+
+function exploreStateGraph<State>(
+  spec: ModelSpec<State>,
+  hooks?: ExploreHooks<State>,
+): ExploreResult<State> {
   const started = performance.now()
-  const maxStates = spec.maxStates ?? 10_000
-  const maxDepth = spec.maxDepth ?? Number.POSITIVE_INFINITY
+  const maxStates = hooks?.maxStatesOverride ?? spec.maxStates ?? 10_000
+  const maxDepth = hooks?.maxDepthOverride ?? spec.maxDepth ?? Number.POSITIVE_INFINITY
   const detectMutation = spec.detectMutation ?? true
   const actionNames = Object.keys(spec.actions)
-  const checkDeadlocks = shouldCheckDeadlocks(spec)
-  const violations: ModelViolation<State>[] = []
-  const notes: string[] = []
-  const skipped: SkippedProperty[] = []
+  const collapsed = spec.key !== undefined || spec.view !== undefined
   const nodes: Node<State>[] = []
-  let transitions = 0
+  const edges: Edge<State>[] = []
+  const outEdges: Edge<State>[][] = []
+  const initNodeIds: number[] = []
+  const errors: ModelViolation<State>[] = []
   let expandedStates = 0
   let maxDepthReached = 0
   let unusedActions: string[] = []
   const bounds: { stopReason?: StopReason } = {}
 
-  const reachedTargets = new Set<string>()
-  const erroredReachables = new Set<string>()
-  const brokenTransitions = new Set<string>()
-  const transitionEntries = Object.entries(spec.transitions ?? {})
-  const reachableEntries = Object.entries(spec.reachable ?? {})
-
   const recordError = (violation: ModelViolation<State>) => {
     bounds.stopReason = 'error'
-    violations.push(violation)
+    errors.push(violation)
+    hooks?.onError?.(violation)
   }
 
-  const populateSkipped = () => {
-    if (bounds.stopReason === undefined || skipped.length > 0) return
+  const keyOf = spec.key
+    ? spec.key
+    : spec.view
+      ? (state: State) => canonicalKey(spec.view!(state))
+      : (state: State) => canonicalKey(state)
 
-    if (transitions === 0) {
-      for (const [name] of transitionEntries) {
-        if (!brokenTransitions.has(name)) {
-          skipped.push({ section: 'transition', property: name })
-        }
-      }
-    }
+  let weakFair: string[] = []
+  let strongFair: string[] = []
 
-    if (checkDeadlocks && expandedStates === 0) {
-      skipped.push({ section: 'deadlock', property: 'no deadlocks' })
-    }
-
-    for (const [name] of reachableEntries) {
-      if (!reachedTargets.has(name) && !erroredReachables.has(name)) {
-        skipped.push({ section: 'reachable', property: name })
-      }
-    }
-
-    for (const name of Object.keys(spec.canReach ?? {})) {
-      skipped.push({ section: 'can-reach', property: name })
-    }
-
-    for (const name of Object.keys(spec.eventually ?? {})) {
-      skipped.push({ section: 'eventually', property: name })
-    }
-
-    for (const name of Object.keys(spec.leadsTo ?? {})) {
-      skipped.push({ section: 'leads-to', property: name })
-    }
-  }
-
-  const finalize = (): ModelReport<State> => {
-    populateSkipped()
-    const status: ModelReport<State>['status'] =
-      bounds.stopReason === undefined
-        ? 'exhaustive'
-        : bounds.stopReason === 'error'
-          ? 'incomplete'
-          : 'bounded'
-    const states = nodes.length
-
-    return {
-      ok: violations.length === 0,
-      status,
-      ...(bounds.stopReason ? { stopReason: bounds.stopReason } : {}),
-      states,
-      expandedStates,
-      transitions,
-      maxDepthReached,
-      durationMs: Math.round(performance.now() - started),
-      unusedActions,
-      skipped,
-      violations,
-      notes,
-      format(options?: FormatViolationOptions) {
-        if (violations.length === 0) {
-          const scope =
-            status === 'exhaustive'
-              ? `exhaustive (${states} states, ${transitions} transitions)`
-              : `${status} at ${bounds.stopReason} (${states} states, ${transitions} transitions)`
-          return `Model passed: ${scope}`
-        }
-
-        return violations
-          .map((v) => formatViolation(v, { states, transitions, ...options }))
-          .join('\n\n')
-      },
-    }
-  }
+  const finalize = (): ExploreResult<State> => ({
+    nodes,
+    edges,
+    outEdges,
+    initNodeIds,
+    actionNames,
+    weakFair,
+    strongFair,
+    collapsed,
+    keyOf,
+    expandedStates,
+    maxDepthReached,
+    ...(bounds.stopReason !== undefined ? { stopReason: bounds.stopReason } : {}),
+    unusedActions,
+    errors,
+    durationMs: Math.round(performance.now() - started),
+  })
 
   if (!Number.isInteger(maxStates) || maxStates < 1) {
     recordError({
@@ -1338,16 +1341,10 @@ export function checkModel<State>(spec: ModelSpec<State>): ModelReport<State> {
     return [...raw]
   }
 
-  const weakFair = resolveFairList('fair', spec.fair)
-  const strongFair = resolveFairList('strongFair', spec.strongFair)
+  weakFair = resolveFairList('fair', spec.fair)
+  strongFair = resolveFairList('strongFair', spec.strongFair)
 
-  if (violations.length > 0) return finalize()
-
-  const keyOf = spec.key
-    ? spec.key
-    : spec.view
-      ? (state: State) => canonicalKey(spec.view!(state))
-      : (state: State) => canonicalKey(state)
+  if (errors.length > 0) return finalize()
 
   const computeMutationBaseline = (
     state: State,
@@ -1390,12 +1387,11 @@ export function checkModel<State>(spec: ModelSpec<State>): ModelReport<State> {
     return finalize()
   }
 
-  const outEdges: Edge[][] = []
   const seen = new Map<string, number>()
   const queue: number[] = []
-  const brokenInvariants = new Set<string>()
   const firedActions = new Set<string>()
-  const invariantEntries = Object.entries(spec.invariants ?? {})
+  const erroredActions = new Set<string>()
+  let hitMaxStates = false
 
   const unwrapOutcome = (
     item: State | LabeledStep<State>,
@@ -1418,93 +1414,16 @@ export function checkModel<State>(spec: ModelSpec<State>): ModelReport<State> {
     return { ok: true, state, ...(stepLabel !== undefined ? { stepLabel } : {}) }
   }
 
-  const checkStateProperties = (node: Node<State>) => {
-    for (const [name, pred] of invariantEntries) {
-      if (brokenInvariants.has(name)) continue
-      let passed = false
-      let threw: unknown
-
-      try {
-        passed = pred(node.state)
-      } catch (error) {
-        threw = error
-      }
-
-      if (threw !== undefined || !passed) {
-        brokenInvariants.add(name)
-        violations.push({
-          kind: threw !== undefined ? 'invariant-error' : 'invariant',
-          section: 'invariant',
-          property: name,
-          message:
-            threw !== undefined
-              ? `invariant "${name}" threw: ${errorMessage(threw)}`
-              : `invariant "${name}" violated`,
-          trace: traceTo(nodes, node.id),
-        })
-      }
-    }
-
-    for (const [name, pred] of reachableEntries) {
-      if (reachedTargets.has(name) || erroredReachables.has(name)) continue
-
-      try {
-        if (pred(node.state)) reachedTargets.add(name)
-      } catch (error) {
-        erroredReachables.add(name)
-        violations.push({
-          kind: 'reachable-error',
-          section: 'reachable',
-          property: name,
-          message: `reachable "${name}" threw: ${errorMessage(error)}`,
-          trace: traceTo(nodes, node.id),
-        })
-      }
-    }
-  }
-
-  const checkTransitionProperties = (
-    fromNode: Node<State>,
-    toState: State,
-    action: string,
-    label: string,
-  ) => {
-    for (const [name, pred] of transitionEntries) {
-      if (brokenTransitions.has(name)) continue
-      let passed = false
-      let threw: unknown
-
-      try {
-        passed = pred(fromNode.state, toState, action, label)
-      } catch (error) {
-        threw = error
-      }
-
-      if (threw !== undefined || !passed) {
-        brokenTransitions.add(name)
-        violations.push({
-          kind: threw !== undefined ? 'transition-error' : 'transition',
-          section: 'transition',
-          property: name,
-          message:
-            threw !== undefined
-              ? `transition "${name}" threw: ${errorMessage(threw)}`
-              : `transition "${name}" violated`,
-          trace: [...traceTo(nodes, fromNode.id), { action: label, state: toState }],
-        })
-      }
-    }
-  }
-
-  let hitMaxStates = false
-
   const addState = (
     state: State,
     depth: number,
     parent: number,
-    parentAction?: string,
+    parentEdgeId: number,
+    initIndex: number,
+    initLabel: string | undefined,
+    parentAction: string | undefined,
   ):
-    | { kind: 'ok'; id: number }
+    | { kind: 'ok'; id: number; isNew: boolean }
     | { kind: 'pruned' }
     | { kind: 'maxStates' }
     | { kind: 'error' } => {
@@ -1540,7 +1459,7 @@ export function checkModel<State>(spec: ModelSpec<State>): ModelReport<State> {
     }
 
     const existing = seen.get(key)
-    if (existing !== undefined) return { kind: 'ok', id: existing }
+    if (existing !== undefined) return { kind: 'ok', id: existing, isNew: false }
 
     if (nodes.length >= maxStates) {
       hitMaxStates = true
@@ -1553,16 +1472,20 @@ export function checkModel<State>(spec: ModelSpec<State>): ModelReport<State> {
     const node: Node<State> = {
       id,
       state,
+      key,
       ...(mutationBaseline !== undefined ? { mutationBaseline } : {}),
       depth,
       parent,
+      parentEdgeId,
+      initIndex,
+      ...(initLabel !== undefined ? { initLabel } : {}),
       ...(parentAction !== undefined ? { parentAction } : {}),
     }
     nodes.push(node)
     outEdges.push([])
     seen.set(key, id)
     if (depth > maxDepthReached) maxDepthReached = depth
-    checkStateProperties(node)
+    hooks?.onState?.(node, nodes)
 
     if (depth < maxDepth) {
       queue.push(id)
@@ -1570,21 +1493,24 @@ export function checkModel<State>(spec: ModelSpec<State>): ModelReport<State> {
       bounds.stopReason ??= 'maxDepth'
     }
 
-    return { kind: 'ok', id }
+    return { kind: 'ok', id, isNew: true }
   }
 
   let initPruned = false
 
-  for (const item of initialItems) {
+  for (let i = 0; i < initialItems.length; i++) {
+    const item = initialItems[i]!
     const unwrapped = unwrapOutcome(item, -1)
     if (!unwrapped.ok) continue
     const label = unwrapped.stepLabel !== undefined ? `[init:${unwrapped.stepLabel}]` : undefined
-    const added = addState(unwrapped.state, 0, -1, label)
-    if (added.kind === 'pruned') initPruned = true
-    if (added.kind === 'maxStates') break
+    const added = addState(unwrapped.state, 0, -1, -1, i, unwrapped.stepLabel, label)
+
+    if (added.kind === 'ok' && added.isNew) initNodeIds.push(added.id)
+    else if (added.kind === 'pruned') initPruned = true
+    else if (added.kind === 'maxStates') break
   }
 
-  if (nodes.length === 0 && violations.length === 0 && initPruned) {
+  if (nodes.length === 0 && errors.length === 0 && initPruned) {
     recordError({
       kind: 'empty-init',
       message: 'init() produced no states satisfying constraint',
@@ -1592,11 +1518,6 @@ export function checkModel<State>(spec: ModelSpec<State>): ModelReport<State> {
     })
     return finalize()
   }
-
-  let head = 0
-  let foundDeadlock = false
-  let terminalErrored = false
-  const erroredActions = new Set<string>()
 
   const checkInputMutated = (node: Node<State>, actionName: string): boolean => {
     if (!detectMutation || node.mutationBaseline === undefined) return false
@@ -1618,6 +1539,8 @@ export function checkModel<State>(spec: ModelSpec<State>): ModelReport<State> {
     })
     return true
   }
+
+  let head = 0
 
   while (head < queue.length && !hitMaxStates) {
     const u = queue[head++]!
@@ -1649,12 +1572,12 @@ export function checkModel<State>(spec: ModelSpec<State>): ModelReport<State> {
       }
 
       if (checkInputMutated(node, actionName)) return finalize()
-
       if (result === undefined) continue
 
       const outputs = isBranch<State>(result) ? result.items : [result]
 
-      for (const item of outputs) {
+      for (let branchIndex = 0; branchIndex < outputs.length; branchIndex++) {
+        const item = outputs[branchIndex]!
         const unwrapped = unwrapOutcome(item, u, actionName)
 
         if (!unwrapped.ok) {
@@ -1664,7 +1587,8 @@ export function checkModel<State>(spec: ModelSpec<State>): ModelReport<State> {
 
         const label =
           unwrapped.stepLabel !== undefined ? `${actionName}(${unwrapped.stepLabel})` : actionName
-        const added = addState(unwrapped.state, node.depth + 1, u, label)
+        const nextEdgeId = edges.length
+        const added = addState(unwrapped.state, node.depth + 1, u, nextEdgeId, -1, undefined, label)
 
         if (added.kind === 'maxStates') {
           actionStopped = true
@@ -1683,9 +1607,19 @@ export function checkModel<State>(spec: ModelSpec<State>): ModelReport<State> {
         }
 
         firedActions.add(actionName)
-        checkTransitionProperties(node, unwrapped.state, actionName, label)
-        outEdges[u]!.push({ from: u, to: added.id, action: actionName, label })
-        transitions++
+        hooks?.onTransition?.(node, unwrapped.state, actionName, label, nodes)
+        const edge: Edge<State> = {
+          id: nextEdgeId,
+          from: u,
+          to: added.id,
+          action: actionName,
+          ...(unwrapped.stepLabel !== undefined ? { stepLabel: unwrapped.stepLabel } : {}),
+          label,
+          branchIndex,
+          ...(collapsed && !added.isNew ? { concreteNext: unwrapped.state } : {}),
+        }
+        edges.push(edge)
+        outEdges[u]!.push(edge)
       }
 
       if (actionStopped) break
@@ -1693,49 +1627,154 @@ export function checkModel<State>(spec: ModelSpec<State>): ModelReport<State> {
 
     if (!actionStopped) {
       expandedStates++
-
-      if (
-        checkDeadlocks &&
-        !foundDeadlock &&
-        !terminalErrored &&
-        !hadPrunedOrErroredEdge &&
-        outEdges[u]!.length === 0
-      ) {
-        let isAllowedTerminal = false
-
-        if (spec.terminal) {
-          try {
-            isAllowedTerminal = spec.terminal(node.state)
-          } catch (error) {
-            terminalErrored = true
-            recordError({
-              kind: 'terminal-error',
-              message: `terminal() threw: ${errorMessage(error)}`,
-              trace: traceTo(nodes, u),
-            })
-            continue
-          }
-        }
-
-        if (!isAllowedTerminal) {
-          foundDeadlock = true
-          violations.push({
-            kind: 'deadlock',
-            message: 'deadlock: reached a non-terminal state with no enabled actions',
-            trace: traceTo(nodes, u),
-          })
-        }
-      }
+      hooks?.onExpanded?.(node, hadPrunedOrErroredEdge, outEdges[u]!.length, nodes, recordError)
     }
   }
 
-  const exhaustive = bounds.stopReason === undefined
+  if (bounds.stopReason === undefined) {
+    unusedActions = actionNames.filter((name) => !firedActions.has(name))
+  }
+
+  return finalize()
+}
+
+export function checkModel<State>(spec: ModelSpec<State>): ModelReport<State> {
+  const started = performance.now()
+  const checkDeadlocks = shouldCheckDeadlocks(spec)
+  const violations: ModelViolation<State>[] = []
+  const notes: string[] = []
+  const skipped: SkippedProperty[] = []
+  const brokenInvariants = new Set<string>()
+  const reachedTargets = new Set<string>()
+  const erroredReachables = new Set<string>()
+  const brokenTransitions = new Set<string>()
+  const invariantEntries = Object.entries(spec.invariants ?? {})
+  const transitionEntries = Object.entries(spec.transitions ?? {})
+  const reachableEntries = Object.entries(spec.reachable ?? {})
+  let foundDeadlock = false
+  let terminalErrored = false
+
+  const explored = exploreStateGraph(spec, {
+    onError: (violation) => {
+      violations.push(violation)
+    },
+    onState: (node, nodes) => {
+      for (const [name, pred] of invariantEntries) {
+        if (brokenInvariants.has(name)) continue
+        let passed = false
+        let threw: unknown
+
+        try {
+          passed = pred(node.state)
+        } catch (error) {
+          threw = error
+        }
+
+        if (threw !== undefined || !passed) {
+          brokenInvariants.add(name)
+          violations.push({
+            kind: threw !== undefined ? 'invariant-error' : 'invariant',
+            section: 'invariant',
+            property: name,
+            message:
+              threw !== undefined
+                ? `invariant "${name}" threw: ${errorMessage(threw)}`
+                : `invariant "${name}" violated`,
+            trace: traceTo(nodes, node.id),
+          })
+        }
+      }
+
+      for (const [name, pred] of reachableEntries) {
+        if (reachedTargets.has(name) || erroredReachables.has(name)) continue
+
+        try {
+          if (pred(node.state)) reachedTargets.add(name)
+        } catch (error) {
+          erroredReachables.add(name)
+          violations.push({
+            kind: 'reachable-error',
+            section: 'reachable',
+            property: name,
+            message: `reachable "${name}" threw: ${errorMessage(error)}`,
+            trace: traceTo(nodes, node.id),
+          })
+        }
+      }
+    },
+    onTransition: (fromNode, toState, action, label, nodes) => {
+      for (const [name, pred] of transitionEntries) {
+        if (brokenTransitions.has(name)) continue
+        let passed = false
+        let threw: unknown
+
+        try {
+          passed = pred(fromNode.state, toState, action, label)
+        } catch (error) {
+          threw = error
+        }
+
+        if (threw !== undefined || !passed) {
+          brokenTransitions.add(name)
+          violations.push({
+            kind: threw !== undefined ? 'transition-error' : 'transition',
+            section: 'transition',
+            property: name,
+            message:
+              threw !== undefined
+                ? `transition "${name}" threw: ${errorMessage(threw)}`
+                : `transition "${name}" violated`,
+            trace: [...traceTo(nodes, fromNode.id), { action: label, state: toState }],
+          })
+        }
+      }
+    },
+    onExpanded: (node, hadPrunedOrErroredEdge, outEdgeCount, nodes, recordError) => {
+      if (
+        !checkDeadlocks ||
+        foundDeadlock ||
+        terminalErrored ||
+        hadPrunedOrErroredEdge ||
+        outEdgeCount !== 0
+      ) {
+        return
+      }
+
+      let isAllowedTerminal = false
+
+      if (spec.terminal) {
+        try {
+          isAllowedTerminal = spec.terminal(node.state)
+        } catch (error) {
+          terminalErrored = true
+          recordError({
+            kind: 'terminal-error',
+            message: `terminal() threw: ${errorMessage(error)}`,
+            trace: traceTo(nodes, node.id),
+          })
+          return
+        }
+      }
+
+      if (!isAllowedTerminal) {
+        foundDeadlock = true
+        violations.push({
+          kind: 'deadlock',
+          message: 'deadlock: reached a non-terminal state with no enabled actions',
+          trace: traceTo(nodes, node.id),
+        })
+      }
+    },
+  })
+
+  const { nodes, edges, outEdges, expandedStates, maxDepthReached, weakFair, strongFair } = explored
+  const transitions = edges.length
+  const stopReason = explored.stopReason
+  const exhaustive = stopReason === undefined
 
   if (exhaustive) {
-    unusedActions = actionNames.filter((name) => !firedActions.has(name))
-
-    if (unusedActions.length > 0) {
-      notes.push(`unused actions (never enabled): ${unusedActions.join(', ')}`)
+    if (explored.unusedActions.length > 0) {
+      notes.push(`unused actions (never enabled): ${explored.unusedActions.join(', ')}`)
     }
 
     for (const [name] of reachableEntries) {
@@ -1782,11 +1821,40 @@ export function checkModel<State>(spec: ModelSpec<State>): ModelReport<State> {
       if (violation) violations.push(violation)
     }
   } else {
-    populateSkipped()
+    if (transitions === 0) {
+      for (const [name] of transitionEntries) {
+        if (!brokenTransitions.has(name)) {
+          skipped.push({ section: 'transition', property: name })
+        }
+      }
+    }
+
+    if (checkDeadlocks && expandedStates === 0) {
+      skipped.push({ section: 'deadlock', property: 'no deadlocks' })
+    }
+
+    for (const [name] of reachableEntries) {
+      if (!reachedTargets.has(name) && !erroredReachables.has(name)) {
+        skipped.push({ section: 'reachable', property: name })
+      }
+    }
+
+    for (const name of Object.keys(spec.canReach ?? {})) {
+      skipped.push({ section: 'can-reach', property: name })
+    }
+
+    for (const name of Object.keys(spec.eventually ?? {})) {
+      skipped.push({ section: 'eventually', property: name })
+    }
+
+    for (const name of Object.keys(spec.leadsTo ?? {})) {
+      skipped.push({ section: 'leads-to', property: name })
+    }
+
     notes.push(
-      bounds.stopReason === 'error'
+      stopReason === 'error'
         ? `incomplete: exploration stopped due to an error (${nodes.length} states, ${expandedStates} expanded)`
-        : `bounded: stopped at ${bounds.stopReason} (${nodes.length} states, ${expandedStates} expanded)`,
+        : `bounded: stopped at ${stopReason} (${nodes.length} states, ${expandedStates} expanded)`,
     )
 
     if (skipped.length > 0) {
@@ -1796,7 +1864,37 @@ export function checkModel<State>(spec: ModelSpec<State>): ModelReport<State> {
     }
   }
 
-  return finalize()
+  const status: ModelReport<State>['status'] =
+    stopReason === undefined ? 'exhaustive' : stopReason === 'error' ? 'incomplete' : 'bounded'
+  const states = nodes.length
+
+  return {
+    ok: violations.length === 0,
+    status,
+    ...(stopReason ? { stopReason } : {}),
+    states,
+    expandedStates,
+    transitions,
+    maxDepthReached,
+    durationMs: Math.round(performance.now() - started),
+    unusedActions: explored.unusedActions,
+    skipped,
+    violations,
+    notes,
+    format(options?: FormatViolationOptions) {
+      if (violations.length === 0) {
+        const scope =
+          status === 'exhaustive'
+            ? `exhaustive (${states} states, ${transitions} transitions)`
+            : `${status} at ${stopReason} (${states} states, ${transitions} transitions)`
+        return `Model passed: ${scope}`
+      }
+
+      return violations
+        .map((v) => formatViolation(v, { states, transitions, ...options }))
+        .join('\n\n')
+    },
+  }
 }
 
 export function assertModel<State>(
@@ -1991,3 +2089,278 @@ export const model: Model = Object.assign(registerVitestModel('run'), {
   skip: registerVitestModel('skip'),
   only: registerVitestModel('only'),
 })
+
+export interface ReplayInitContext<State> {
+  readonly initIndex: number
+  readonly initLabel?: string
+  readonly label?: string
+  readonly state: State
+}
+
+export interface ReplayStepContext<State> {
+  readonly stepIndex: number
+  readonly action: string
+  readonly stepLabel?: string
+  readonly label: string
+  readonly branchIndex: number
+  readonly prev: State
+  readonly next: State
+}
+
+export interface ReplayObserveContext<State> {
+  readonly stepIndex: number
+  readonly expected: State
+  readonly action?: string
+  readonly stepLabel?: string
+  readonly label?: string
+}
+
+export interface DirectImplementationAdapter<State, Impl> {
+  create: (initialState: State, context: ReplayInitContext<State>) => Impl | Promise<Impl>
+  execute: (impl: Impl, step: ReplayStepContext<State>) => void | Promise<void>
+  observe: (impl: Impl, context: ReplayObserveContext<State>) => State | Promise<State>
+  project?: undefined
+  equals?: ((expected: State, observed: State) => boolean) | undefined
+  dispose?: ((impl: Impl) => void | Promise<void>) | undefined
+}
+
+export interface ProjectedImplementationAdapter<State, Impl, Observed> {
+  create: (initialState: State, context: ReplayInitContext<State>) => Impl | Promise<Impl>
+  execute: (impl: Impl, step: ReplayStepContext<State>) => void | Promise<void>
+  observe: (impl: Impl, context: ReplayObserveContext<State>) => Observed | Promise<Observed>
+  project: (state: State) => Observed
+  equals?: ((expected: Observed, observed: Observed) => boolean) | undefined
+  dispose?: ((impl: Impl) => void | Promise<void>) | undefined
+}
+
+export type ImplementationAdapter<State, Impl, Observed = State> =
+  | DirectImplementationAdapter<State, Impl>
+  | ProjectedImplementationAdapter<State, Impl, Observed>
+
+export interface CheckImplementationOptions {
+  maxHistories?: number | undefined
+  maxSteps?: number | undefined
+  maxHistoryLength?: number | undefined
+  maxStates?: number | undefined
+  maxDepth?: number | undefined
+  extraHistories?: number | undefined
+  seed?: number | undefined
+  shrink?: boolean | undefined
+  maxShrinkAttempts?: number | undefined
+  stopOnFailure?: boolean | undefined
+}
+
+export interface AssertImplementationOptions extends CheckImplementationOptions {
+  strict?: boolean | undefined
+}
+
+export type ReplayFailureKind =
+  | 'create-error'
+  | 'execute-error'
+  | 'observe-error'
+  | 'project-error'
+  | 'equals-error'
+  | 'dispose-error'
+  | 'state-mismatch'
+
+export type ReplayStopReason =
+  | 'maxHistories'
+  | 'maxSteps'
+  | 'maxHistoryLength'
+  | 'failure'
+  | 'model-incomplete'
+  | 'config-error'
+
+export interface ReplayTraceStep<State, Observed = State> {
+  readonly stepIndex: number
+  readonly action?: string
+  readonly stepLabel?: string
+  readonly label?: string
+  readonly branchIndex?: number
+  readonly modelState: State
+  readonly expected?: Observed
+  readonly observed?: Observed
+}
+
+export interface ReplayShrinkInfo {
+  readonly attempted: boolean
+  readonly shrunk: boolean
+  readonly originalLength: number
+  readonly shrunkLength: number
+  readonly attempts: number
+  readonly hitLimit: boolean
+}
+
+export interface ReplayFailure<State, Observed = State> {
+  readonly kind: ReplayFailureKind
+  readonly message: string
+  readonly signature: string
+  readonly stepIndex: number
+  readonly action?: string
+  readonly stepLabel?: string
+  readonly label?: string
+  readonly expected?: Observed
+  readonly observed?: Observed
+  readonly diff?: string
+  readonly disposeError?: string
+  readonly history: readonly ReplayTraceStep<State, Observed>[]
+  readonly shrink: ReplayShrinkInfo
+}
+
+export interface ReplayModelSummary {
+  readonly status: 'exhaustive' | 'bounded' | 'incomplete'
+  readonly stopReason?: StopReason
+  readonly states: number
+  readonly expandedStates: number
+  readonly transitions: number
+  readonly initStates: number
+  readonly maxDepthReached: number
+  readonly durationMs: number
+  readonly collapsed: boolean
+  readonly unusedActions: readonly string[]
+}
+
+export interface ReplayCoverage {
+  readonly histories: number
+  readonly shortestHistories: number
+  readonly extraHistories: number
+  readonly steps: number
+  readonly maxHistoryLengthReached: number
+  readonly initStates: number
+  readonly totalModelInitStates: number
+  readonly states: number
+  readonly totalModelStates: number
+  readonly transitions: number
+  readonly totalModelTransitions: number
+  readonly actions: readonly string[]
+  readonly uncoveredActions: readonly string[]
+  readonly totalActions: number
+}
+
+export interface ReplayStatusSummary {
+  readonly status: 'complete' | 'bounded' | 'stopped' | 'incomplete'
+  readonly stopReason?: ReplayStopReason
+  readonly durationMs: number
+}
+
+export interface FormatReplayOptions {
+  fullStates?: boolean | undefined
+}
+
+export interface ImplementationReport<State, Observed = State> {
+  readonly ok: boolean
+  readonly model: ReplayModelSummary
+  readonly replay: ReplayStatusSummary
+  readonly coverage: ReplayCoverage
+  readonly modelErrors: readonly ModelViolation<State>[]
+  readonly failures: readonly ReplayFailure<State, Observed>[]
+  readonly notes: readonly string[]
+  format(options?: FormatReplayOptions): string
+}
+
+export class ImplementationViolationError<State = unknown, Observed = State> extends Error {
+  declare readonly report: ImplementationReport<State, Observed>
+  declare readonly failure: ReplayFailure<State, Observed> | undefined
+
+  constructor(
+    message: string,
+    report: ImplementationReport<State, Observed>,
+    failure?: ReplayFailure<State, Observed>,
+  ) {
+    super(message)
+    this.name = 'ImplementationViolation'
+    Object.defineProperty(this, 'report', { value: report, enumerable: false })
+    Object.defineProperty(this, 'failure', { value: failure, enumerable: false })
+  }
+}
+
+const replayInternals: ReplayInternals = {
+  isBranch,
+  isLabeledStep,
+  isPlainObject,
+  canonicalKey,
+  sameValue,
+  formatValue,
+  formatStateDiff,
+  errorMessage,
+  exploreStateGraph: (spec, maxStatesOverride, maxDepthOverride) =>
+    exploreStateGraph(spec, { maxStatesOverride, maxDepthOverride }),
+}
+
+export function formatReplayFailure<State, Observed = State>(
+  failure: ReplayFailure<State, Observed>,
+  options?: FormatReplayOptions,
+): string {
+  return formatReplayFailureImpl(failure, replayInternals, options)
+}
+
+export function checkImplementation<State, Impl>(
+  spec: ModelSpec<State>,
+  adapter: DirectImplementationAdapter<State, Impl>,
+  options?: CheckImplementationOptions,
+): Promise<ImplementationReport<State, State>>
+export function checkImplementation<State, Impl, Observed>(
+  spec: ModelSpec<State>,
+  adapter: ProjectedImplementationAdapter<State, Impl, Observed>,
+  options?: CheckImplementationOptions,
+): Promise<ImplementationReport<State, Observed>>
+export function checkImplementation<State, Impl, Observed = State>(
+  spec: ModelSpec<State>,
+  adapter: ImplementationAdapter<State, Impl, Observed>,
+  options?: CheckImplementationOptions,
+): Promise<ImplementationReport<State, Observed>> {
+  return runCheckImplementation(spec, adapter, options, replayInternals)
+}
+
+function strictImplementationMessage<State, Observed>(
+  report: ImplementationReport<State, Observed>,
+): string {
+  const parts: string[] = []
+
+  if (report.model.status !== 'exhaustive') {
+    const detail =
+      report.model.status === 'incomplete'
+        ? 'model exploration stopped due to an error'
+        : `model exploration hit ${report.model.stopReason} at ${report.model.states} states`
+    parts.push(detail)
+  }
+
+  if (report.replay.status !== 'complete') {
+    parts.push(
+      `concrete replay was ${report.replay.status} (${report.replay.stopReason}) covering ${report.coverage.states}/${report.coverage.totalModelStates} states and ${report.coverage.transitions}/${report.coverage.totalModelTransitions} transitions`,
+    )
+  }
+
+  return `Implementation check did not achieve full coverage (${parts.join('; ')}); strict mode requires both exhaustive model exploration and complete replay coverage`
+}
+
+export async function assertImplementation<State, Impl>(
+  spec: ModelSpec<State>,
+  adapter: DirectImplementationAdapter<State, Impl>,
+  options?: AssertImplementationOptions,
+): Promise<ImplementationReport<State, State>>
+export async function assertImplementation<State, Impl, Observed>(
+  spec: ModelSpec<State>,
+  adapter: ProjectedImplementationAdapter<State, Impl, Observed>,
+  options?: AssertImplementationOptions,
+): Promise<ImplementationReport<State, Observed>>
+export async function assertImplementation<State, Impl, Observed = State>(
+  spec: ModelSpec<State>,
+  adapter: ImplementationAdapter<State, Impl, Observed>,
+  options?: AssertImplementationOptions,
+): Promise<ImplementationReport<State, Observed>> {
+  const report = await runCheckImplementation(spec, adapter, options, replayInternals)
+
+  if (!report.ok) {
+    throw new ImplementationViolationError(report.format(), report, report.failures[0])
+  }
+
+  if (
+    options?.strict &&
+    (report.model.status !== 'exhaustive' || report.replay.status !== 'complete')
+  ) {
+    throw new ImplementationViolationError(strictImplementationMessage(report), report)
+  }
+
+  return report
+}

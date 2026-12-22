@@ -56,7 +56,8 @@
     "tag": "beta"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.build.json --removeComments --declaration false && tsc -p tsconfig.build.json --emitDeclarationOnly",
+    "build": "tsc -p tsconfig.build.json && node scripts/compact.mjs",
+    "build:debug": "tsc -p tsconfig.build.json",
     "typecheck": "tsc --noEmit",
     "proof": "npm run build --silent && node dist/cli.js",
     "test": "npm run build --silent && node --test test/*.test.ts",
@@ -73,6 +74,7 @@
     "@types/node": "^26.6.6",
     "oxfmt": "0.79.0",
     "oxlint": "1.94.0",
+    "rolldown": "1.2.19",
     "tsrs": "7.1.0-beta.tsrs3",
     "typescript": "7.0.2",
     "vitest": "^5.1.1"

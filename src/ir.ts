@@ -82,6 +82,7 @@ export interface Binder {
 }
 
 export type ObligationKind =
+  | 'requires'
   | 'expect'
   | 'unreachable'
   | 'falloff'
@@ -96,6 +97,7 @@ export type ObligationKind =
   | 'round'
 
 export interface Obligation {
+  precondition?: string
   kind: ObligationKind
   guard: Expr
   claim: Expr

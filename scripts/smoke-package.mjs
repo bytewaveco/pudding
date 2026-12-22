@@ -112,13 +112,14 @@ law("FALSE: quantity is ignored", domain<Item>(), item => {
 
     if (name === 'typescript') {
       const skill = spawnSync('npx', ['pudding', 'skill'], { cwd: project, encoding: 'utf8' })
+
       if (skill.status !== 0 || !/^---\r?\nname: pudding\r?\n/.test(skill.stdout))
         fail(`npx pudding skill failed (exit ${skill.status}): ${skill.stderr}`)
 
       writeFileSync(
         join(project, 'src', 'types-check.ts'),
-        `import type { Config, Integer } from "@bytewaveco/pudding"
-import { assertModel, branch, checkModel, model, step, type ModelReport, type ModelSpec } from "@bytewaveco/pudding/model"
+        `import { contract, domain, reference, type Config, type Integer } from "@bytewaveco/pudding"
+import { assertModel, branch, checkImplementation, checkModel, model, step, type ModelReport, type ModelSpec } from "@bytewaveco/pudding/model"
 import { createWatchSession, run, type WatchSession } from "@bytewaveco/pudding/runner"
 import { pudding, type PuddingPluginOptions } from "@bytewaveco/pudding/vitest"
 export const session: WatchSession = createWatchSession()
@@ -137,6 +138,14 @@ export const modelSpec: ModelSpec<{ n: number }> = {
 export const modelReport: ModelReport<{ n: number }> = checkModel(modelSpec)
 export const assertModelFn: typeof assertModel = assertModel
 export const modelFn: typeof model = model
+function double(x: bigint) { return x * 2n }
+contract("double",domain<[bigint]>(),double,{ requires: () => true, ensures: (r,x) => r === x+x })
+reference("addition",domain<bigint>(),double,x => x+x,{ using: [double] })
+export const replay = checkImplementation(modelSpec, {
+  create: (s) => ({ ...s }),
+  execute: (impl) => { impl.n++ },
+  observe: (impl) => ({ ...impl }),
+})
 `,
       )
       const check = spawnSync(

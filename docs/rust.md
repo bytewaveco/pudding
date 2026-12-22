@@ -1,8 +1,22 @@
 # Pudding for Rust
 
-Pudding brings the same law-proving strategy to Rust crates as it provides to TypeScript: ordinary unannotated production functions in `src/`, laws written like `#[test]` functions next to unit tests, proved for every input by Lean 4, with automatic cross-checking and runtime fallback (`checked` / `sampled`) for constructs outside the supported subset.
+Write laws as ordinary Rust tests against existing functions. Run them with
+`cargo test` and prove them with `cargo pudding` and Lean 4.
 
-Everything compiles on **stable Rust**—no nightly toolchain or `rustc_private` dependency is required.
+## Quick start
+
+In a crate using stable Rust 1.88 or newer, install the CLI and add the test dependency.
+
+```sh
+cargo install cargo-pudding --version 0.1.0-beta.11 --locked
+cargo add --dev pudding@0.1.0-beta.11
+cargo pudding install-lean
+```
+
+Add a law under `tests/` and run `cargo pudding --strict`. The
+[agent skill](../crates/cargo-pudding/skills/pudding/SKILL.md#rust) includes
+a worked proof. The `skill` subcommand and `--receipt` are available in
+builds from this checkout.
 
 ## Workspace crates
 

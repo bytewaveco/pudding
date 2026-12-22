@@ -1,78 +1,100 @@
 ---
 name: pudding
-description: Write and verify Pudding laws, state-machine models, Lean 4 proof scripts, and CI verification receipts for TypeScript and Rust codebases.
+description: 'Write and review Pudding laws for TypeScript and Rust, diagnose counterexamples and unproved goals, and supply Lean 4 tactic proofs. Use for *.law.ts files, #[pudding::law] tests, or Pudding verification runs.'
 ---
 
-# Pudding Verification Skill
+# Writing Pudding laws and proofs
 
-Pudding proves laws about existing, unannotated TypeScript (`*.law.ts`) and Rust (`#[pudding::law]`) functions using Lean 4 (`--trust=0` + axiom audit), and verifies multi-step protocols with explicit-state model checking (`@bytewaveco/pudding/model` / `pudding::Model`).
+Start with the behavior the caller relies on. Import the existing function and
+write a property that would catch a plausible bug. For example, a page count
+must fit every item **and** leave the last page occupied. The first property
+alone accepts an extra empty page.
 
-## Core soundness rules
+Choose the domain from the API contract. Keep invalid inputs in scope when
+error handling is part of the behavior. Check that each guarded assertion can
+actually run. If a law fails, preserve the failing input while deciding whether
+the implementation or the requirement is wrong.
 
-1. **Never weaken a law or add vacuous guards to make a run pass.** If a law fails with a counterexample, fix the bug in the implementation or discuss the intended contract.
-2. **Never bypass checks to hide failures.** Do not drop `--strict`, add `--no-cross-check`, add `--no-check`, or use `law.skip` / `#[ignore]` to silence a failing or unproved law.
-3. **Never write `sorry`, `admit`, `native_decide`, `unsafe`, `partial`, `run_tac`, `by_elab`, `@[...]`, or `set_option debug.*` in `{ proof }` scripts.** Pudding rejects these preflight and audits `#print axioms` against `propext`, `Classical.choice`, and `Quot.sound` only.
-4. **Treat `checked` / `sampled` as execution, not proof.** A law is formally proved only when its status is `proved` (and in CI receipts, `verdict === "proved"` with zero `taints`).
+## TypeScript
 
-## TypeScript workflow (`@bytewaveco/pudding`)
+Put laws in `*.law.ts`. Import `domain`, `expect` and `law` from
+`@bytewaveco/pudding`. Use `Integer<Min, Max>` for bounded whole numbers,
+`bigint` for unbounded integers and a tuple for multiple inputs. Import the
+function under test from its module. In an ESM project, use a runtime-resolvable
+import such as `./pages.ts`.
 
-Write `*.law.ts` files next to production code without modifying or annotating production functions:
+Run `npx pudding --strict --reporter verbose`. A path fragment selects law
+files and `-t` matches law names by regular expression. For Vitest, use the
+`pudding()` plugin from `@bytewaveco/pudding/vitest`.
+
+## Rust
+
+Put `#[pudding::law]` functions in `tests/` or a `#[cfg(test)]` module.
+Use `assert!`, `assert_eq!` or `assert_ne!`. Choose primitive inputs for the
+full machine range, or dereference `pudding::UInt<MIN, MAX>` and
+`pudding::Int<MIN, MAX>` for bounded values. Check overflow, division by
+zero and signed minimum values. Use checked arithmetic only when it matches
+the intended behavior.
+
+Run `cargo pudding --strict --reporter verbose`. Use `-p` for a workspace
+package and `-t` for a name substring. `cargo test` runs laws natively.
+Use the Pudding CLI to establish proof status.
+
+## When automation stops
+
+- **Counterexample or panic** — reproduce the input and check the failing expression.
+- **Vacuous** — inspect guards and early returns for an unreachable assertion.
+- **Checked or sampled** — inspect the unsupported construct. Execution alone gives no Lean proof.
+- **Runtime disagreement** — keep the reproducer and investigate the translation or module resolution before trusting the result.
+- **Unproved** — inspect the generated goal. Failure to find a proof alone does not establish a bug.
+
+Use `npx pudding --emit laws.lean` or `cargo pudding --emit laws.lean`.
+Find the theorem for the failing assertion, including its binders, path
+conditions and arithmetic checks. Try a short tactic script against that
+exact goal. Save it on the law so regeneration preserves it.
+
+### TypeScript proof
 
 ```ts
-import { domain, expect, law, type Integer } from '@bytewaveco/pudding'
-import { pageCount } from './pages'
+import { domain, expect, law } from '@bytewaveco/pudding'
 
-type Items = Integer<1, 1_000_000>
-type PerPage = Integer<1, 100>
-
-law('every item is on a page', domain<[Items, PerPage]>(), ([items, perPage]) => {
-  expect(pageCount(items, perPage) * perPage >= items).toBe(true)
-})
+law(
+  'a product of positives is positive',
+  domain<[bigint, bigint]>(),
+  ([a, b]) => {
+    if (a > 0n && b > 0n) expect(a * b > 0n).toBe(true)
+  },
+  { proof: 'intro h; simp_all; exact Int.mul_pos h.1 h.2' },
+)
 ```
 
-- Prefer `Integer<Min, Max>` or `bigint` instead of plain `number` (which includes `NaN`, infinities, and fractions).
-- Use `pudding` CLI or Vitest (`pudding()` plugin from `@bytewaveco/pudding/vitest`):
-  - `npx pudding --strict --reporter verbose`
-  - `npx pudding --strict --receipt receipt.json`
-  - `npx pudding --emit laws.lean` to inspect generated Lean theorems.
-- For multi-step state machines and liveness (`eventually`, `leadsTo`, fairness), use `model` / `checkModel` from `@bytewaveco/pudding/model`.
+### Rust proof
 
-## Rust workflow (`cargo-pudding` + `pudding`)
-
-Write laws in `tests/` or `#[cfg(test)] mod laws` using `#[pudding::law]` and `#[derive(pudding::Domain)]`:
+This law covers products that fit in `i64`. The checked multiplication adds
+conditions to the generated goal, so `omega` extracts each positivity fact.
 
 ```rust
-use my_crate::pages::page_count;
-use pudding::{UInt, law};
-
-type Items = UInt<1, 1_000_000>;
-type PerPage = UInt<1, 100>;
-
-#[law(name = "every item is on a page")]
-fn every_item_is_on_a_page(items: Items, per_page: PerPage) {
-    assert!(page_count(*items, *per_page) * *per_page >= *items);
+#[pudding::law(proof = "intro h; simp_all; exact Int.mul_pos (by omega) (by omega)")]
+fn positive_product(a: i64, b: i64) {
+    if a > 0 && b > 0 {
+        match a.checked_mul(b) {
+            Some(p) => assert!(p > 0),
+            None => {}
+        }
+    }
 }
 ```
 
-- Run `cargo pudding --strict --reporter verbose` (or `cargo pudding --strict --receipt receipt.json`).
-- Use `cargo pudding --emit laws.lean` to inspect generated Lean obligations.
-- Use `pudding::Model` for explicit-state protocol/workflow checking.
+Keep scripts self-contained. Lean must close every goal using the permitted
+axioms. Avoid placeholders such as `sorry`, metaprogramming and options that
+bypass checking. Rerun the whole suite in strict mode with runtime checks
+enabled. Report warnings and any laws that did not reach `proved`.
 
-## Authoring Lean `{ proof }` scripts
+## Reviewing coverage
 
-Most laws are proved automatically (`decide +kernel` for small finite domains, `grind` + nonlinear fallbacks for large/unbounded domains). When a law reports *unproved* (common for nonlinear arithmetic or induction over recursive functions):
+Check the installed version's exports and `--help` before using these features.
 
-1. Emit the generated Lean file: `npx pudding --emit laws.lean` (or `cargo pudding --emit laws.lean`).
-2. Inspect the theorem signature and binder names (`x0`, `x1`, …) in `laws.lean`.
-3. Supply a minimal, self-contained tactic script via `{ proof: '...' }` (TS) or `#[law(proof = "...")]` (Rust).
-4. Allowed `set_option` targets inside scripts are limited to safe resource/tactic options (`maxRecDepth`, `maxHeartbeats`, `grind.*`, `omega.*`, `simp.*`, `pp.*`).
-5. Re-run with `--strict` and confirm the law lands in `proved` with zero errors.
-
-## CI verification receipts (`--receipt`)
-
-Pass `--receipt <path>` to emit a canonical `schema_version: 1` JSON receipt containing:
-
-- `verdict`: `"proved"` only when every law succeeded with zero `taints`; `"tainted"` when checks were weakened (`--no-cross-check`, `--no-check`, filtered run, `checked`/`sampled`/`skipped` laws, or warnings); `"failed"` otherwise.
-- `inputs`: SHA-256 digests (snapshotted as files are read) of law files, reached/indexed source files, and primary config/manifest files (`pudding.config.*` / `tsconfig.json` or `Cargo.toml`).
-- `authored_proofs`: inventory and SHA-256 digests of explicit `{ proof }` scripts used by successfully proved laws (omits failed or unproved laws).
-- `lean_trust_level`: `0` (Lean runs with `--trust=0`).
+- In TypeScript, compare against an independent oracle with `reference`. For a reusable bigint guarantee, declare a `contract` first in the same file. Its `ensures` takes the result first. Select both the contract and callers using `{ using: [fn] }`.
+- Review `npx pudding diff HEAD` for changed domains, guards and assertions. Use `npx pudding audit` on trusted code to find mutations the laws allow. Check survivors for equivalent behavior before adding requirements.
+- For multi-step behavior use `checkModel` from `@bytewaveco/pudding/model` or `pudding::Model`. When using `checkImplementation`, create a fresh instance per history. Report replay coverage separately from model exploration.
+- For CI, pass `--receipt receipt.json` on the full run where supported. Check the verdict and taints. Filtering, skipping laws or disabling checks can taint a receipt.

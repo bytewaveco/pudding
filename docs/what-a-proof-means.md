@@ -14,3 +14,12 @@ between the theorem and the code that runs.
 9. **Resource limits.** Proofs are about mathematical values and terminating evaluations. They do not rule out runtime resource exhaustion in JavaScript — such as running out of heap memory, exceeding maximum string or array lengths, or overflowing the JavaScript call stack on deeply recursive inputs (even when Lean proves the recursive function terminates).
 
 Note: `@bytewaveco/pudding/model` is separate from Lean proofs. It explores finite or bounded transition graphs by executing your TypeScript code at runtime and reports `exhaustive`, `bounded`, or `incomplete` rather than `proved`.
+
+With `using`, Pudding's translator also links a caller to the earlier
+contract for the same function declaration. Lean checks the contract against
+the body and checks caller obligations with fresh results constrained by
+the guarantees. Pudding checks the dependency verdict on every run, including
+cache hits. Only earlier guarantees can contribute to a call's precondition.
+Runtime comparison, reachability checks and counterexample search still use
+the concrete result. A failure to derive a theorem from a weak contract alone
+does not establish a counterexample.

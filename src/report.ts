@@ -54,6 +54,7 @@ export function format(
       )
     }
 
+    if (verbose && f.goal) lines.push(dim(`      ${f.obligation} goal: ${f.goal}`))
     if (f.detail) for (const line of f.detail.split('\n')) lines.push(dim(`      ${line}`))
   }
 

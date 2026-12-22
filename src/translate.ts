@@ -11,6 +11,7 @@ import {
   type SourceFile,
   type Type,
 } from './compiler.ts'
+import { Composition, type Contract } from './composition.ts'
 import * as ir from './ir.ts'
 
 import type { Binder, Expr, Obligation, ObligationKind, Scalar, Ty } from './ir.ts'
@@ -55,6 +56,7 @@ export interface LawInstance {
   binders: Binder[]
   arg: ArgShape | undefined
   obligations: Obligation[]
+  composed?: { abstract: Obligation[]; binders: Binder[] }
   defs?: ir.FnDef[]
 }
 
@@ -70,6 +72,7 @@ export interface Law {
   mentioned: Expr[]
   expectSites: Map<string, { file: string; line: number; column: number; text: string }>
   narrowed?: boolean
+  dependencies?: Law[]
   problem: ({ kind: 'unsupported' | 'invalid'; message: string } & Location) | undefined
 }
 
@@ -428,6 +431,7 @@ export class Translator {
   private freezes: { target: Stored; epoch: number }[] = []
   private readonly activeIterators = new Set<Stored>()
   private inThrowCheck = 0
+  private symbolicListDepth = 0
   private closuresCreated = 0
   private lambdaCounter = 0
   private compilingFns = new Map<
@@ -454,6 +458,9 @@ export class Translator {
     }
   >()
   private instance: LawInstance | undefined
+  private readonly contracts = new Map<Node, Contract>()
+  private using: Map<Node, Contract> | undefined
+  private composition: Composition | undefined
 
   constructor(program: Program, checker: Checker, moduleName: string) {
     this.program = program
@@ -462,6 +469,7 @@ export class Translator {
   }
 
   translateFile(file: SourceFile, selected: (name: string) => boolean = () => true): Law[] {
+    this.contracts.clear()
     this.reached.add(file.fileName)
     this.activeReached?.add(file.fileName)
     const deps = new Set<string>([file.fileName])
@@ -489,7 +497,9 @@ export class Translator {
 
   private testCall(
     node: N,
-  ): { kind: 'law' | 'describe'; modifier: string | undefined } | undefined {
+  ):
+    | { kind: 'law' | 'describe' | 'reference' | 'contract'; modifier: string | undefined }
+    | undefined {
     if (node?.kind !== K.CallExpression) return undefined
     let callee = node.expression
     let modifier: string | undefined
@@ -501,7 +511,9 @@ export class Translator {
 
     if (callee.kind !== K.Identifier) return undefined
     const name = this.libraryExport(callee)
-    return name === 'law' || name === 'describe' ? { kind: name, modifier } : undefined
+    return name === 'law' || name === 'describe' || name === 'reference' || name === 'contract'
+      ? { kind: name, modifier }
+      : undefined
   }
 
   private libraryExport(identifier: N): string | undefined {
@@ -655,7 +667,7 @@ export class Translator {
         continue
       }
 
-      const law: Law & { only?: boolean } = this.translateLaw(call, index, name, env)
+      const law: Law & { only?: boolean } = this.translateLaw(call, index, name, env, test.kind)
       if (own === 'only') law.only = true
       laws.push(law)
     }
@@ -669,7 +681,13 @@ export class Translator {
     )
   }
 
-  private translateLaw(call: N, index: number, name: string, scope: Env | undefined): Law {
+  private translateLaw(
+    call: N,
+    index: number,
+    name: string,
+    scope: Env | undefined,
+    kind: 'law' | 'reference' | 'contract',
+  ): Law {
     const args = call.arguments as N[]
     const law: Law = {
       name,
@@ -690,29 +708,52 @@ export class Translator {
 
     const hasDomain = this.isCallTo(args[1], 'domain')
     const callback = args[hasDomain ? 2 : 1]
-    const options = args[hasDomain ? 3 : 2]
+    const options =
+      kind === 'reference' ? args[4] : kind === 'contract' ? undefined : args[hasDomain ? 3 : 2]
 
-    if (callback?.kind !== K.ArrowFunction && callback?.kind !== K.FunctionExpression)
-      return invalid('law() needs a callback', call)
+    if (
+      kind !== 'law' &&
+      (!hasDomain || args.length < 4 || args.length > (kind === 'reference' ? 5 : 4))
+    )
+      return invalid(`${kind}() needs a domain, a function and a specification`, call)
 
-    if (callback.parameters.length !== (hasDomain ? 1 : 0))
+    if (
+      kind === 'contract' &&
+      (scope || callback.kind !== K.Identifier || args[3].kind !== K.ObjectLiteralExpression)
+    )
       return invalid(
-        hasDomain
-          ? 'the callback takes exactly one parameter'
-          : 'a law without a domain takes no parameter',
-        callback,
+        'declare contracts at file scope with a named function and literal clauses',
+        call,
       )
 
-    if (callback.asteriskToken || callback.modifiers?.some((m: N) => m.kind === K.AsyncKeyword))
-      return invalid('a law callback must be an ordinary synchronous function', callback)
+    if (kind === 'law') {
+      if (callback?.kind !== K.ArrowFunction && callback?.kind !== K.FunctionExpression)
+        return invalid('law() needs a callback', call)
 
-    const [parameter] = callback.parameters as N[]
+      if (callback.parameters.length !== (hasDomain ? 1 : 0))
+        return invalid(
+          hasDomain
+            ? 'the callback takes exactly one parameter'
+            : 'a law without a domain takes no parameter',
+          callback,
+        )
 
-    if (parameter && (parameter.dotDotDotToken || parameter.initializer || parameter.questionToken))
-      return invalid(
-        "the callback's parameter must be plain: no rest, default or optional marker",
-        parameter,
+      if (callback.asteriskToken || callback.modifiers?.some((m: N) => m.kind === K.AsyncKeyword))
+        return invalid('a law callback must be an ordinary synchronous function', callback)
+
+      const [parameter] = callback.parameters as N[]
+
+      if (
+        parameter &&
+        (parameter.dotDotDotToken || parameter.initializer || parameter.questionToken)
       )
+        return invalid(
+          "the callback's parameter must be plain: no rest, default or optional marker",
+          parameter,
+        )
+    }
+
+    const using: N[] = []
 
     if (options) {
       if (options.kind !== K.ObjectLiteralExpression)
@@ -722,12 +763,21 @@ export class Translator {
         const value = property.initializer
 
         if (
+          property.kind === K.PropertyAssignment &&
+          property.name.text === 'using' &&
+          value.kind === K.ArrayLiteralExpression
+        ) {
+          using.push(...value.elements)
+          continue
+        }
+
+        if (
           property.kind !== K.PropertyAssignment ||
           property.name.text !== 'proof' ||
           (value.kind !== K.StringLiteral && value.kind !== K.NoSubstitutionTemplateLiteral)
         )
           return invalid(
-            'the only option is `proof`, a string literal holding a Lean tactic script',
+            'use a literal `proof` script or a `using` array of contracted functions',
             property,
           )
 
@@ -735,7 +785,15 @@ export class Translator {
       }
     }
 
-    this.scanExpectSites(callback.body, law.expectSites)
+    if (kind === 'law') this.scanExpectSites(callback.body, law.expectSites)
+    else {
+      const site = locate(args[3])
+      law.expectSites.set(`${site.file}:${site.line}:${site.column}`, {
+        ...site,
+        text: sourceText(args[3]),
+      })
+    }
+
     this.mentioned = law.mentioned
     this.sites = law.expectSites
 
@@ -774,6 +832,30 @@ export class Translator {
         )
       }
 
+      if (kind === 'contract' && law.instances.length !== 1)
+        throw new Unsupported('contracts need a single tuple of unrestricted bigints', args[1])
+
+      if (using.length) {
+        this.using = new Map()
+
+        for (const id of using) {
+          if (id.kind !== K.Identifier || scope?.get(id.text))
+            return invalid('using needs module-level function names', id)
+
+          let symbol = this.checker.getSymbolAtLocation(id)
+
+          if (symbol && symbol.flags & SymbolFlags.Alias)
+            symbol = this.checker.getAliasedSymbol(symbol)
+
+          const fn = symbol?.valueDeclaration?.resolve()
+          const spec = fn && this.contracts.get(fn)
+          if (!spec) return invalid('using requires an earlier selected contract in this file', id)
+          this.using.set(fn, spec)
+        }
+
+        law.dependencies = [...this.using.values()].map((s) => s.law)
+      }
+
       const waiting = law.instances
       law.instances = []
 
@@ -792,26 +874,63 @@ export class Translator {
         this.compiledFns.clear()
         this.epoch = ++epochs
         this.steps = 0
-        const facts = this.factsOf(callback)
-
-        if (facts.usesVar)
-          throw new Unsupported('`var` is not supported; use `const` or `let`', facts.usesVar)
-
-        this.assigned = [facts.assigned]
+        this.composition = undefined
         const env = scope ? scope.child() : new Env()
 
         try {
-          if (instance.arg) {
-            for (const bound of boundNames(callback.parameters[0].name))
-              env.set(bound, UNINITIALIZED)
+          if (kind !== 'law') {
+            this.assigned = [new Set()]
+            const input = this.valueOf(instance.arg!)
 
-            this.bind(callback.parameters[0].name, this.valueOf(instance.arg), env, true, true)
+            if (kind === 'contract') {
+              this.translateContract(law, instance, args, input, env)
+            } else {
+              const evaluate = (expr: N) => {
+                if (![K.Identifier, K.ArrowFunction, K.FunctionExpression].includes(expr.kind))
+                  throw new Unsupported('reference functions must be named or inline', expr)
+
+                return this.unchanging('a reference function', expr, () =>
+                  this.call(this.evalExpr(expr, env), [input], expr),
+                )
+              }
+
+              const actual = evaluate(callback)
+
+              if (actual.k === 'bottom') this.emit('expect', ir.FALSE, args[3])
+              else {
+                const expected = evaluate(args[3])
+                this.emit(
+                  'expect',
+                  this.equal(actual, expected, args[3]),
+                  args[3],
+                  actual.k === 'scalar' && expected.k === 'scalar'
+                    ? { actual: actual.e, expected: expected.e, negated: false, num: !!actual.num }
+                    : undefined,
+                )
+              }
+            }
+          } else {
+            const facts = this.factsOf(callback)
+
+            if (facts.usesVar)
+              throw new Unsupported('`var` is not supported; use `const` or `let`', facts.usesVar)
+
+            this.assigned = [facts.assigned]
+
+            if (instance.arg) {
+              for (const bound of boundNames(callback.parameters[0].name))
+                env.set(bound, UNINITIALIZED)
+
+              this.bind(callback.parameters[0].name, this.valueOf(instance.arg), env, true, true)
+            }
+
+            const body = callback.body
+
+            if (body.kind === K.Block) this.block(body.statements, env, { next: () => VOID })
+            else this.effect(body, env)
           }
 
-          const body = callback.body
-
-          if (body.kind === K.Block) this.block(body.statements, env, { next: () => VOID })
-          else this.effect(body, env)
+          this.finishComposition(instance, call)
 
           law.instances.push(instance)
         } catch (error) {
@@ -854,6 +973,8 @@ export class Translator {
       for (const instance of law.instances) instance.obligations = []
     } finally {
       this.instance = undefined
+      this.using = undefined
+      this.composition = undefined
       this.assigned = []
       this.cells = []
       this.sites = undefined
@@ -861,6 +982,82 @@ export class Translator {
     }
 
     return law
+  }
+
+  private translateContract(law: Law, instance: LawInstance, args: N[], input: Value, env: Env) {
+    const [, , id, clauses] = args
+    const fn = this.global(id)
+
+    if (fn.k !== 'closure' || fn.node.kind !== K.FunctionDeclaration || this.contracts.has(fn.node))
+      throw new Unsupported('use one contract per module-level function declaration', id)
+
+    if (
+      input.k !== 'array' ||
+      !input.items.length ||
+      input.items.length !== instance.binders.length ||
+      instance.binders.some((b) => b.ty !== 'int' || b.num || b.domain || b.range) ||
+      input.items.some((v, i) => v.k !== 'scalar' || v.e.t !== 'var' || v.e.name !== `x${i}`)
+    )
+      throw new Unsupported('contracts need a tuple of unrestricted bigint arguments', args[1])
+
+    const specs = new Map<string, Value>()
+
+    for (const prop of clauses.properties) {
+      if (
+        prop.kind !== K.PropertyAssignment ||
+        !['requires', 'ensures'].includes(prop.name.text) ||
+        prop.initializer.kind !== K.ArrowFunction ||
+        specs.has(prop.name.text)
+      )
+        throw new Unsupported('requires and ensures must be inline arrow functions', prop)
+
+      specs.set(prop.name.text, this.evalExpr(prop.initializer, env))
+    }
+
+    if (specs.size !== 2) throw new Unsupported('expected requires and ensures', clauses)
+    const requires = this.scalarOf(
+      this.call(specs.get('requires')!, input.items, clauses),
+      clauses,
+      'bool',
+    )
+    this.under(requires, () => {
+      const actual = this.call(fn, input.items, id)
+
+      if (actual.k !== 'scalar' || actual.num || actual.e.ty !== 'int')
+        throw new Unsupported('contract result must be a bigint', id)
+
+      const before = instance.obligations.length
+      const result = ir.variable('result', 'int')
+      const ensures = this.scalarOf(
+        this.call(specs.get('ensures')!, [scalar(result), ...input.items], clauses),
+        clauses,
+        'bool',
+      )
+
+      if (instance.defs?.length || before !== instance.obligations.length)
+        throw new Unsupported(
+          'contract summaries need nonrecursive code and a total predicate',
+          clauses,
+        )
+
+      this.emit('expect', ir.substitute(ensures, new Map([['result', actual.e]])), clauses)
+      this.contracts.set(fn.node, {
+        law,
+        arity: input.items.length,
+        requires,
+        ensures,
+        result: actual.e,
+      })
+    })
+  }
+
+  private finishComposition(instance: LawInstance, at: N) {
+    if (!this.composition) return
+
+    if (instance.defs?.length || instance.obligations.some((o) => o.extraBinders))
+      throw new Unsupported('contract composition with recursive definitions is unsupported', at)
+
+    this.composition.finish(instance)
   }
 
   private noteExpectations(fn: N) {
@@ -2663,6 +2860,36 @@ export class Translator {
     if (fn.k === 'null') return this.throwsOnNull(at)
     if (fn.k !== 'closure') throw new Unsupported(`cannot call ${describe(fn)}`, at)
     const node = fn.node
+    const spec = this.using?.get(node)
+
+    if (spec && this.instance) {
+      if (
+        this.inThrowCheck ||
+        this.symbolicListDepth ||
+        this.compilingFns.size ||
+        args.length !== spec.arity ||
+        args.some((a) => a.k !== 'scalar' || a.num || a.e.ty !== 'int')
+      )
+        throw new Unsupported(
+          'contract calls require the declared bigint arguments outside symbolic list operations, exception handlers and recursion',
+          at,
+        )
+
+      const inputs = args.map((a) => this.scalarOf(a, at, 'int'))
+      const guard = ir.all(this.pc)
+
+      this.composition ??= new Composition()
+      return scalar(
+        this.composition.apply(spec, inputs, this.instance, {
+          ...locate(at),
+          text: sourceText(at),
+          kind: 'requires',
+          guard,
+          claim: ir.TRUE,
+          precondition: spec.law.name,
+        }),
+      )
+    }
 
     if (node.asteriskToken || node.modifiers?.some((m: N) => m.kind === K.AsyncKeyword))
       throw new Unsupported('async functions and generators are not supported', at)
@@ -6422,6 +6649,7 @@ export class Translator {
     const savedPc = this.pc
     const savedCells = this.cells.length
     this.pc = []
+    this.symbolicListDepth++
 
     if (accCell && initIr && accName)
       accCell.value = this.valueFromExpr(ir.variable(accName, initIr.ty), initIr.num)
@@ -6442,6 +6670,7 @@ export class Translator {
       throw error
     } finally {
       this.cells.length = savedCells
+      this.symbolicListDepth--
       this.pc = savedPc
       this.assignedTo = outerAssigned
       this.writtenTo = outerWritten
@@ -6701,6 +6930,7 @@ export class Translator {
       const startObs = this.instance?.obligations.length ?? 0
       const savedPc = this.pc
       this.pc = []
+      this.symbolicListDepth++
       let result: Value
 
       try {
@@ -6708,6 +6938,7 @@ export class Translator {
           this.call(cb, cbArgs, node),
         )
       } finally {
+        this.symbolicListDepth--
         this.pc = savedPc
       }
 
