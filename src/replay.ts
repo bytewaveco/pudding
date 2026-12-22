@@ -895,7 +895,7 @@ export async function runCheckImplementation<State, Impl, Observed>(
 
   const edgeToHistoryStep = (edge: ExploredEdge<State>): HistoryStep<State> => {
     const prev = nodes[edge.from]!.state
-    const hasDistinctConcreteNext = edge.concreteNext !== undefined
+    const hasDistinctConcreteNext = Object.hasOwn(edge, 'concreteNext')
     const next = hasDistinctConcreteNext ? edge.concreteNext! : nodes[edge.to]!.state
     return {
       action: edge.action,
@@ -938,6 +938,18 @@ export async function runCheckImplementation<State, Impl, Observed>(
     }
   }
 
+  const concreteErrors: ModelViolation<State>[] = []
+
+  const mutationKey = (state: State) => {
+    if (spec.key && !adapter.project && !equalsFn) return keyOf(state)
+
+    try {
+      return internals.canonicalKey(state)
+    } catch {
+      return keyOf(state)
+    }
+  }
+
   const enumerateActionOutcomes = (
     curState: State,
     curNodeId: number,
@@ -945,13 +957,36 @@ export async function runCheckImplementation<State, Impl, Observed>(
     out: HistoryStep<State>[],
   ): void => {
     const handler = spec.actions[action]
-    if (!handler) return
+    if (!handler || concreteErrors.length) return
+
+    const fail = (kind: ModelViolation<State>['kind'], message: string) => {
+      concreteErrors.push({ kind, property: action, message, trace: [{ state: curState }] })
+    }
+
     let raw: ActionResult<State>
+    let before: string | undefined
+
+    try {
+      if (spec.detectMutation !== false) before = mutationKey(curState)
+    } catch (error) {
+      return fail('key-error', `state key threw: ${internals.errorMessage(error)}`)
+    }
 
     try {
       raw = handler(curState)
-    } catch {
-      return
+    } catch (error) {
+      return fail('action-error', `action "${action}" threw: ${internals.errorMessage(error)}`)
+    }
+
+    if (before !== undefined) {
+      let changed = true
+
+      try {
+        changed = mutationKey(curState) !== before
+      } catch {}
+
+      if (changed)
+        return fail('state-mutated', `action "${action}" mutated its input state in place`)
     }
 
     if (raw === undefined) return
@@ -961,13 +996,15 @@ export async function runCheckImplementation<State, Impl, Observed>(
       const item = items[branchIndex]!
       const sl = internals.isLabeledStep<State>(item) ? item.label : undefined
       const st = internals.isLabeledStep<State>(item) ? item.state : item
-      if (internals.isBranch(st) || internals.isLabeledStep(st)) continue
+
+      if (internals.isBranch(st) || internals.isLabeledStep(st))
+        return fail('action-error', 'nested branch() or step() inside branch() is not allowed')
 
       if (spec.constraint) {
         try {
           if (!spec.constraint(st)) continue
-        } catch {
-          continue
+        } catch (error) {
+          return fail('constraint-error', `constraint threw: ${internals.errorMessage(error)}`)
         }
       }
 
@@ -1030,6 +1067,7 @@ export async function runCheckImplementation<State, Impl, Observed>(
 
     const candidates: HistoryStep<State>[] = []
     enumerateActionOutcomes(curState, curNodeId, action, candidates)
+    if (concreteErrors.length) return undefined
     let fallback: HistoryStep<State> | undefined
 
     for (const cand of candidates) {
@@ -1185,6 +1223,11 @@ export async function runCheckImplementation<State, Impl, Observed>(
     const tryCandidate = async (
       candidate: ConcreteHistory<State> | undefined,
     ): Promise<'improved' | 'no' | 'skip' | 'limit'> => {
+      if (concreteErrors.length) {
+        hitLimit = true
+        return 'limit'
+      }
+
       if (!candidate || candidate.steps.length >= bestHistory.steps.length) return 'skip'
 
       if (bestRaw.kind !== 'dispose-error' && isStrictPrefixOf(candidate, bestHistory)) {
@@ -1332,7 +1375,7 @@ export async function runCheckImplementation<State, Impl, Observed>(
       originalLength,
       shrunkLength: bestHistory.steps.length,
       attempts,
-      hitLimit,
+      hitLimit: hitLimit && !concreteErrors.length,
     })
   }
 
@@ -1443,7 +1486,7 @@ export async function runCheckImplementation<State, Impl, Observed>(
         const finalFailure = await shrinkFailure(rawFailure, history)
         failures.push(finalFailure)
 
-        if (stopOnFailure) {
+        if (stopOnFailure || concreteErrors.length) {
           replayStopReason = 'failure'
           stopped = true
           break
@@ -1481,7 +1524,7 @@ export async function runCheckImplementation<State, Impl, Observed>(
   ) {
     const rng = makeRng(seed)
 
-    for (let w = 0; w < extraHistoriesRequested && !stopped; w++) {
+    walks: for (let w = 0; w < extraHistoriesRequested && !stopped; w++) {
       if (historiesReplayed >= maxHistories) {
         replayStopReason ??= 'maxHistories'
         stopped = true
@@ -1521,6 +1564,7 @@ export async function runCheckImplementation<State, Impl, Observed>(
 
         for (let s = 0; s < targetLen; s++) {
           const outgoing = enumerateConcreteOutgoing(curState, curNodeId)
+          if (concreteErrors.length) break walks
           if (outgoing.length === 0) break
 
           let selected: HistoryStep<State>
@@ -1572,7 +1616,7 @@ export async function runCheckImplementation<State, Impl, Observed>(
         const finalFailure = await shrinkFailure(rawFailure, chosenHistory)
         failures.push(finalFailure)
 
-        if (stopOnFailure) {
+        if (stopOnFailure || concreteErrors.length) {
           replayStopReason = 'failure'
           stopped = true
           break
@@ -1586,7 +1630,9 @@ export async function runCheckImplementation<State, Impl, Observed>(
   scratchHasExpected.length = 0
   scratchHasObserved.length = 0
 
-  if (replayStopReason === undefined && hitMaxHistoryLength) {
+  if (concreteErrors.length) {
+    replayStopReason = 'model-incomplete'
+  } else if (replayStopReason === undefined && hitMaxHistoryLength) {
     replayStopReason = 'maxHistoryLength'
   } else if (replayStopReason === undefined && failures.length > 0) {
     replayStopReason = 'failure'
@@ -1595,11 +1641,13 @@ export async function runCheckImplementation<State, Impl, Observed>(
   const replayStatus: ReplayStatusSummary['status'] =
     replayStopReason === undefined
       ? 'complete'
-      : replayStopReason === 'failure'
-        ? stopOnFailure
-          ? 'stopped'
-          : 'incomplete'
-        : 'bounded'
+      : replayStopReason === 'model-incomplete'
+        ? 'incomplete'
+        : replayStopReason === 'failure'
+          ? stopOnFailure
+            ? 'stopped'
+            : 'incomplete'
+          : 'bounded'
 
   const coveredActions = explored.actionNames.filter((name) => coveredActionSet.has(name))
   const uncoveredActions = explored.actionNames.filter((name) => !coveredActionSet.has(name))
@@ -1650,14 +1698,16 @@ export async function runCheckImplementation<State, Impl, Observed>(
   }
 
   return makeReport(
-    modelSummary,
+    concreteErrors.length
+      ? { ...modelSummary, status: 'incomplete', stopReason: 'error' }
+      : modelSummary,
     {
       status: replayStatus,
       ...(replayStopReason !== undefined ? { stopReason: replayStopReason } : {}),
       durationMs: Math.round(performance.now() - replayStarted),
     },
     coverage,
-    explored.errors,
+    concreteErrors,
     failures,
     notes,
   )
