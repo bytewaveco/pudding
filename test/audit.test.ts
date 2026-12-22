@@ -762,3 +762,57 @@ law('nonnegative', domain<Integer<0,20>>(), x => expect(edge(x) >= 0).toBe(true)
     assert.equal(next.analysis.inputs.x0, '10')
   }
 })
+
+test('staged workers mutate the aliased source even when tsconfig lives above cwd', async (t) => {
+  const root = makeTempProject({
+    'tsconfig.json':
+      '{"extends":"@fixture/base/tsconfig.json","compilerOptions":{"paths":{"@impl":["./pkg/impl.ts"]}}}',
+    'node_modules/@fixture/base/package.json': '{"name":"@fixture/base","version":"1.0.0"}',
+    'node_modules/@fixture/base/tsconfig.json': '{"compilerOptions":{"noImplicitAny":false}}',
+    'pkg/pudding.config.mjs': "export default {tsconfig:'../tsconfig.json'}",
+    'pkg/impl.ts': 'export function inc(x:bigint){return x+1n}',
+    'pkg/alias.law.ts': `import {domain,expect,law} from '@bytewaveco/pudding'
+import {inc} from '@impl'
+function helper(value){return value}
+law('increments',domain<bigint>(),x=>expect(inc(x)).toBe(x+1n))`,
+  })
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const cwd = join(root, 'pkg')
+
+  const check = async () => {
+    const report = await runAudit({ cwd, limit: 1 })
+    assert.equal(report.counts.killed, 1, JSON.stringify(report.mutants))
+  }
+
+  await check()
+  writeFileSync(
+    join(root, 'pkg/pudding.config.mjs'),
+    "export default {tsconfig:'tsconfig.json', strict:true}",
+  )
+  writeFileSync(join(root, 'pkg/tsconfig.json'), '{"extends":"../tsconfig.json"}')
+  await check()
+  writeFileSync(
+    join(root, 'tsconfig.json'),
+    JSON.stringify({
+      extends: '@fixture/base/tsconfig.json',
+      compilerOptions: { paths: { '@impl': [join(cwd, 'impl.ts')] } },
+    }),
+  )
+  await check()
+})
+
+test('nested package imports resolve within the staged package scope', async (t) => {
+  const root = makeTempProject({
+    'package.json': '{"type":"module","imports":{"#impl":"./wrong.ts"}}',
+    'nested/package.json': '{"type":"module","imports":{"#impl":"./impl.ts"}}',
+    'nested/impl.ts': 'export function inc(x:bigint){return x+1n}',
+    'nested/tests/alias.law.ts': `import {domain,expect,law} from '@bytewaveco/pudding'
+import {inc} from '#impl'
+law('increments',domain<bigint>(),x=>expect(inc(x)).toBe(x+1n))`,
+  })
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  mkdirSync(join(root, 'node_modules/@bytewaveco'), { recursive: true })
+  symlinkSync(repoRoot, join(root, 'node_modules/@bytewaveco/pudding'), 'junction')
+  const report = await runAudit({ cwd: root, limit: 1 })
+  assert.equal(report.counts.killed, 1)
+})
