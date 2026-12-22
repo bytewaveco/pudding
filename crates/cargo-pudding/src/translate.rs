@@ -954,7 +954,7 @@ fn eval_const_bigint(expr: &SynExpr) -> Option<BigInt> {
     }
 }
 
-fn resolve_type(
+pub(crate) fn resolve_type(
     index: &CrateIndex,
     file: &Path,
     mod_path: &[String],
@@ -1485,6 +1485,7 @@ impl Frame {
 }
 
 struct Translator<'a> {
+    reached: Option<&'a mut HashSet<(PathBuf, usize)>>,
     index: &'a CrateIndex,
     binders: Vec<Binder>,
     obligations: Vec<Obligation>,
@@ -1511,6 +1512,7 @@ impl<'a> Translator<'a> {
             next_var: 0,
             call_depth: 0,
             rec_calls_emitted: 0,
+            reached: None,
             cur_file: file,
         }
     }
@@ -1860,7 +1862,7 @@ impl<'a> Translator<'a> {
                 if self.call_depth == 0
                     && let Stmt::Macro(sm) = stmt
                     && let Some(mname) = sm.mac.path.segments.last().map(|s| s.ident.to_string())
-                    && matches!(mname.as_str(), "assert" | "assert_eq" | "assert_ne")
+                    && matches!(mname.as_str(), "assert" | "assert_eq" | "assert_ne" | "reference" | "contract" | "using")
                 {
                     self.push_obligation(
                         ObligationKind::Expect,
@@ -2087,6 +2089,12 @@ impl<'a> Translator<'a> {
             .unwrap_or_default();
         let text = mac.to_token_stream().to_string();
 
+        if matches!(name.as_str(), "reference" | "contract" | "using")
+            && (mac.path.segments.len() != 2 || mac.path.segments[0].ident != "pudding")
+        {
+            return Err(self.unsup(span, "use the qualified pudding:: macro path"));
+        }
+
         match name.as_str() {
             "vec" => {
                 let elems: syn::punctuated::Punctuated<SynExpr, syn::Token![,]> = mac
@@ -2159,7 +2167,42 @@ impl<'a> Translator<'a> {
                 self.push_obligation(ObligationKind::Expect, guard.clone(), claim, span, text, None);
                 Ok(SVal::Unit)
             }
-            "assert_eq" | "assert_ne" => {
+            "contract" | "using" => {
+                let args: syn::punctuated::Punctuated<SynExpr, syn::Token![,]> = mac
+                    .parse_body_with(syn::punctuated::Punctuated::parse_terminated)
+                    .map_err(|_| self.unsup(span, "invalid contract arguments"))?;
+                let [requires, call, SynExpr::Closure(post)] = args.iter().collect::<Vec<_>>()[..] else {
+                    return Err(self.unsup(span, "expected a condition, a call and |result| predicate"));
+                };
+                let Some(Pat::Ident(result)) = post.inputs.first() else {
+                    return Err(self.unsup(span, "expected a plain contract result name"));
+                };
+                if post.inputs.len() != 1 || result.by_ref.is_some() || result.mutability.is_some()
+                    || result.subpat.is_some() || post.capture.is_some() || post.asyncness.is_some()
+                    || !matches!(post.output, ReturnType::Default)
+                {
+                    return Err(self.unsup(span, "expected |result| predicate"));
+                }
+                let result = &result.ident;
+                let ensures = &post.body;
+                let expanded: SynExpr = if name == "contract" {
+                    syn::parse_quote_spanned! {span=> {
+                        if (#requires) {
+                            let #result = #call;
+                            assert!(#ensures);
+                        }
+                    }}
+                } else {
+                    syn::parse_quote_spanned! {span=> {
+                        assert!(#requires);
+                        let #result = #call;
+                        assert!(#ensures);
+                        #result
+                    }}
+                };
+                self.eval_expr(&expanded, frame, guard, expected)
+            }
+            "assert_eq" | "assert_ne" | "reference" => {
                 let args: syn::punctuated::Punctuated<SynExpr, syn::Token![,]> = mac
                     .parse_body_with(syn::punctuated::Punctuated::parse_terminated)
                     .map_err(|_| self.unsup(span, format!("could not parse `{name}!` arguments")))?;
@@ -3230,7 +3273,7 @@ impl<'a> Translator<'a> {
             match stmt {
                 Stmt::Macro(sm) => {
                     if let Some(mname) = sm.mac.path.segments.last().map(|s| s.ident.to_string())
-                        && matches!(mname.as_str(), "assert" | "assert_eq" | "assert_ne")
+                        && matches!(mname.as_str(), "assert" | "assert_eq" | "assert_ne" | "reference" | "contract" | "using")
                     {
                         self.push_obligation(
                             ObligationKind::Expect,
@@ -3259,7 +3302,7 @@ impl<'a> Translator<'a> {
             }
             SynExpr::Macro(em) => {
                 if let Some(mname) = em.mac.path.segments.last().map(|s| s.ident.to_string())
-                    && matches!(mname.as_str(), "assert" | "assert_eq" | "assert_ne")
+                    && matches!(mname.as_str(), "assert" | "assert_eq" | "assert_ne" | "reference" | "contract" | "using")
                 {
                     self.push_obligation(
                         ObligationKind::Expect,
@@ -6523,6 +6566,9 @@ impl<'a> Translator<'a> {
         expected: Option<&RType>,
     ) -> Result<SVal, Unsupported> {
         let sig = &entry.item.sig;
+        if let Some(reached) = &mut self.reached {
+            reached.insert((entry.file.clone(), sig.ident.span().byte_range().start));
+        }
         if sig.asyncness.is_some() || sig.unsafety.is_some() {
             return Err(self.unsup(call_span, "async or unsafe helper functions are not supported"));
         }
@@ -7113,7 +7159,16 @@ fn fn_calls_self(item: &syn::ItemFn) -> bool {
 }
 
 pub fn translate_law(index: &CrateIndex, law: &LawMeta) -> Result<TranslatedLaw, Unsupported> {
+    translate_tracking(index, law, None)
+}
+
+pub fn translate_tracking<'a>(
+    index: &'a CrateIndex,
+    law: &LawMeta,
+    reached: Option<&'a mut HashSet<(PathBuf, usize)>>,
+) -> Result<TranslatedLaw, Unsupported> {
     let mut tr = Translator::new(index, law.file.clone());
+    tr.reached = reached;
     let mut frame = Frame::new(
         law.file.clone(),
         law.module_path.clone(),

@@ -70,3 +70,10 @@ law('whole units scale by the rate', domain<[bigint, bigint]>(), ([units, bps]) 
 law('shares and the remainder recover the total', domain<[bigint, bigint]>(), ([total, parts]) => {
   if (parts !== 0n) expect(parts * perPart(total, parts) + (total % parts)).toEqual(total)
 })
+
+law('half dollars round away from zero', domain<bigint>(), (dollars) => {
+  if (dollars < 0n) return
+  const cents = dollars * 100n + 50n
+  expect(roundToDollars(cents)).toEqual(dollars + 1n)
+  expect(roundToDollars(-cents)).toEqual(-dollars - 1n)
+})

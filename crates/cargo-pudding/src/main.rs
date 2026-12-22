@@ -1,4 +1,6 @@
+mod audit;
 mod loader;
+mod regression;
 mod translate;
 
 use loader::CrateIndex;
@@ -38,6 +40,8 @@ enum CargoTarget {
 struct LawOutcomeReport {
     name: String,
     fn_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    regression: Option<String>,
     #[serde(skip)]
     test_path: String,
     #[serde(skip)]
@@ -462,6 +466,8 @@ fn build_receipt(
 
 #[derive(Debug, Serialize)]
 struct RunReport {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    crosscheck_skipped: Option<String>,
     lean_version: String,
     laws: Vec<LawOutcomeReport>,
     proved: usize,
@@ -568,6 +574,16 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
+    if args.first().is_some_and(|s| s == "audit") {
+        return match audit::run(&args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("audit: {e}");
+                ExitCode::from(1)
+            }
+        };
+    }
+    let mut regressions = false;
     let mut strict = false;
     let mut use_cache = true;
     let mut cross_check = true;
@@ -616,6 +632,7 @@ fn main() -> ExitCode {
     while i < args.len() {
         match args[i].as_str() {
             "--strict" => strict = true,
+            "--regressions" => regressions = true,
             "--no-cache" => use_cache = false,
             "--no-cross-check" => cross_check = false,
             "--no-check" => pre_check = false,
@@ -800,6 +817,7 @@ fn main() -> ExitCode {
         let mut receipt_err = false;
         if let Some(rp) = &receipt_path {
             let empty = RunReport {
+                crosscheck_skipped: None,
                 lean_version: "none".to_string(),
                 laws: Vec::new(),
                 proved: 0,
@@ -946,6 +964,7 @@ fn main() -> ExitCode {
                 reports.push(LawOutcomeReport {
                     name: law.display_name.clone(),
                     fn_name: law.fn_name.clone(),
+                    regression: None,
                     test_path,
                     cargo_target,
                     proof_script: law.proof.clone(),
@@ -985,6 +1004,7 @@ fn main() -> ExitCode {
                 reports.push(LawOutcomeReport {
                     name: law.display_name.clone(),
                     fn_name: law.fn_name.clone(),
+                    regression: None,
                     test_path,
                     cargo_target,
                     proof_script: law.proof.clone(),
@@ -1018,6 +1038,11 @@ fn main() -> ExitCode {
         }
     }
 
+    if regressions {
+        for (law, report) in laws.iter().zip(&mut reports) {
+            report.regression = report.findings.iter().find_map(|f| regression::generate(&index, law, f));
+        }
+    }
     let proved = reports.iter().filter(|r| r.status == Status::Proved).count();
     let checked = reports.iter().filter(|r| r.status == Status::Checked).count();
     let sampled = reports.iter().filter(|r| r.status == Status::Sampled).count();
@@ -1027,6 +1052,7 @@ fn main() -> ExitCode {
     let cases: usize = reports.iter().map(|r| r.cases).sum();
 
     let summary = RunReport {
+        crosscheck_skipped: crosscheck_skipped.clone(),
         lean_version,
         laws: reports,
         proved,
@@ -1448,6 +1474,9 @@ fn print_report(summary: &RunReport, verbose: bool) {
                 _ => "",
             };
             println!("   {sym} {}{suffix}", law.name);
+            if let Some(code) = &law.regression {
+                println!("{code}");
+            }
             for note in &law.notes {
                 println!("      note: {note}");
             }
@@ -1502,6 +1531,7 @@ fn print_help() {
 
 USAGE:
   cargo pudding [OPTIONS] [PATH]
+  cargo pudding audit [PATH] [--limit N] [--json] [-t NAME] [--regressions]
   cargo pudding install-lean [--full] [--local]
   cargo pudding skill               Print the bundled agent SKILL.md
   cargo-pudding --bridge            Single-shot JSON prover bridge
@@ -1510,6 +1540,7 @@ USAGE:
 OPTIONS:
   -t, --name <pattern>    Only check laws matching this substring
   -p, --package <name>    Cargo package to pass to `cargo check` / `cargo test`
+  --regressions           Print runnable tests for concrete counterexamples
   --strict                Fail when a law is only executed, not proved
   --no-cache              Ignore cached theorem proofs
   --no-check              Skip pre-proof `cargo check --tests`

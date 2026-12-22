@@ -16,6 +16,7 @@ const { values: options } = parseArgs({
     batch: { type: 'string', default: '30' },
     'cross-check': { type: 'boolean', default: false },
     quiet: { type: 'boolean', default: false },
+    contracts: { type: 'boolean', default: false },
     unbounded: { type: 'boolean', default: false },
     keep: { type: 'boolean', default: false },
   },
@@ -1637,7 +1638,7 @@ function matchExpr(expr, param, value) {
   return `(${expr} as ${TS[param.type]}) === ${literal(value)}`
 }
 
-function lawSource(program, truth, wrongAt) {
+function lawSource(program, truth, wrongAt, composed = false) {
   const names = program.params.map((_, i) => `a${i}`)
   const type = TS[program.returns]
 
@@ -1676,11 +1677,11 @@ function lawSource(program, truth, wrongAt) {
   const last = `(${expected(truth.at(-1), truth.length - 1)} as ${type})`
   const table = truth.length > 1 ? `${chain}\n      : ${last}` : last
   const domain = program.params.map((p) => p.input ?? p.domain.map(show).join(' | ')).join(', ')
-  return `law("${wrongAt === undefined ? 'A' : 'B'} ${program.name}", domain<[${domain}]>(), ([${names.join(', ')}]) => {
+  return `law("${composed ? 'composed' : ''}${wrongAt === undefined ? 'A' : 'B'} ${program.name}", domain<[${domain}]>(), ([${names.join(', ')}]) => {
   expect<${type}>(${program.name}(${names.join(', ')})).toEqual(
     ${table},
   )
-})\n`
+}${composed ? ', {using:[step]}' : ''})\n`
 }
 
 const seed = Number(options.seed)
@@ -1701,6 +1702,181 @@ const tally = {
 }
 const problems = []
 const reasons = new Map()
+
+function contractProgram(index, random) {
+  const name = `f${index}`
+  const pivot = BigInt(random.int(5))
+  const shift = show(random.pick(BIGS))
+  const arg = random.pick(['x', '-x', 'x + 1n', `x - (${shift})`])
+  const left = random.pick(['x + y', 'x - y', 'y - x', 'x + x - y'])
+  const right = random.pick(['y + 1n', 'x - 2n', '-y', 'x + y + 1n'])
+  const cmp = random.pick(['<', '<=', '===', '>='])
+  const branch = `x ${cmp} ${show(pivot)}`
+  const first = `step(x, ${arg})`
+  const second = random.pick([`step(x + 1n, a)`, `step(x, ${shift})`, 'step(x + x, a - x)'])
+  const result = random.pick(['b + a', 'b - a', 'b', 'a < b ? a : b'])
+  const source = `export function oracle(x: bigint, y: bigint): bigint {
+  return (${branch}) ? ${left} : ${right}
+}
+
+export function step(x: bigint, y: bigint): bigint {
+  if (x < 0n) throw new Error('outside')
+  if (${branch}) return ${left}
+  return ${right}
+}
+
+export function ${name}(x: bigint) {
+  if (x < 0n) return step(-x, ${shift})
+  const a = ${first}
+  const b = ${second}
+  return ${result}
+}
+`
+  const mode = ['exact', 'weak', 'exact', 'broken'][index % 4]
+  const ensures =
+    mode === 'weak'
+      ? 'true'
+      : `r === ((${branch}) ? ${left} : ${right})${mode === 'broken' ? ' + 1n' : ''}`
+  const params = [{ type: 'big', domain: [-2n, -1n, 0n, 1n, pivot + 2n] }]
+  return { name, source, params, returns: 'big', mode, ensures }
+}
+
+async function runContractBatch(batch, first) {
+  const directory = join(workRoot, `seed-${seed}-contracts-${batch}`)
+  rmSync(directory, { recursive: true, force: true })
+  mkdirSync(directory, { recursive: true })
+  const cases = []
+
+  for (let index = first; index < Math.min(first + batchSize, total); index++) {
+    const random = new Random(seed * 1_000_003 + index)
+    const program = contractProgram(index, random)
+    const { name, source, ensures } = program
+    const path = join(directory, `${name}.ts`)
+    writeFileSync(path, source)
+    const mod = await import(pathToFileURL(path).href)
+    const truth = truthOf(mod[name], program.params)
+    if (truth.some((e) => e.fails)) throw new Error(`unexpected throw in ${path}`)
+    const wrongAt = random.int(truth.length)
+    const laws = [undefined, wrongAt].flatMap((wrong) => [
+      lawSource(program, truth, wrong),
+      lawSource(program, truth, wrong, true),
+    ])
+
+    writeFileSync(
+      join(directory, `${name}.law.ts`),
+      `import {contract, domain, expect, law} from '@bytewaveco/pudding'
+import {step, oracle, ${name}} from './${name}.ts'
+
+contract("contract ${name}", domain<[bigint,bigint]>(), step, {
+  requires: (x, y) => x >= 0n,
+  ensures: (r, x, y) => ${ensures}
+})
+${laws.join('\n')}
+law("guarded ${name}", domain<bigint>(), x => {
+  const a = x < 0n ? step(-x, x) : step(x, -x)
+  const z = a < 0n ? -a : a
+  expect(step(z, x)).toBe(oracle(z, x))
+}, {using:[step]})
+law("outside ${name}", domain<bigint>(), x => {
+  const value = step(x, 0n)
+  expect(value).toBe(value)
+}, {using:[step]})
+`,
+    )
+    cases.push({ program, truth, wrongAt })
+  }
+
+  const report = runPudding(directory, cases)
+  const entries = new Map(report.laws.map((l) => [l.name, l]))
+  const before = problems.length
+
+  for (const { program, truth, wrongAt } of cases) {
+    const { name, mode } = program
+    const expected = {
+      contract: mode === 'broken' ? 'counterexample' : 'proved',
+      A: 'proved',
+      B: 'counterexample',
+      composedA: mode === 'exact' ? 'proved' : 'unproved',
+      composedB: mode === 'broken' ? 'unproved' : 'counterexample',
+      guarded: mode === 'exact' ? 'proved' : 'unproved',
+      outside: 'requires',
+    }
+    const laws = Object.keys(expected).map((k) => entries.get(k + ' ' + name))
+    const issues = []
+    let unsound = false
+
+    for (const [key, want] of Object.entries(expected)) {
+      const law = entries.get(key + ' ' + name)
+      const matches =
+        want === 'proved'
+          ? law?.status === 'proved'
+          : law?.status === 'failed' &&
+            law.findings.some((f) =>
+              want === 'requires'
+                ? f.kind === 'counterexample' && f.obligation === 'requires'
+                : f.kind === want,
+            )
+
+      const refutation = law?.findings.find((f) => f.kind === 'counterexample')
+
+      if ((key === 'B' || key === 'composedB') && (refutation || want === 'counterexample')) {
+        const witness = show(truth[wrongAt].input[0])
+
+        if (refutation?.inputs?.a0 !== witness)
+          issues.push(
+            `${key} expected the changed input ${witness}, got ${refutation?.inputs?.a0 ?? 'none'}`,
+          )
+      }
+
+      if ((key === 'composedA' || key === 'guarded') && refutation)
+        issues.push(`${key} reported a counterexample to a true assertion`)
+
+      const missingGate =
+        mode === 'broken' &&
+        want === 'unproved' &&
+        !law?.findings.some((f) => f.message.includes('required contract'))
+
+      if (!matches || missingGate || law?.findings.some((f) => f.kind === 'mismatch')) {
+        issues.push(
+          `${key} expected ${want}, got ${law?.status ?? 'missing'} ${law?.findings.map((f) => f.kind).join(',') ?? ''}`,
+        )
+        if (want !== 'proved' && law?.status === 'proved') unsound = true
+      }
+    }
+
+    tally.programs++
+
+    if (!issues.length) {
+      tally.proved++
+      continue
+    }
+
+    const kind = unsound ? 'wrong proof' : 'disagreement'
+
+    if (unsound) tally.wrongProofs++
+    else tally.disagreements++
+
+    const detail = issues.join('; ')
+    problems.push({ kind, program: name, detail })
+    const kept = join(failures, `seed-${seed}-contracts-${name}`)
+    mkdirSync(kept, { recursive: true })
+
+    for (const file of [`${name}.ts`, `${name}.law.ts`])
+      cpSync(join(directory, file), join(kept, file))
+
+    writeFileSync(
+      join(kept, 'verdict.json'),
+      JSON.stringify(
+        { seed, mode, kind, detail, truth, wrongAt, laws },
+        (_, v) => (typeof v === 'bigint' ? show(v) : v),
+        2,
+      ),
+    )
+  }
+
+  if (!options.keep && problems.length === before)
+    rmSync(directory, { recursive: true, force: true })
+}
 
 async function runUnboundedBatch(batch, first) {
   const directory = join(workRoot, `seed-${seed}-unbounded-${batch}`)
@@ -1819,6 +1995,7 @@ function runPudding(directory, cases) {
       '--reporter',
       'json',
       ...(options['cross-check'] ? [] : ['--no-cross-check']),
+      ...(options.contracts ? ['--strict'] : []),
     ]
     const result = spawnSync('node', args, {
       encoding: 'utf8',
@@ -1832,6 +2009,15 @@ function runPudding(directory, cases) {
       throw new Error(
         `Pudding did not produce a report for ${directory}:\n${result.stdout.slice(0, 2000)}\n${result.stderr.slice(0, 2000)}`,
       )
+    }
+
+    if (options.contracts) {
+      if (report.errors.length || report.warnings.length)
+        throw new Error(
+          `contract fuzz failed in ${directory}: ${[...report.errors, ...report.warnings].join('\n')}`,
+        )
+
+      return report
     }
 
     const rejected = new Set(
@@ -1995,10 +2181,24 @@ async function runBatch(batch, first) {
     rmSync(directory, { recursive: true, force: true })
 }
 
+if (options.contracts && options.unbounded)
+  throw new Error('choose either --contracts or --unbounded')
+
+if (
+  !Number.isSafeInteger(seed) ||
+  ![total, batchSize].every((n) => Number.isSafeInteger(n) && n > 0)
+)
+  throw new Error('expected an integer seed and positive program and batch counts')
+
 const started = performance.now()
+const batchRunner = options.contracts
+  ? runContractBatch
+  : options.unbounded
+    ? runUnboundedBatch
+    : runBatch
 
 for (let batch = 0, first = 0; first < total; batch++, first += batchSize) {
-  await (options.unbounded ? runUnboundedBatch(batch, first) : runBatch(batch, first))
+  await batchRunner(batch, first)
   if (!options.quiet) console.log(`batch ${batch}: ${JSON.stringify(tally)}`)
 }
 
@@ -2006,7 +2206,9 @@ console.log(
   `\nseed ${seed}: ${tally.programs} programs in ${((performance.now() - started) / 1000).toFixed(1)} s`,
 )
 
-if (options.unbounded) {
+if (options.contracts) {
+  console.log(`  contract comparisons passed   ${tally.proved}`)
+} else if (options.unbounded) {
   console.log(`  mutants Node tells apart      ${tally.throwing}`)
   console.log(`    refuted with an input       ${tally.proved}`)
   console.log(`    not proved, or refused      ${tally.unsupported}`)

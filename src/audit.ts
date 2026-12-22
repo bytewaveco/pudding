@@ -13,7 +13,7 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { availableParallelism, tmpdir } from 'node:os'
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import {
@@ -30,7 +30,9 @@ import {
   type SourceFile,
   type Type,
 } from './compiler.ts'
+import { collectGitChanges, MANIFEST_FILES, resolveGitContext, runGit } from './git.ts'
 import {
+  CONFIG_NAMES,
   collectDependencies,
   discoverLaws,
   loadConfig,
@@ -81,6 +83,8 @@ export type MutationKind =
   | 'unary-operator'
   | 'boolean-literal'
   | 'numeric-literal'
+  | 'swap-operands'
+  | 'rounding-boundary'
 
 export interface MutantSpec {
   id: string
@@ -96,6 +100,7 @@ export interface MutantSpec {
   original: string
   replacement: string
   tier: 1 | 2
+  comparisonTypes?: string[]
   lawFiles: string[]
 }
 
@@ -107,7 +112,20 @@ export interface KilledDetail {
   inputs?: Record<string, string>
 }
 
+export type SurvivorAnalysis =
+  | { status: 'unknown' }
+  | { status: 'equivalent'; domain: string }
+  | {
+      status: 'different'
+      domain: string
+      inputs: Record<string, string>
+      original: string
+      mutant: string
+      regression: string
+    }
+
 export interface MutantResult {
+  analysis?: SurvivorAnalysis
   id: string
   file: string
   functionName: string
@@ -127,13 +145,23 @@ export interface MutantResult {
 export interface AuditOptions {
   cwd: string
   filters?: string[]
+  changed?: string
   limit?: number
   mutantTimeoutMs?: number
   totalTimeoutMs?: number
   concurrency?: number
 }
 
+interface AuditScope {
+  base: string
+  baseSha: string
+  affectedLawFiles: string[]
+  skippedCandidates: number
+  fullReason?: string
+}
+
 export interface AuditReport {
+  scope?: AuditScope
   advisory: true
   notice: string
   cwd: string
@@ -547,6 +575,19 @@ function generateMutantsForFunction(
   const sourceFile = resolve(source.fileName)
   const text = source.text
 
+  const types = (fn.node.parameters as N[]).map((p) =>
+    p.initializer || ('questionToken' in p && p.questionToken) || p.dotDotDotToken
+      ? ''
+      : p.type?.kind === K.NumberKeyword
+        ? 'Integer'
+        : (p.type?.getText(source) ?? ''),
+  )
+  const comparable =
+    types.length > 0 &&
+    types.every((t) => ['bigint', 'boolean', 'Integer', 'string'].includes(t)) &&
+    /^[A-Za-z_$][\w$]*$/.test(fn.name) &&
+    /\.[cm]?ts$/.test(sourceFile)
+
   const add = (
     bucket: MutantSpec[],
     kind: MutationKind,
@@ -581,6 +622,7 @@ function generateMutantsForFunction(
       original,
       replacement,
       tier,
+      ...(comparable ? { comparisonTypes: types } : {}),
       lawFiles,
     })
   }
@@ -661,6 +703,24 @@ function generateMutantsForFunction(
       const start = node.getStart(source) as number
       const whenTrue = node.whenTrue!.getText(source)
       const whenFalse = node.whenFalse!.getText(source)
+      const signed = /^(-?)([1-9][0-9_]*)(n?)$/.exec(whenTrue)
+
+      if (signed && (signed[1] ? whenTrue.slice(1) : '-' + whenTrue) === whenFalse) {
+        const magnitude = BigInt(signed[2]!.replaceAll('_', ''))
+        const lower = magnitude - 1n
+        const next = String(lower) + signed[3]
+        const replacement = signed[1] ? '-' + next + ' : ' + next : next + ' : -' + next
+        add(
+          buckets.tier2,
+          'rounding-boundary',
+          'move both rounding offsets toward zero (' + replacement + ')',
+          node.whenTrue!.getStart(source),
+          node.whenFalse!.end,
+          replacement,
+          2,
+        )
+      }
+
       add(
         buckets.tier2,
         'conditional-branch',
@@ -705,6 +765,23 @@ function generateMutantsForFunction(
         [K.ExclamationEqualsEqualsToken]: [['===', 'change `!==` to `===`']],
         [K.EqualsEqualsToken]: [['!=', 'change `==` to `!=`']],
         [K.ExclamationEqualsToken]: [['==', 'change `!=` to `==`']],
+      }
+
+      if ([K.MinusToken, K.SlashToken, K.PercentToken].includes(opKind)) {
+        const a = node.left!.getText(source)
+        const b = node.right!.getText(source)
+        const token = op.getText(source)
+
+        if (a !== b)
+          add(
+            buckets.tier2,
+            'swap-operands',
+            'reverse operands of ' + token,
+            node.getStart(source),
+            node.end,
+            '((' + b + ') ' + token + ' (' + a + '))',
+            2,
+          )
       }
 
       if (compFlip[opKind]) {
@@ -775,51 +852,40 @@ function generateMutantsForFunction(
         2,
       )
     } else if (
-      node.kind === K.BigIntLiteral &&
-      !(
-        node.parent?.kind === K.PrefixUnaryExpression &&
-        (node.parent as N).operator === K.MinusToken
-      )
-    ) {
-      const start = node.getStart(source) as number
-      const raw = text.slice(start, node.end).trim()
-      const rep = raw === '0n' ? '1n' : '0n'
-      add(
-        buckets.tier2,
-        'numeric-literal',
-        `replace \`${raw}\` with \`${rep}\``,
-        start,
-        node.end,
-        rep,
-        2,
-      )
-    } else if (
-      node.kind === K.NumericLiteral &&
-      !(
-        node.parent?.kind === K.PrefixUnaryExpression &&
-        (node.parent as N).operator === K.MinusToken
-      ) &&
-      node.parent?.kind !== K.ElementAccessExpression &&
+      (node.kind === K.BigIntLiteral || node.kind === K.NumericLiteral) &&
       node.parent?.kind !== K.PropertyAssignment
     ) {
       const start = node.getStart(source) as number
-      const raw = text.slice(start, node.end).trim()
-      const rep = raw === '0' ? '1' : '0'
-      add(
-        buckets.tier2,
-        'numeric-literal',
-        `replace \`${raw}\` with \`${rep}\``,
-        start,
-        node.end,
-        rep,
-        2,
-      )
+      const raw = text.slice(start, node.end)
+
+      if (/^[0-9][0-9_]*n?$/.test(raw)) {
+        const n = BigInt(raw.replaceAll('_', '').replace(/n$/, ''))
+        const suffix = raw.endsWith('n') ? 'n' : ''
+
+        for (const value of new Set([n - 1n, n + 1n, 0n])) {
+          if (n === value) continue
+          const literal = String(value) + suffix
+          const rep = value < 0n ? '(' + literal + ')' : literal
+          add(
+            buckets.tier2,
+            'numeric-literal',
+            'replace `' + raw + '` with `' + rep + '`',
+            start,
+            node.end,
+            rep,
+            2,
+          )
+        }
+      }
     }
 
     node.forEachChild(walk)
   }
 
   walk(fn.body)
+  buckets.tier2.sort(
+    (a, b) => Number(b.kind === 'rounding-boundary') - Number(a.kind === 'rounding-boundary'),
+  )
   return buckets
 }
 
@@ -835,12 +901,75 @@ function interleave(lists: readonly (readonly MutantSpec[])[]): MutantSpec[] {
   return out
 }
 
+function changedScope(cwd: string, base: string) {
+  const ctx = resolveGitContext(cwd, base)
+  const { changes, renamedOld } = collectGitChanges(ctx)
+  const changed = new Set<string>()
+  const scope: AuditScope = {
+    base,
+    baseSha: ctx.baseSha,
+    affectedLawFiles: [],
+    skippedCandidates: 0,
+  }
+
+  const changedAndPreviousPaths = [...changes.keys(), ...renamedOld]
+
+  for (const path of changedAndPreviousPaths) {
+    const name = basename(path)
+    const status = changes.get(path)?.status ?? 'deleted'
+    changed.add(resolve(ctx.repoRoot, path))
+
+    if (CONFIG_NAMES.includes(name) || MANIFEST_FILES.has(name) || /\.jsonc?$/i.test(name))
+      scope.fullReason ??= `configuration or metadata changed (${path})`
+    else if ((status === 'deleted' || status === 'renamed') && /\.[cm]?[jt]sx?$/.test(name))
+      scope.fullReason ??= `source removed or renamed (${path})`
+  }
+
+  const visible = new Set(
+    runGit(ctx.repoRoot, ['ls-files', '-z', '--cached'])
+      .toString('utf8')
+      .split('\0')
+      .filter(Boolean)
+      .map((file) => resolve(ctx.repoRoot, file)),
+  )
+
+  const importsChanged = () => {
+    const paths = runGit(ctx.repoRoot, [
+      'diff',
+      '--name-only',
+      '-z',
+      '--diff-filter=M',
+      '--no-ext-diff',
+      '--no-textconv',
+      '-G',
+      `(import|from|require|<reference)[^[:alnum:]_]`,
+      ctx.baseSha,
+      '--',
+    ])
+    return paths
+      .toString('utf8')
+      .split('\0')
+      .filter(Boolean)
+      .map((file) => resolve(ctx.repoRoot, file))
+  }
+
+  const ownDeclarations = join(packageRoot, 'dist', 'index.d.ts')
+  return {
+    cwd: ctx.cwd,
+    scope,
+    importsChanged,
+    touches: (file: string) =>
+      changed.has(file) || (file !== ownDeclarations && !visible.has(file)),
+  }
+}
+
 interface DiscoveryResult {
   lawFiles: string[]
   copyFiles: string[]
   sourceContents: Map<string, string>
   baseTsconfig: string | undefined
   candidates: MutantSpec[]
+  affectedSources: Set<string>
 }
 
 function discoverProject(
@@ -848,6 +977,7 @@ function discoverProject(
   filters: string[],
   workRoot: string,
   config: Config,
+  changes?: ReturnType<typeof changedScope>,
 ): DiscoveryResult {
   const lawFiles = discoverLaws(cwd, config).filter(
     (file) => !filters.length || filters.some((filter) => displayPath(cwd, file).includes(filter)),
@@ -907,6 +1037,7 @@ function discoverProject(
 
     const lawFileSet = new Set(readable.map((f) => resolve(f)))
     const copyFileSet = new Set<string>(lawFileSet)
+    const affectedSources = new Set<string>()
     const reachedByLaw = new Map<string, Set<string>>()
     const translator = new Translator(program, checker, packageName)
 
@@ -914,16 +1045,27 @@ function discoverProject(
       const source = program.getSourceFile(lawFile)!
       translator.translateFile(source)
       const deps = collectDependencies(program, checker, lawFile)
-      for (const dep of deps) copyFileSet.add(resolve(dep))
 
       for (const reached of translator.fileReached.get(lawFile) ?? []) {
         const full = resolve(reached)
-        copyFileSet.add(full)
+        deps.add(full)
         if (lawFileSet.has(full)) continue
         let set = reachedByLaw.get(full)
         if (!set) reachedByLaw.set(full, (set = new Set()))
         set.add(resolve(lawFile))
       }
+
+      for (const file of deps) copyFileSet.add(file)
+
+      if (changes && !changes.scope.fullReason && [...deps].some(changes.touches)) {
+        changes.scope.affectedLawFiles.push(normalizeSlashes(displayPath(cwd, lawFile)))
+        for (const file of deps) affectedSources.add(file)
+      }
+    }
+
+    if (changes && affectedSources.size && !changes.scope.fullReason) {
+      const rewired = changes.importsChanged().find((file) => affectedSources.has(file))
+      if (rewired) changes.scope.fullReason = `imports changed (${displayPath(cwd, rewired)})`
     }
 
     for (const reached of translator.reached) {
@@ -971,7 +1113,14 @@ function discoverProject(
       sourceContents.set(file, sf ? sf.text : readFileSync(file, 'utf8'))
     }
 
-    return { lawFiles: readable, copyFiles, sourceContents, baseTsconfig, candidates }
+    return {
+      lawFiles: readable,
+      copyFiles,
+      sourceContents,
+      baseTsconfig,
+      candidates,
+      affectedSources,
+    }
   } finally {
     api.close()
   }
@@ -1441,6 +1590,7 @@ class AuditWorker {
     lean: string,
     cache: boolean,
     timeoutMs: number,
+    compare = false,
   ): Promise<
     | { ok: true; report: Report; durationMs: number }
     | { ok: false; reason: 'timeout' | 'infra'; detail: string; durationMs: number }
@@ -1462,13 +1612,39 @@ class AuditWorker {
     writeFileSync(targetFile, mutatedText)
     this.lastMutatedOriginal = mutant.sourceFile
 
+    let lawFiles = mutant.lawFiles.map((f) => this.workspace.mapFile(f))
+
+    if (compare) {
+      const stem = 'pudding_' + mutant.id + '_' + process.pid
+      const original = join(
+        dirname(targetFile),
+        stem + targetFile.slice(targetFile.lastIndexOf('.')),
+      )
+      const law = join(dirname(targetFile), stem + '.law.ts')
+      const names = mutant.comparisonTypes!.map((_, i) => 'arg' + i).join(', ')
+      const specifier = (file: string) => JSON.stringify('./' + basename(file))
+      const types = mutant.comparisonTypes!.join(', ')
+      writeFileSync(original, originalText, { flag: 'wx' })
+      writeFileSync(
+        law,
+        `import {domain, reference${types.includes('Integer') ? ', type Integer' : ''}} from '@bytewaveco/pudding'
+import { ${mutant.functionName} as before } from ${specifier(original)}
+import { ${mutant.functionName} as after } from ${specifier(targetFile)}
+reference('compare', domain<[${types}]>(), ([${names}]) => before(${names}), ([${names}]) => after(${names}))
+`,
+        { flag: 'wx' },
+      )
+      changedFiles.push(original, law)
+      lawFiles = [law]
+    }
+
     const request: WorkerRunRequest = {
       type: 'run',
       mutantId: mutant.id,
       cwd: this.workspace.cwd,
       changedFiles,
       cache,
-      lawFiles: mutant.lawFiles.map((f) => this.workspace.mapFile(f)),
+      lawFiles,
       lean,
       ...(this.workspace.tsconfig ? { tsconfig: this.workspace.tsconfig } : {}),
     }
@@ -1634,9 +1810,58 @@ async function runWorkerLoop(): Promise<void> {
   })
 }
 
+function isScalarLiteral(value: string | undefined): boolean {
+  if (!value) return false
+  if (/^(-?\d+n|true|false)$/.test(value)) return true
+  if (/^-?\d+$/.test(value)) return Number.isSafeInteger(Number(value))
+  if (!value.startsWith('"')) return false
+
+  try {
+    return JSON.stringify(JSON.parse(value)) === value
+  } catch {
+    return false
+  }
+}
+
+function analyzeSurvivor(report: Report, mutant: MutantSpec): SurvivorAnalysis {
+  const unknown = { status: 'unknown' } as const
+  const law = report.laws[0]
+
+  if (!law || report.laws.length !== 1 || report.errors.length || report.warnings.length)
+    return unknown
+
+  const domain = '[' + mutant.comparisonTypes!.join(', ') + ']'
+
+  if (report.ok && law.status === 'proved' && law.obligations)
+    return { status: 'equivalent', domain }
+
+  const finding = law.findings[0]
+
+  if (law.findings.length !== 1 || finding?.kind !== 'counterexample' || !finding.inputs)
+    return unknown
+
+  const values = finding.values
+  if (!values || values.actual === values.expected) return unknown
+  const args = mutant.comparisonTypes!.map((_, i) => finding.inputs!['x' + i])
+  const { actual: original, expected } = values
+  if (![...args, original, expected].every(isScalarLiteral)) return unknown
+  const regression = `import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { ${mutant.functionName} } from ${JSON.stringify('./' + basename(mutant.file))}
+
+test('preserve ${mutant.functionName} ${mutant.id}', () => assert.equal(${mutant.functionName}(${args.join(', ')}), ${original}))`
+  return {
+    status: 'different',
+    domain,
+    inputs: finding.inputs,
+    original,
+    mutant: expected,
+    regression,
+  }
+}
+
 export async function runAudit(options: AuditOptions): Promise<AuditReport> {
   const started = performance.now()
-  const cwd = resolve(options.cwd)
   const filters = options.filters ?? []
   const limit = options.limit ?? DEFAULT_LIMIT
   const mutantTimeoutMs = options.mutantTimeoutMs ?? DEFAULT_MUTANT_TIMEOUT_MS
@@ -1660,6 +1885,9 @@ export async function runAudit(options: AuditOptions): Promise<AuditReport> {
     throw new Error(`totalTimeoutMs must be a positive number, got ${totalTimeoutMs}`)
   }
 
+  const changes =
+    options.changed === undefined ? undefined : changedScope(options.cwd, options.changed)
+  const cwd = changes?.cwd ?? resolve(options.cwd)
   await ensureCompiler(cwd)
   if (compilerProblem) throw new Error(compilerProblem)
 
@@ -1670,7 +1898,7 @@ export async function runAudit(options: AuditOptions): Promise<AuditReport> {
 
   try {
     const discoverStart = performance.now()
-    const discovered = discoverProject(cwd, filters, workRoot, config)
+    const discovered = discoverProject(cwd, filters, workRoot, config, changes)
     const discoverMs = Math.round(performance.now() - discoverStart)
 
     const projectRoot = commonAncestor([
@@ -1737,11 +1965,26 @@ export async function runAudit(options: AuditOptions): Promise<AuditReport> {
       set.add(lawIdentity(baselineStage.cwd, entry))
     }
 
-    const eligible = discovered.candidates.filter((m) =>
+    const candidates = discovered.candidates.filter((m) =>
       m.lawFiles.some(
         (lf) => (provedByLawFile.get(normalizeSlashes(displayPath(cwd, lf)))?.size ?? 0) > 0,
       ),
     )
+    const scope = changes?.scope
+    const eligible =
+      scope && !scope.fullReason
+        ? candidates.filter((m) => discovered.affectedSources.has(m.sourceFile))
+        : candidates
+
+    if (scope) {
+      scope.skippedCandidates = candidates.length - eligible.length
+
+      if (scope.fullReason)
+        scope.affectedLawFiles = discovered.lawFiles.map((f) =>
+          normalizeSlashes(displayPath(cwd, f)),
+        )
+    }
+
     const selected = eligible.slice(0, limit)
     const truncatedByLimit = eligible.length > limit
 
@@ -1826,7 +2069,31 @@ export async function runAudit(options: AuditOptions): Promise<AuditReport> {
               lawsChecked: expectedProved.size,
               lawsProved: 0,
             }
+        let analysis: SurvivorAnalysis | undefined
+
+        if (classified.status === 'survived') {
+          analysis = { status: 'unknown' }
+          const budget = Math.min(
+            deadline - performance.now(),
+            mutantTimeoutMs - outcome.durationMs,
+          )
+
+          if (mutant.comparisonTypes && budget > 0) {
+            const comparison = await worker.evaluate(
+              mutant,
+              discovered.sourceContents,
+              lean,
+              config.cache ?? true,
+              budget,
+              true,
+            )
+            outcome.durationMs += comparison.durationMs
+            if (comparison.ok) analysis = analyzeSurvivor(comparison.report, mutant)
+          }
+        }
+
         results[idx] = {
+          ...(analysis ? { analysis } : {}),
           id,
           file,
           functionName,
@@ -1847,6 +2114,7 @@ export async function runAudit(options: AuditOptions): Promise<AuditReport> {
     for (const r of completed) counts[r.status]++
 
     return {
+      ...(scope ? { scope } : {}),
       advisory: true,
       notice: ADVISORY_NOTICE,
       cwd,
@@ -1886,7 +2154,7 @@ export async function runAudit(options: AuditOptions): Promise<AuditReport> {
 
 export function formatAudit(
   report: AuditReport,
-  options: { color: boolean; json: boolean },
+  options: { color: boolean; json: boolean; regressions?: boolean },
 ): string {
   if (options.json) return JSON.stringify(report, null, 2) + '\n'
 
@@ -1897,6 +2165,14 @@ export function formatAudit(
   const lines: string[] = []
 
   lines.push(` ${paint(33, report.notice)}`)
+
+  if (report.scope) {
+    const { base, baseSha, affectedLawFiles, skippedCandidates, fullReason } = report.scope
+    lines.push(
+      ` Since ${base} (${baseSha.slice(0, 7)}) — ${fullReason ? 'full audit because ' + fullReason : `${affectedLawFiles.length} affected law files, ${skippedCandidates} unrelated candidates skipped`}`,
+    )
+  }
+
   lines.push('')
 
   const files = [...new Set(report.mutants.map((m) => m.file))]
@@ -1919,6 +2195,15 @@ export function formatAudit(
             `      all ${m.lawsProved} proved ${m.lawsProved === 1 ? 'law' : 'laws'} still proved with runtime cross-check`,
           ),
         )
+        const a = m.analysis
+
+        if (a?.status === 'equivalent') lines.push('      equivalent on ' + a.domain + ' (proved)')
+        else if (a?.status === 'different') {
+          lines.push(
+            `      ${m.functionName}(${Object.values(a.inputs).join(', ')}) gives ${a.original} originally and ${a.mutant} after mutation`,
+          )
+          if (options.regressions) lines.push(a.regression)
+        } else lines.push('      equivalence unknown')
       } else if (m.status === 'killed') {
         const inputs =
           m.killedBy?.inputs && Object.keys(m.killedBy.inputs).length
@@ -1972,12 +2257,20 @@ export async function audit(
   filters: string[],
   json: boolean,
   limit: number,
+  changed?: string,
+  regressions = false,
 ): Promise<void> {
-  const report = await runAudit({ cwd, filters, limit })
+  const report = await runAudit({
+    cwd,
+    filters,
+    limit,
+    ...(changed !== undefined ? { changed } : {}),
+  })
   process.stdout.write(
     formatAudit(report, {
       color: process.stdout.isTTY === true && !json,
       json,
+      regressions,
     }),
   )
 }

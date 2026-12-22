@@ -528,3 +528,215 @@ law('result is at least lo', domain<[bigint, bigint]>(), ([x, lo]) => {
     }
   })
 })
+
+test('changed audit follows Git and TypeScript dependencies before spending its limit', async (t) => {
+  const use = (
+    name: string,
+    importPath: string,
+    expected: string,
+  ) => `import {domain,expect,law} from '@bytewaveco/pudding'
+import { ${name} } from './${importPath}.ts'
+law('${name}',domain<bigint>(),x=>expect(${name}(x)).toBe(${expected}))
+`
+
+  const root = makeTempProject({
+    'pkg/tsconfig.json': '{"compilerOptions":{"strict":true}}',
+    'pkg/a.ts': 'export function increment(x:bigint){return x+1n}',
+    'pkg/a.law.ts': use('increment', 'a', 'x+1n'),
+    'pkg/z.ts':
+      "import {unit} from './nested.ts'\nexport function decrement(x:bigint){return x-unit}",
+    'pkg/nested.ts': "export { unit } from './value.ts'",
+    'pkg/value.ts': 'export const unit = 1n',
+    'pkg/z.law.ts': use('decrement', 'z', 'x-1n'),
+    'pkg/shared.law.ts': use('decrement', 'z', 'x-1n').replace(
+      "law('decrement'",
+      "law('second check'",
+    ),
+  })
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+
+  const git = (...args: string[]) =>
+    execFileSync(
+      'git',
+      [
+        '-c',
+        'user.name=Test',
+        '-c',
+        'user.email=test@example.com',
+        '-c',
+        'commit.gpgsign=false',
+        ...args,
+      ],
+      { cwd: root, encoding: 'utf8' },
+    ).trim()
+
+  git('init', '-q')
+  git('add', '.')
+  git('commit', '-qm', 'baseline')
+  const cwd = join(root, 'pkg')
+  const changed = () => runAudit({ cwd, changed: 'HEAD', limit: 1 })
+  const clean = await changed()
+  assert.equal(clean.baseline.provedLaws, 3)
+  assert.equal(clean.mutantsTested, 0)
+  assert.equal(clean.truncatedByLimit, false)
+  assert.equal(clean.scope?.baseSha, git('rev-parse', 'HEAD'))
+  assert.ok(clean.scope!.skippedCandidates > 1)
+  await assert.rejects(runAudit({ cwd, changed: 'not-a-revision' }), /unknown git revision/)
+
+  writeFileSync(join(cwd, 'value.ts'), 'export const unit = 2n - 1n')
+  git('add', 'pkg/value.ts')
+  const staged = JSON.parse(
+    runCliAudit(cwd, ['--changed', 'HEAD', '--json', '--limit', '1']),
+  ) as AuditReport
+  assert.deepEqual(staged.scope?.affectedLawFiles, ['shared.law.ts', 'z.law.ts'])
+  assert.equal(staged.mutants[0]?.file, 'z.ts')
+  assert.equal(staged.mutants[0]?.lawsChecked, 2)
+  assert.equal(staged.truncatedByLimit, true)
+  assert.equal(
+    staged.candidatesGenerated + staged.scope!.skippedCandidates,
+    clean.scope!.skippedCandidates,
+  )
+  git('restore', '--source=HEAD', '--staged', '--worktree', 'pkg/value.ts')
+
+  writeFileSync(join(cwd, 'z.law.ts'), use('decrement', 'z', 'x+(-1n)'))
+  const edited = await changed()
+  assert.deepEqual(edited.scope?.affectedLawFiles, ['z.law.ts'])
+  assert.deepEqual(
+    edited.mutants.map((m) => [m.id, m.status, m.lawsChecked]),
+    staged.mutants.map((m) => [m.id, m.status, m.lawsChecked]),
+  )
+  writeFileSync(join(cwd, 'z.law.ts'), use('increment', 'a', 'x+1n'))
+  const rewired = await changed()
+  assert.match(rewired.scope?.fullReason ?? '', /imports changed/)
+  assert.equal(rewired.scope?.skippedCandidates, 0)
+  git('restore', 'pkg/z.law.ts')
+  writeFileSync(join(cwd, 'new.law.ts'), use('increment', 'a', 'x+1n'))
+  const added = await changed()
+  assert.deepEqual(added.scope?.affectedLawFiles, ['new.law.ts'])
+  assert.equal(added.mutants[0]?.file, 'a.ts')
+  assert.equal(added.mutants[0]?.lawsChecked, 2)
+  rmSync(join(cwd, 'new.law.ts'))
+
+  writeFileSync(
+    join(cwd, 'tsconfig.json'),
+    '{"compilerOptions":{"strict":true,"noUnusedLocals":true}}',
+  )
+  const full = await changed()
+  assert.match(full.scope?.fullReason ?? '', /tsconfig/)
+  assert.equal(full.scope?.skippedCandidates, 0)
+  assert.equal(full.candidatesGenerated, clean.scope?.skippedCandidates)
+  git('restore', 'pkg/tsconfig.json')
+  git('rm', '-q', 'pkg/shared.law.ts')
+  const removed = await changed()
+  assert.match(removed.scope?.fullReason ?? '', /removed/)
+  assert.equal(removed.scope?.skippedCandidates, 0)
+  git('restore', '--source=HEAD', '--staged', '--worktree', 'pkg/shared.law.ts')
+  git('mv', 'pkg/shared.law.ts', 'pkg/shared.disabled')
+  const renamed = await changed()
+  assert.match(renamed.scope?.fullReason ?? '', /renamed.*shared\.law\.ts/)
+  assert.equal(renamed.scope?.skippedCandidates, 0)
+
+  writeFileSync(join(cwd, 'a.ts'), 'export function increment(x:bigint){return x}')
+  await assert.rejects(changed(), /baseline must pass/)
+})
+
+test('survivor comparison proves equivalence or shows a distinguishing input and a runnable test', async (t) => {
+  const dir = makeTempProject({
+    'money.ts': ORIGINAL_MONEY_TS,
+    'money.law.ts': ORIGINAL_MONEY_LAW_TS,
+  })
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const report = await runAudit({ cwd: dir, limit: 32 })
+  const rounding = report.mutants.find((m) => m.kind === 'rounding-boundary')
+  assert.equal(rounding?.status, 'survived')
+  const analysis = rounding?.analysis
+  assert.ok(analysis?.status === 'different')
+  assert.match(analysis.inputs.x0!, /^-?50n$/)
+  assert.equal(analysis.original, analysis.inputs.x0 === '50n' ? '1n' : '-1n')
+  assert.equal(analysis.mutant, '0n')
+  assert.ok(
+    report.mutants.some((m) => m.functionName === 'abs' && m.analysis?.status === 'equivalent'),
+  )
+  assert.ok(report.mutants.some((m) => m.kind === 'swap-operands'))
+  const regression = join(dir, 'rounding.test.ts')
+  writeFileSync(regression, analysis.regression)
+
+  const check = () =>
+    spawnSync(process.execPath, ['--test', regression], {
+      encoding: 'utf8',
+      env: { ...process.env, NODE_TEST_CONTEXT: undefined },
+    })
+
+  assert.equal(check().status, 0)
+  writeFileSync(join(dir, 'money.ts'), ORIGINAL_MONEY_TS.replace('-50n : 50n', '-49n : 49n'))
+  assert.match(check().stdout, /0n !== -?1n/)
+})
+
+test('counterexamples replay structured inputs against the named law after a fix', (t) => {
+  const source = `import {describe, law, expect, domain} from '@bytewaveco/pudding'
+import { negate } from './negate.js'
+describe('sign', () => {
+  law('preserve', domain<{ pair: [bigint, boolean] }>(), ({pair}) => {
+    if (pair[1]) expect(negate(pair[0])).toEqual(pair[0])
+  })
+})`
+  const dir = makeTempProject({
+    'sign.law.ts': source,
+    'negate.ts': 'export function negate(x: bigint){return -x}',
+  })
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const cli = spawnSync(process.execPath, [cliPath, '--cwd', dir, '--regressions', '--json'], {
+    encoding: 'utf8',
+  })
+  assert.equal(cli.status, 1)
+  const report = JSON.parse(cli.stdout) as Report
+  const testSource = report.laws[0]?.findings[0]?.regression
+  assert.ok(testSource, cli.stdout)
+  const path = join(dir, 'sign.test.ts')
+  writeFileSync(path, testSource)
+
+  const check = () =>
+    spawnSync(process.execPath, ['--test', path], {
+      encoding: 'utf8',
+      env: { ...process.env, NODE_TEST_CONTEXT: undefined },
+    })
+
+  assert.match(check().stdout, /expectation failed/)
+  writeFileSync(join(dir, 'negate.ts'), 'export function negate(x: bigint){return x}')
+  assert.equal(check().status, 0)
+  writeFileSync(join(dir, 'sign.law.ts'), source.replace("'sign'", "'renamed'"))
+  assert.match(check().stdout, /Expected one law/)
+  writeFileSync(
+    join(dir, 'sign.law.ts'),
+    source.replace(
+      'negate(pair[0])',
+      '/^no$/.test(String(negate(pair[0]))) ? pair[0] : pair[0]+1n',
+    ),
+  )
+  const fallback = spawnSync(process.execPath, [cliPath, '--cwd', dir, '--regressions', '--json'], {
+    encoding: 'utf8',
+  })
+  const finding = (JSON.parse(fallback.stdout) as Report).laws[0]?.findings[0]
+  assert.equal(finding?.message, 'the law fails when executed')
+  assert.ok(finding?.regression)
+  writeFileSync(path, finding.regression)
+  assert.match(check().stdout, /expectation failed/)
+})
+
+test('integer comparisons describe their domain and find off-by-one witnesses', async (t) => {
+  const cwd = makeTempProject({
+    'edge.ts': `export function edge(x: number) {return x < 10 ? 0 : 1}`,
+    'edge.law.ts': `import {domain,law,expect,type Integer} from '@bytewaveco/pudding'
+import {edge} from './edge.ts'
+law('nonnegative', domain<Integer<0,20>>(), x => expect(edge(x) >= 0).toBe(true))`,
+  })
+  t.after(() => rmSync(cwd, { recursive: true, force: true }))
+  const report = await runAudit({ cwd, limit: 12 })
+  const next = report.mutants.find((m) => m.description === 'replace `10` with `11`')
+  assert.equal(next?.analysis?.status, 'different', JSON.stringify(next))
+
+  if (next?.analysis?.status === 'different') {
+    assert.equal(next.analysis.domain, '[Integer]')
+    assert.equal(next.analysis.inputs.x0, '10')
+  }
+})

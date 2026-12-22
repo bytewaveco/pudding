@@ -446,9 +446,25 @@ without it.
 
 ## Reviewing a change
 
-These review tools are available in the source checkout.
+These review tools are available in the source checkout. See the
+[reference and contract examples](../examples/contracts.law.ts) for ways to
+strengthen a law after finding a gap.
 
-- [`pudding audit`](audit.md) tries deliberately changed implementations against your laws. Inspect surviving changes for missing requirements or equivalent behavior.
+Run `pudding --regressions` to print a Node test for a concrete failing
+input. With `--json`, look for `finding.regression`. Save one snippet as
+a sibling `*.test.ts` of the **law file** and run `node --test path/to/file.test.ts`
+from the project root. The test calls `replayLaw` from
+`@bytewaveco/pudding/runner` in a fresh worker with the original structured
+input, using the project's TypeScript import resolution. It runs without
+Lean. A missing or duplicate full law name fails the test. Keep the original
+assertion around. Weakening it also weakens the replay.
+
+Pudding only emits a test when it can reconstruct the law input. A failed
+proof alone supplies no input. Pudding omits symbolic loop witnesses,
+exactness checks and contract preconditions that lack a corresponding
+runtime assertion.
+
+- [`pudding audit`](audit.md) tries deliberately changed implementations against your laws. Use [`pudding audit --changed HEAD`](audit.md#incremental-audits) to focus on local edits. Inspect survivors for missing requirements or equivalent behavior.
 - [`pudding diff origin/main`](diff.md) highlights structural changes to specifications. Review domain and predicate edits alongside proof changes.
 - `--verbose` shows the generated Lean goal for a failed proof obligation. The JSON reporter exposes `obligation` and `goal` on those findings. Use `--emit` for the full proof file.
 

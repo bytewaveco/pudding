@@ -41,6 +41,7 @@ Commit messages follow `type(scope): summary`, as in
 - [src/project.ts](src/project.ts) shares compiler setup, discovery and dependencies across checks and audits.
 - [src/composition.ts](src/composition.ts) constructs ordered contract goals and their concrete counterparts.
 - [src/audit.ts](src/audit.ts) stages and evaluates implementation mutations.
+- [src/git.ts](src/git.ts) reads Git revisions and changed paths for diffs and incremental audits.
 - [src/diff.ts](src/diff.ts) compares specification syntax across Git revisions.
 - [src/replay.ts](src/replay.ts) replays and shrinks legal model histories against implementation adapters.
 - [src/runner.ts](src/runner.ts): the run, caching and explaining failures.
@@ -70,6 +71,27 @@ so each function is compared with a copy that has one constant or operator
 changed; when Node finds an input on which the two differ, the law that they
 are equal must not be proved. Programs that expose a problem are kept under
 `.lab/fuzz/failures/`.
+
+### Contract differential fuzzing
+
+```sh
+npm run fuzz -- --contracts --seed 3 --programs 300
+```
+
+Each generated caller uses a partial bigint function on several paths.
+Node evaluates every input in a small domain. The fuzzer checks both the
+inlined and composed laws against that table, then changes one answer and
+checks the reported counterexample. It also tests guarded calls over
+unbounded bigints and deliberately violates a precondition.
+
+An exact guarantee must prove the true caller, a weak one must leave it
+unproved, and a false contract must block dependent proofs. By default
+Pudding's own runtime cross-check is disabled for this test so it cannot
+mask a bad proof. Pass `--cross-check` to exercise that path too.
+
+Reproduce a run with its seed and program count. `--keep` retains generated
+batches. On disagreement, inspect the implementation, law file and
+`verdict.json` under `.lab/fuzz/failures/seed-<seed>-contracts-f<index>/`.
 
 ## Shipping Lean as a package
 

@@ -47,7 +47,7 @@ fn proves_examples_rs_with_lean_and_cross_check() {
     let failed = report["failed"].as_u64().unwrap();
 
     assert_eq!(failed, 0, "unexpected failures: {stdout}");
-    assert_eq!(proved, 28, "expected 28 proved laws, got: {stdout}");
+    assert_eq!(proved, 32, "expected 32 proved laws, got: {stdout}");
     assert_eq!(sampled, 1, "expected 1 sampled fallback law, got: {stdout}");
 
     // Under --strict, the fallback law must fail.

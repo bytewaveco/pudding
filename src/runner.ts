@@ -13,7 +13,7 @@ import {
 } from 'node:fs'
 import { createRequire } from 'node:module'
 import { homedir } from 'node:os'
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { Worker } from 'node:worker_threads'
 
@@ -61,7 +61,7 @@ import {
   useRustBackend,
 } from './rust-bridge.ts'
 import { findInput, showInputs, showValue } from './search.ts'
-import { Translator, type Law, type LawInstance } from './translate.ts'
+import { Translator, type Law, type LawInstance, type ArgShape } from './translate.ts'
 
 import type { FileOutcome, Job, RuntimeMap } from './crosscheck.ts'
 import type { Config } from './index.ts'
@@ -118,6 +118,7 @@ export interface RunOptions extends Config {
   name?: string
   emit?: string
   receipt?: string
+  regressions?: boolean
   session?: WatchSession
   changedFiles?: string[]
 }
@@ -191,6 +192,8 @@ export interface Receipt {
 export type Status = 'proved' | 'checked' | 'sampled' | 'failed' | 'skipped' | 'todo'
 
 export interface Finding {
+  values?: { actual: string; expected: string }
+  regression?: string
   obligation?: string
   goal?: string
   kind:
@@ -550,6 +553,90 @@ function runtimeMap(
   }
 
   return map
+}
+
+export async function replayLaw(file: URL, name: string, input: unknown): Promise<void> {
+  const path = fileURLToPath(file)
+  const cwd = process.cwd()
+  await ensureCompiler(cwd)
+  if (compilerProblem) throw new Error(compilerProblem)
+  const { config } = await loadConfig(cwd)
+  const base = resolve(cwd, config.tsconfig ?? 'tsconfig.json')
+  const tsconfig = writeProject(
+    dirname(cachePath(cwd)),
+    existsSync(base) ? base : undefined,
+    [path],
+    true,
+  )
+  const api = new API({ cwd })
+  let map: RuntimeMap
+
+  try {
+    const project = openProject(api, tsconfig)
+    if (!project) throw new Error('Cannot open the regression project')
+    map = runtimeMap(project.program, project.checker, (message) => {
+      throw new Error(message)
+    })
+  } finally {
+    api.close()
+  }
+
+  const entry = new URL(import.meta.url.replace(/runner\.(ts|js)$/, 'crosscheck.$1'))
+  const worker = new Worker(entry, {
+    workerData: { map, replay: { file: path, name, input } },
+  })
+
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('Regression timed out')), RUNTIME_TIMEOUT_MS)
+      worker.on('message', (message) => {
+        if (message === 'done') resolve()
+      })
+      worker.once('error', reject)
+      worker.once('exit', () => {
+        clearTimeout(timer)
+        reject(new Error('Regression worker exited early'))
+      })
+    })
+  } finally {
+    await worker.terminate()
+  }
+}
+
+function regressionTest(
+  law: Law,
+  instance: LawInstance,
+  env: Map<string, ir.Scalar>,
+): string | undefined {
+  const arg = instance.arg
+  if (!arg || instance.binders.some((b) => !env.has(b.name))) return
+
+  const literal = (s: ArgShape): string => {
+    switch (s.k) {
+      case 'undefined':
+      case 'null':
+        return s.k
+      case 'const':
+        return ir.showScalar(s.value, s.num)
+      case 'binder':
+        return ir.showScalar(env.get(s.name)!, instance.binders.find((b) => b.name === s.name)?.num)
+      case 'array':
+        return '[' + s.items.map(literal).join(', ') + ']'
+      case 'record':
+        return (
+          '{' +
+          s.fields.map(([k, v]) => '[' + JSON.stringify(k) + ']: ' + literal(v)).join(', ') +
+          '}'
+        )
+    }
+  }
+
+  const name = JSON.stringify(law.name)
+  const file = JSON.stringify('./' + encodeURIComponent(basename(law.file)))
+  return `import { test } from 'node:test'
+import { replayLaw } from '@bytewaveco/pudding/runner'
+
+test(${name}, () => replayLaw(new URL(${file}, import.meta.url), ${name}, ${literal(arg)}))`
 }
 
 function executeLaws(
@@ -1388,6 +1475,12 @@ export async function run(options: RunOptions = {}): Promise<Report> {
           ? [...obligation.extraBinders, ...instance.binders]
           : instance.binders
         const inputs = showInputs(binders, assignment)
+        const regression =
+          options.regressions &&
+          !obligation.extraBinders?.length &&
+          ['expect', 'nothrow', 'tdz', 'null', 'undefined', 'unreachable'].includes(obligation.kind)
+            ? regressionTest(law, instance, assignment)
+            : undefined
         const defsMap = instance.defs?.length
           ? new Map(instance.defs.map((d) => [d.name, d]))
           : undefined
@@ -1400,6 +1493,12 @@ export async function run(options: RunOptions = {}): Promise<Report> {
             : sides?.negated
               ? 'anything but '
               : ''
+          const values = sides
+            ? {
+                actual: showValue(sides.actual, found, sides.num, defsMap),
+                expected: showValue(sides.expected, found, sides.num, defsMap),
+              }
+            : undefined
           entry.findings.push({
             kind: 'counterexample',
             message:
@@ -1407,10 +1506,12 @@ export async function run(options: RunOptions = {}): Promise<Report> {
                 ? `call does not satisfy the precondition of "${obligation.precondition}"`
                 : 'the expectation does not hold',
             ...at,
+            ...(regression ? { regression } : {}),
             inputs,
-            ...(sides
+            ...(values
               ? {
-                  detail: `actual:   ${showValue(sides.actual, found, sides.num, defsMap)}\nexpected: ${prefix}${showValue(sides.expected, found, sides.num, defsMap)}`,
+                  values,
+                  detail: `actual:   ${values.actual}\nexpected: ${prefix}${values.expected}`,
                 }
               : {}),
           })
@@ -1436,6 +1537,7 @@ export async function run(options: RunOptions = {}): Promise<Report> {
               : {
                   kind: 'throws',
                   ...at,
+                  ...(regression ? { regression } : {}),
                   inputs,
                   message:
                     obligation.kind === 'nothrow'
@@ -1703,10 +1805,16 @@ export async function run(options: RunOptions = {}): Promise<Report> {
           const entry = lawReports.get(law)!
 
           if (result.failure) {
-            const { kind, inputs, actual, expected } = result.failure
+            const { kind, inputs, actual, expected, assignment, instanceIndex } = result.failure
+            const instance = law.instances[instanceIndex]
+            const regression =
+              options.regressions && kind === 'counterexample' && instance
+                ? regressionTest(law, instance, assignment)
+                : undefined
             entry.findings.push({
               kind,
               inputs,
+              ...(regression ? { regression } : {}),
               file: law.file,
               line: law.line,
               column: law.column,

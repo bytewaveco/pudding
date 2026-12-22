@@ -44,6 +44,8 @@ export interface LawOutcome {
   failure?: {
     kind: 'counterexample' | 'mismatch'
     inputs: Record<string, string>
+    instanceIndex: number
+    assignment: Map<string, Scalar>
     actual: boolean
     expected: boolean
   }
@@ -166,12 +168,12 @@ async function register(
   }
 }
 
-async function execute(job: Job, report: (outcome: FileOutcome) => void) {
+function installHooks(map: RuntimeMap) {
   const rerouted = new Set<string>()
   registerHooks({
     resolve(specifier, context, nextResolve) {
       const target = context.parentURL?.startsWith('file:')
-        ? job.map.resolutions.get(pathOf(context.parentURL))?.get(specifier)
+        ? map.resolutions.get(pathOf(context.parentURL))?.get(specifier)
         : undefined
       if (!target) return nextResolve(specifier, context)
 
@@ -189,7 +191,7 @@ async function execute(job: Job, report: (outcome: FileOutcome) => void) {
     },
     load(url, context, nextLoad) {
       const result = nextLoad(url, context)
-      const edits = url.startsWith('file:') ? job.map.edits.get(pathOf(url)) : undefined
+      const edits = url.startsWith('file:') ? map.edits.get(pathOf(url)) : undefined
       if (!edits || result.source === undefined || result.source === null) return result
       let text =
         typeof result.source === 'string'
@@ -216,6 +218,12 @@ async function execute(job: Job, report: (outcome: FileOutcome) => void) {
       return { ...result, source: text }
     },
   })
+
+  return rerouted
+}
+
+async function execute(job: Job, report: (outcome: FileOutcome) => void) {
+  const rerouted = installHooks(job.map)
 
   for (const { file, registered, laws } of job.files) {
     const outcome: FileOutcome = { file, laws: [] }
@@ -271,6 +279,8 @@ async function execute(job: Job, report: (outcome: FileOutcome) => void) {
             result.failure = {
               kind: law.unproved ? 'counterexample' : 'mismatch',
               inputs: showInputs(instance.binders, env),
+              instanceIndex: law.instances.indexOf(instance),
+              assignment: new Map(env),
               actual,
               expected,
             }
@@ -291,6 +301,18 @@ async function execute(job: Job, report: (outcome: FileOutcome) => void) {
 
 if (parentPort) {
   const port = parentPort
-  await execute(workerData as Job, (outcome) => port.postMessage(outcome))
+
+  if (workerData.replay) {
+    const { file, name, input } = workerData.replay
+    const rerouted = installHooks(workerData.map)
+    const laws = await register(file)
+    if (rerouted.size) throw new Error([...rerouted].join('\n'))
+    if (!Array.isArray(laws)) throw new Error(laws.message)
+    const matches = laws.filter((l) => l.name === name)
+    const callback = matches[0]?.callback
+    if (matches.length !== 1 || !callback) throw new Error('Expected one law named ' + name)
+    await callback(input)
+  } else await execute(workerData as Job, (outcome) => port.postMessage(outcome))
+
   port.postMessage('done')
 }
