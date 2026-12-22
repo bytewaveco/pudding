@@ -295,8 +295,8 @@ with an index signature, such as `Record<string, boolean>`, cannot be an input
 either, because its values cannot be listed.
 
 A law's callback is an ordinary synchronous function, and a law file contains
-only `law()` and `describe()` calls and declarations at its top level, so that
-every law that would be registered is also read.
+only declarations and calls to `law()`, `reference()`, `contract()` and
+`describe()` at its top level. This lets Pudding read every registered law.
 
 Inside a law you can declare values, loop, guard with `if`, leave early with
 `return`, call helpers that assert, and assert with `expect(a)` matchers:
