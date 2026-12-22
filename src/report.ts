@@ -46,6 +46,8 @@ export function format(
     lines.push(`      ${paint(31, f.message)}`)
     lines.push(dim(`      ${path(f.file)}:${f.line}:${f.column}${f.text ? `  ${f.text}` : ''}`))
 
+    if (f.regression) lines.push(f.regression)
+
     if (f.inputs && Object.keys(f.inputs).length) {
       lines.push(
         `      with ${Object.entries(f.inputs)

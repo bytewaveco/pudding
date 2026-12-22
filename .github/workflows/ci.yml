@@ -41,11 +41,15 @@ jobs:
       - run: npm run proof
       - run: npm run test:package
       - run: npm run fuzz -- --seed ${{ github.run_number }} --programs 300
+      - run: node scripts/fuzz.mjs --contracts --seed ${{ github.run_number }} --programs 30
       # The same again with tsrs reading the code instead of TypeScript.
       - run: npm test
         env:
           PUDDING_COMPILER: tsrs
       - run: npm run fuzz -- --seed ${{ github.run_number }} --programs 300
+        env:
+          PUDDING_COMPILER: tsrs
+      - run: node scripts/fuzz.mjs --contracts --cross-check --seed ${{ github.run_number }} --programs 30
         env:
           PUDDING_COMPILER: tsrs
       # Rust workspace (pudding-core, pudding, cargo-pudding, examples-rs) and TS<->Rust N-API bridge.
@@ -58,7 +62,9 @@ jobs:
         env:
           PUDDING_BACKEND: rust
           PUDDING_NAPI_ADDON: ${{ github.workspace }}/.lab/core-pkg/pudding_napi.node
-      - run: npm run fuzz -- --seed ${{ github.run_number }} --programs 300
+      - run: |
+          npm run fuzz -- --seed ${{ github.run_number }} --programs 300
+          node scripts/fuzz.mjs --contracts --seed ${{ github.run_number }} --programs 30
         env:
           PUDDING_BACKEND: rust
           PUDDING_NAPI_ADDON: ${{ github.workspace }}/.lab/core-pkg/pudding_napi.node

@@ -109,15 +109,17 @@ export function collectDependencies(
   return visited
 }
 
+export const CONFIG_NAMES = [
+  'pudding.config.ts',
+  'pudding.config.mts',
+  'pudding.config.js',
+  'pudding.config.mjs',
+]
+
 export async function loadConfig(
   cwd: string,
 ): Promise<{ config: Config; file: string | undefined }> {
-  for (const name of [
-    'pudding.config.ts',
-    'pudding.config.mts',
-    'pudding.config.js',
-    'pudding.config.mjs',
-  ]) {
+  for (const name of CONFIG_NAMES) {
     const file = join(cwd, name)
     if (!existsSync(file)) continue
     const module = (await import(

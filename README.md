@@ -74,7 +74,10 @@ Run `cargo pudding --strict` for proofs. `cargo test` executes the laws natively
 - **Inspectable proofs.** Add `--emit laws.lean` to see the generated theorems. Both CLIs use `--strict` to fail laws that were only executed (`checked` or `sampled`).
 - **State machines.** Explore retries, deadlocks and liveness in [TypeScript](examples/orders.model.test.ts) or [Rust](examples-rs/tests/orders_model.rs). These checks run on a model and report their exploration bounds.
 
-The source checkout also includes TypeScript tools for [reference laws and contracts](examples/contracts.law.ts), [mutation audits](docs/audit.md), [specification diffs](docs/diff.md) and [replaying model histories against real implementations](docs/replay.md).
+The source checkout adds reference laws, contracts, mutation audits and
+regression tests for [TypeScript](docs/typescript.md#reviewing-a-change) and
+[Rust](docs/rust.md#reference-laws-and-contracts). TypeScript also supports
+[specification diffs](docs/diff.md) and [implementation replay](docs/replay.md).
 
 ## Agent skill
 

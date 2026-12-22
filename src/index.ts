@@ -65,6 +65,7 @@ export function domain<T>(): Domain<T> {
 
 type Modifier = 'run' | 'skip' | 'only' | 'todo'
 
+const groups: string[] = []
 const registry = () => (globalThis as Record<symbol, unknown>)[REGISTRY] as Registered[] | undefined
 const bridge =
   typeof process !== 'undefined' && process.env['VITEST'] !== undefined && !registry()
@@ -80,7 +81,7 @@ const register =
       typeof second === 'function' ? second : typeof third === 'function' ? third : undefined
     ) as Registered['callback']
 
-    if (collected) collected.push({ name, callback })
+    if (collected) collected.push({ name: [...groups, name].join(' > '), callback })
     else vitest?.defineLaw(modifier, name)
   }
 
@@ -133,7 +134,15 @@ const group =
   (modifier: 'run' | 'skip' | 'only') =>
   (name: string, body: () => void): void => {
     if (vitest && !registry()) vitest.defineGroup(modifier, name, body)
-    else body()
+    else {
+      groups.push(name)
+
+      try {
+        body()
+      } finally {
+        groups.pop()
+      }
+    }
   }
 
 export const describe: Describe = Object.assign(group('run'), {

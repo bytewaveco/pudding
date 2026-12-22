@@ -16,6 +16,8 @@ stop the audit.
 ```sh
 pudding audit [filters...]               # audit up to 24 prioritized mutations
 pudding audit money --limit 16           # filter law files and bound mutations
+pudding audit --changed HEAD             # focus on uncommitted changes
+pudding audit money --regressions        # print tests for differing survivors
 pudding audit money --json               # machine-readable JSON report
 pudding audit --cwd path/to/project
 ```
@@ -25,6 +27,33 @@ pudding audit --cwd path/to/project
 - `--limit <n>`: maximum number of mutations to evaluate (default: `24`).
 - `--json` / `--reporter json`: emit a structured JSON report with `advisory: true`.
 - `--cwd <dir>`: project directory to audit.
+
+## Incremental audits
+
+Use `pudding audit --changed HEAD` while editing, or
+`pudding audit --changed origin/main` to compare with a branch tip.
+The base must resolve to a local commit. Git includes committed differences,
+staged and unstaged edits, and new non-ignored files.
+
+Pudding still runs the strict baseline for every selected law file. It
+follows local imports, type references and transitive dependencies to find
+the law files affected by a change. It then tests mutations in their
+dependencies against **all selected law files** that reach each mutated
+source, including unchanged callers. Filtering happens before `--limit`.
+If nothing is affected, the baseline still runs and no workers start.
+
+The JSON report includes `scope.baseSha`, `scope.affectedLawFiles` and
+`scope.skippedCandidates`. The latter counts unrelated mutations omitted
+before applying the limit. Skipped mutations receive no verdict.
+`scope.fullReason` explains when the audit expands to all candidates in the
+selected files, subject to the same limit. This happens for configuration
+and manifest changes (including JSON and JSONC files), removed or renamed
+source files, and detected changes to import lines in affected files.
+
+This is a file-level review aid. Git cannot see changes in the runtime
+environment, and static imports cannot describe every dynamic dependency.
+Use a full `pudding audit` periodically and after changing the toolchain.
+Neither mode reuses past mutation verdicts.
 
 ## Scope and isolation
 
@@ -41,8 +70,11 @@ Audit does not emit Lean files or verification receipts.
 The staged baseline must pass strict mode with runtime cross-checks and
 prove at least one law. The auditor tries constant returns and compatible
 arguments first, then changes individual guards, branches, operators and
-literals. It interleaves functions so a small budget covers more of the
-implementation. Mutant projects relax only the unused-local and
+literals. It also swaps operands of subtraction, division and remainder,
+tries neighboring integer constants, and moves paired offsets like
+`-50n : 50n` together toward zero. This last edit preserves symmetry while
+changing how half dollars round. Pudding interleaves functions so a small
+budget covers more of the implementation. Mutant projects relax only the unused-local and
 unused-parameter checks, so ignoring a parameter can expose a missing law.
 
 For example, a clamp that always returns its lower bound can satisfy both
@@ -51,6 +83,27 @@ that out. Changing a comparison from `<` to `<=` at an equal boundary may
 leave behavior identical. Inspect survivors before adding a requirement.
 
 ## Checking a survivor
+
+For a survivor Pudding tries a separate `reference` law comparing original
+and mutated implementations in the temporary workspace. The audit verdict
+stays `survived`. JSON reports the comparison under `mutant.analysis`.
+
+- **equivalent** means the return values proved equal throughout the reported input domain with the runtime cross-check enabled.
+- **different** includes the input, the two results and a suggested regression test preserving the original output.
+- **unknown** means no conclusion. This includes unsupported shapes, timeouts and inconclusive proof attempts.
+
+Comparison targets named exports with explicit `bigint`, `boolean`, `string`
+or `number` arguments. Pudding compares numbers over its `Integer` domain.
+The comparison can go beyond the guards in your own laws. Check that the
+input belongs to your intended domain before saving the test. Use
+`--regressions` to print the snippet or read `analysis.regression` in JSON.
+Save it as a sibling `*.test.ts` of the **implementation** and run with
+`node --test`. It should pass on the original code. The command never
+writes tests into your project.
+
+For the Cargo equivalent, see [Rust audits](rust.md#mutation-audits).
+
+### Ordered bounds
 
 Run `pudding audit money --limit 40` in this repository. One survivor
 changes the first clamp comparison from `x < lo` to `x <= lo`. Check it

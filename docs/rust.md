@@ -77,6 +77,74 @@ fn product_of_positives(a: i64, b: i64) {
 }
 ```
 
+## Reference laws and contracts
+
+The following features are available in builds from this checkout.
+Use the qualified macro paths inside a `#[pudding::law]` or a helper it calls.
+The [clamp example](../examples-rs/tests/contracts.rs) uses all three.
+
+```rust
+#[pudding::law]
+fn ordered_clamp(x: i64, lo: i64, hi: i64) {
+    pudding::contract!(lo <= hi, clamp(x, lo, hi), |r| lo <= r && r <= hi);
+    if lo <= hi {
+        pudding::reference!(clamp(x, lo, hi), x.max(lo).min(hi));
+    }
+}
+```
+
+`reference!` compares two expressions with `assert_eq!`. Choose an independent
+oracle. `contract!` checks the postcondition when the precondition holds.
+An unreachable assertion can fail the vacuity check.
+
+Use `pudding::using!(limit >= 0, clamp(x, 0, limit), |r| 0 <= r && r <= limit)`
+to require the precondition at a call site, check the result and return it.
+Put that expression in a reusable test helper. Rust inlines the implementation
+and verifies both obligations at each call. TypeScript can instead use a
+previously proved abstract guarantee. All three Rust macros also execute
+in ordinary Cargo tests.
+
+## Mutation audits
+
+```sh
+cargo pudding audit --limit 24
+cargo pudding audit examples-rs -t clamp --json
+cargo pudding audit --regressions
+```
+
+Run this on a trusted crate. Supply the member directory when starting
+from a virtual workspace. The auditor copies the Cargo workspace into a
+temporary directory and uses a private build target. It skips build and
+dependency caches. Symlinks in the copied tree and relative dependencies
+outside the workspace can prevent staging. Build scripts and tests still
+run with your permissions.
+
+The selected laws must all prove with native cross-checks enabled. Filter
+by law name with `-t` if some laws require runtime fallback. The auditor
+tries changes to reached free functions in the member's `src/`, including
+constant and parameter returns, boundary edits and reversed operands.
+It visits functions in turn, with a default limit of 24 mutations, a
+180-second baseline timeout and 30 seconds per verification after that.
+
+Concrete failures kill a mutation. A survivor must prove the same laws
+again. Compiler failures, timeouts and incomplete checks are inconclusive.
+Survivors are advisory. For simple integer and boolean functions without
+nested calls, Pudding tries to prove equivalence over the full parameter
+types or show a differing input. Before reporting a difference it verifies
+and executes both results at that input. Other comparisons remain unknown.
+`--json` exposes `mutants[].analysis` and `--regressions` prints tests that
+preserve the original behavior where the two versions differ. Review the
+domain and paste a chosen test into the implementation's module.
+
+## Counterexample regressions
+
+Run `cargo pudding --regressions` or add `--reporter json` and read
+`laws[].regression`. For a concrete failure with reconstructible scalar
+arguments, including bounded integers, Pudding prints a `#[test]` with
+the law body and a fixed input. Paste it beside the law and run
+`cargo test regression_`. Confirm it fails before fixing the bug. Reports
+without a replayable witness omit the test.
+
 ## Running
 
 ```sh

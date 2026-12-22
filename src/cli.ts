@@ -21,6 +21,8 @@ Usage
 Options
   -t, --name <pattern>   only laws whose name matches this regular expression
   -w, --watch            same as the watch command
+      --regressions      show runnable tests for concrete counterexamples or differing survivors
+      --changed <base>   audit implementations affected by changes since a Git revision
       --limit <n>        maximum mutations to check with audit (default: 24)
       --json             write machine-readable results
       --strict           fail when a law was only executed, not proved
@@ -62,6 +64,7 @@ function clearStaleReceiptFromArgv(argv: readonly string[]): void {
       arg === '-t' ||
       arg === '--name' ||
       arg === '--reporter' ||
+      arg === '--changed' ||
       arg === '--limit' ||
       arg === '--emit'
     )
@@ -83,6 +86,8 @@ async function main(): Promise<void> {
     allowPositionals: true,
     options: {
       name: { type: 'string', short: 't' },
+      changed: { type: 'string' },
+      regressions: { type: 'boolean' },
       limit: { type: 'string' },
       watch: { type: 'boolean', short: 'w' },
       strict: { type: 'boolean' },
@@ -143,11 +148,23 @@ async function main(): Promise<void> {
 
   const [command, ...rest] = positionals
 
+  if (values.changed !== undefined && command !== 'audit')
+    throw new Error('--changed requires audit')
+
   if (values.limit !== undefined && command !== 'audit') throw new Error('--limit requires audit')
 
   if (command === 'audit' || command === 'diff') {
     for (const key of Object.keys(values)) {
-      if (!['cwd', 'json', 'reporter', 'limit'].includes(key))
+      if (
+        ![
+          'cwd',
+          'json',
+          'reporter',
+          'limit',
+          'changed',
+          ...(command === 'audit' ? ['regressions'] : []),
+        ].includes(key)
+      )
         throw new Error(`--${key} does not apply to ${command}`)
     }
 
@@ -166,7 +183,7 @@ async function main(): Promise<void> {
       throw new Error('--limit needs a positive integer')
 
     const { audit } = await import('./audit.ts')
-    return audit(cwd, rest, named === 'json', limit)
+    return audit(cwd, rest, named === 'json', limit, values.changed, values.regressions)
   }
 
   const [{ run }, { format }] = await Promise.all([import('./runner.ts'), import('./report.ts')])
@@ -174,6 +191,7 @@ async function main(): Promise<void> {
     cwd,
     ...(filters.length ? { files: filters } : {}),
     ...(values.name ? { name: values.name } : {}),
+    ...(values.regressions ? { regressions: true } : {}),
     ...(values.strict ? { strict: true } : {}),
     ...(values['no-cache'] ? { cache: false } : {}),
     ...(values['no-cross-check'] ? { crossCheck: false } : {}),

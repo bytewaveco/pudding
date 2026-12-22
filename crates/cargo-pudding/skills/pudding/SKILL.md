@@ -95,6 +95,9 @@ enabled. Report warnings and any laws that did not reach `proved`.
 Check the installed version's exports and `--help` before using these features.
 
 - In TypeScript, compare against an independent oracle with `reference`. For a reusable bigint guarantee, declare a `contract` first in the same file. Its `ensures` takes the result first. Select both the contract and callers using `{ using: [fn] }`.
-- Review `npx pudding diff HEAD` for changed domains, guards and assertions. Use `npx pudding audit` on trusted code to find mutations the laws allow. Check survivors for equivalent behavior before adding requirements.
+- In Rust, use `pudding::reference!(actual, oracle)`, `pudding::contract!(pre, call, |r| post)` or `pudding::using!(pre, call, |r| post)` inside a law. The last checks both obligations inline and returns the result.
+- Run `npx pudding --regressions` or `cargo pudding --regressions` to preserve a concrete failure. Save the Node test beside the law or paste the Rust test in the same module. Verify that it fails before the fix and passes afterward.
+- Run `cargo pudding audit` or `npx pudding audit --changed HEAD` on trusted code. For a differing survivor, check whether the input is in scope before adopting the test from `audit --regressions`.
+- Review `npx pudding diff HEAD` for changed domains, guards and assertions.
 - For multi-step behavior use `checkModel` from `@bytewaveco/pudding/model` or `pudding::Model`. When using `checkImplementation`, create a fresh instance per history. Report replay coverage separately from model exploration.
 - For CI, pass `--receipt receipt.json` on the full run where supported. Check the verdict and taints. Filtering, skipping laws or disabling checks can taint a receipt.

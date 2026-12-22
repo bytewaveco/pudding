@@ -69,3 +69,10 @@ fn formatted_dollars_start_with_sign(cents: SafeAmount) {
     let text = format_dollars(*cents);
     assert!(text.starts_with('$'));
 }
+
+#[law(name = "rounding half dollars away from zero")]
+fn rounding_half_dollars(dollars: Int<0, 1_000_000>) {
+    let cents = *dollars * 100 + 50;
+    assert_eq!(round_to_dollars(cents), *dollars + 1);
+    assert_eq!(round_to_dollars(-cents), -*dollars - 1);
+}
