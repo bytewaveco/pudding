@@ -792,6 +792,18 @@ describe('the Lean encoding', () => {
     )
   })
 
+  test('parallel batches return mixed verdicts in the original theorem order', async () => {
+    const expected = Array.from({ length: 23 }, (_, i) => ![0, 5, 9, 16, 22].includes(i))
+    const statements = expected.map(
+      (ok, i) => ` : (${i} : Int) = ${ok ? i : i + 1} := by decide +kernel`,
+    )
+    const outcomes = await prove(lean, FAST_HEADER, statements, 3)
+    assert.deepEqual(
+      outcomes.map((outcome) => outcome.ok),
+      expected,
+    )
+  })
+
   test('every rejected theorem is seen, however many there are', async () => {
     const wrong = Array.from(
       { length: 150 },

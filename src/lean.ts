@@ -2040,14 +2040,11 @@ export async function prove(
   const directory = await mkdtemp(join(tmpdir(), 'pudding-'))
 
   try {
-    const chunks: string[][] = []
-
-    if (alone) for (const statement of statements) chunks.push([statement])
-    else {
-      const workers = Math.max(1, Math.min(processes, Math.ceil(statements.length / 8)))
-      const size = Math.ceil(statements.length / workers)
-      for (let i = 0; i < statements.length; i += size) chunks.push(statements.slice(i, i + size))
-    }
+    const chunkCount = alone
+      ? statements.length
+      : Math.max(1, Math.min(Math.floor(processes), Math.ceil(statements.length / 8)))
+    const chunks = Array.from({ length: chunkCount }, (): string[] => [])
+    for (let i = 0; i < statements.length; i++) chunks[i % chunkCount]!.push(statements[i]!)
 
     const snapshot =
       chunks.length <= SNAPSHOT_MAX_CHUNKS
@@ -2090,7 +2087,7 @@ export async function prove(
       }
     }
 
-    const results: LeanOutcome[][] = []
+    const results: LeanOutcome[] = []
     let next = 0
     let stopped = false
 
@@ -2099,7 +2096,8 @@ export async function prove(
         const i = next++
 
         try {
-          results[i] = await attempt(chunks[i]!, `Proof${i}.lean`)
+          const outcomes = await attempt(chunks[i]!, `Proof${i}.lean`)
+          for (let j = 0; j < outcomes.length; j++) results[i + j * chunkCount] = outcomes[j]!
         } catch (error) {
           stopped = true
           throw error
@@ -2110,7 +2108,7 @@ export async function prove(
     await Promise.all(
       Array.from({ length: Math.min(Math.max(1, processes), chunks.length) }, worker),
     )
-    return results.flat()
+    return results
   } finally {
     await rm(directory, { recursive: true, force: true })
   }
