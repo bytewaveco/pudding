@@ -6,6 +6,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readdirSync,
+  realpathSync,
   readFileSync,
   rmSync,
   statSync,
@@ -1893,7 +1894,7 @@ export async function runAudit(options: AuditOptions): Promise<AuditReport> {
 
   const { config } = await loadConfig(cwd)
   const lean = locateLean(config, cwd)
-  const workRoot = mkdtempSync(join(tmpdir(), 'pudding-audit-'))
+  const workRoot = mkdtempSync(join(realpathSync(tmpdir()), 'pudding-audit-'))
   const workers: AuditWorker[] = []
 
   try {
