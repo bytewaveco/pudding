@@ -1268,3 +1268,80 @@ test('replay preserves adapter methods and rejects ambiguous comparisons', async
   const report = await checkImplementation(spec, bad)
   assert.equal(report.failures[0]?.kind, 'equals-error')
 })
+
+test('collapsed replay distinguishes an explicit undefined successor from a missing successor', async () => {
+  const spec: ModelSpec<number | undefined> = {
+    init: () => 0,
+    key: () => 'one',
+    actions: { unset: () => branch([step('unset', undefined)]) },
+  }
+  await assertImplementation(
+    spec,
+    {
+      create: (value) => ({ value }),
+      execute(impl) {
+        impl.value = undefined
+      },
+      observe: (impl) => impl.value,
+      project: (state) => state,
+    },
+    { strict: true },
+  )
+})
+
+test('errors in concrete walks prevent successful replay after state collapse', async () => {
+  for (const mode of ['throw', 'nested', 'constraint', 'mutate', 'unchecked'] as const) {
+    type State = { n: number }
+    const spec: ModelSpec<State> = {
+      init: () => ({ n: 0 }),
+      key: () => 'one',
+      detectMutation: mode !== 'unchecked',
+      actions: {
+        tick(state) {
+          if (state.n === 1) {
+            if (mode === 'throw') throw new Error('bad tick')
+            if (mode === 'nested') return branch([branch([]) as unknown as State])
+            if (mode === 'mutate' || mode === 'unchecked') state.n++
+          }
+
+          return { n: state.n + 1 }
+        },
+      },
+      constraint(state) {
+        if (mode === 'constraint' && state.n === 2) throw new Error('bad constraint')
+        return true
+      },
+    }
+    const report = await checkImplementation(
+      spec,
+      {
+        create: () => ({ n: 0 }),
+        execute(impl) {
+          impl.n++
+        },
+        project: (state) => state.n,
+        observe: (impl) => impl.n,
+      },
+      { extraHistories: 1, maxHistoryLength: 2 },
+    )
+
+    if (mode === 'unchecked') {
+      assert.equal(report.modelErrors.length, 0)
+      assert.equal(report.failures[0]?.kind, 'state-mismatch')
+      continue
+    }
+
+    assert.equal(report.ok, false, mode)
+    assert.equal(report.model.status, 'incomplete')
+    assert.equal(report.replay.stopReason, 'model-incomplete')
+    assert.equal(report.failures.length, 0)
+    assert.equal(
+      report.modelErrors[0]?.kind,
+      mode === 'mutate'
+        ? 'state-mutated'
+        : mode === 'constraint'
+          ? 'constraint-error'
+          : 'action-error',
+    )
+  }
+})

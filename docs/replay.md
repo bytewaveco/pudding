@@ -89,6 +89,7 @@ Non-plain objects, built-in subclasses, symbol keys, functions, or circular valu
 
 - `init()`, `actions`, `branch()`, `step(label, state)`, `constraint`, `view`, `key`, `detectMutation`, `maxStates`, `maxDepth`, and `fair`/`strongFair` config checks behave identically.
 - If the model itself hits an exploration error (`config-error`, `init-error`, `empty-init`, `key-error`, `constraint-error`, `action-error`, or `state-mutated`), replay is skipped and the report fails with `model.status === 'incomplete'`, `replay.status === 'incomplete'`, `replay.stopReason === 'model-incomplete'`, and the errors in `report.modelErrors`.
+- After state collapse, an extra walk or shrink attempt can reach a concrete state that exploration skipped. An action or constraint exception, malformed outcome or detected input mutation there stops replay with the same incomplete status. Coverage retains the work already performed. When a projection or custom comparator can observe fields outside the model key, concrete walks check the whole plain-data input for mutation. Non-plain states fall back to the model key.
 - When `spec.view` or `spec.key` collapses distinct raw states into one abstract node, `report.model.collapsed` is `true`, concrete replay still steps the model concretely so every executed transition is legal, and `report.notes` states that coverage is measured over the collapsed model graph.
 
 ## History generation and deterministic bounds
