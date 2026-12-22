@@ -94,7 +94,7 @@ enabled. Report warnings and any laws that did not reach `proved`.
 
 Check the installed version's exports and `--help` before using these features.
 
-- In TypeScript, compare against an independent oracle with `reference`. For a reusable bigint guarantee, declare a `contract` first in the same file. Its `ensures` takes the result first. Select both the contract and callers using `{ using: [fn] }`.
+- In TypeScript, compare against an independent oracle with `reference`. For a reusable bigint guarantee, declare a `contract` first in the same file. Its `ensures` takes the result first. Pass `{ using: [fn] }` to each caller. When filtering by name, select both the contract and its callers.
 - In Rust, use `pudding::reference!(actual, oracle)`, `pudding::contract!(pre, call, |r| post)` or `pudding::using!(pre, call, |r| post)` inside a law. The last checks both obligations inline and returns the result.
 - Run `npx pudding --regressions` or `cargo pudding --regressions` to preserve a concrete failure. Save the Node test beside the law or paste the Rust test in the same module. Verify that it fails before the fix and passes afterward.
 - Run `cargo pudding audit` or `npx pudding audit --changed HEAD` on trusted code. For a differing survivor, check whether the input is in scope before adopting the test from `audit --regressions`.
