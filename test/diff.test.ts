@@ -603,3 +603,50 @@ describe('specification-aware diff', () => {
     assert.ok(report.durationMs >= 0)
   })
 })
+
+test('specs track destructured values, classes and the source and export of used imports', async () => {
+  const src = `import {law,expect,domain} from '@bytewaveco/pudding'
+import {one as choice, one as unused} from './a.ts'
+import type {Input} from './a.ts'
+const {nested:[expected]}={nested:[1n]}
+class Table { static value = 1n }
+law('pattern',domain<bigint>(),x=>expect(x).toBe(expected))
+law('class',domain<bigint>(),x=>expect(x).toBe(Table.value))
+law('function',domain<bigint>(),x=>expect(x).toBe(choice()))
+law('type',domain<Input>(),x=>expect(x).toBe(x))`
+  const dep = 'export type Input = bigint; export const one=()=>1n, two=()=>2n'
+  const repo = makeRepo({ 'a.ts': dep, 'b.ts': dep, 'a.law.ts': src })
+  writeFiles(repo, {
+    'a.law.ts': src
+      .replace('[1n]', '[2n]')
+      .replace('value = 1n', 'value = 2n')
+      .replace('one as choice', 'two as choice')
+      .replace("Input} from './a.ts'", "Input} from './b.ts'"),
+  })
+  const report = await computeDiff(repo, 'HEAD')
+  assert.deepEqual(report.files[0]?.specs.map((s) => s.name).sort(), [
+    'class',
+    'function',
+    'pattern',
+    'type',
+  ])
+  assert.match(formatDiff(report, { color: false }), /two/)
+  writeFiles(repo, { 'a.law.ts': src.replace('one as unused', 'two as unused') })
+  assert.equal((await computeDiff(repo, 'HEAD')).summary.modified, 0)
+})
+
+test('warns about nested registrations and dependencies renamed away from a live import', async () => {
+  const repo = makeRepo({
+    'dep.ts': 'export const x = 1n',
+    'dynamic.law.ts': `import {law,expect,domain} from '@bytewaveco/pudding'
+import {x} from './dep.ts'
+function register(){law('hidden',domain<bigint>(),y=>expect(y).toBe(x))}
+register()
+law('visible',domain<bigint>(),y=>expect(y).toBe(x))`,
+  })
+  git(repo, ['mv', 'dep.ts', 'moved.ts'])
+  const file = (await computeDiff(repo, 'HEAD')).files[0]!
+  assert.ok(file.caveats.some((c) => c.includes('dynamic or conditional')))
+  assert.equal(file.changedDependencies[0]?.gitStatus, 'renamed')
+  assert.deepEqual(file.changedDependencies[0]?.affectedSpecs, ['visible'])
+})

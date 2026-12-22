@@ -34,6 +34,7 @@ For each specification matched by file (following Git file renames) and full nam
 | **guards**                          | Early-return (`if (c) return`), wrapping `if`/`else` guards, guard scope around `expect()` calls in `law()`, or `requires` in `contract()`.          |
 | **assertions / ensures**            | `expect(...)` calls in `law()`, or `ensures` postconditions in `contract()`.                                                                         |
 | **body / actual / oracle / target** | Non-guard callback logic or referenced file-local helpers in `law()`, `actual`/`oracle` in `reference()`, or `fn` (`target`) in `contract()`.        |
+| **imports**                         | A referenced binding points to a different module or export.                                                                                         |
 | **proof**                           | Authored Lean tactic scripts in `{ proof: '...' }` added, modified, or removed.                                                                      |
 | **options**                         | Other option fields added, modified, or removed.                                                                                                     |
 
@@ -56,7 +57,7 @@ A specification's meaning can change even when its `*.law.ts` file is untouched 
 - **Direct changed dependencies**, including which imported values and types come from the changed file and which specs in the law file reference them.
 - **Transitive changed dependencies**, showing the import chain (`via ...`).
 - **Configuration and manifest caveats** when `pudding.config.*`, `tsconfig.json`, or `package.json`/lockfiles changed.
-- **Static analysis caveats** when a `*.law.ts` file has syntax errors, dynamic `import()`, computed spec names (`law(variable, ...)`), specs inside loops/conditionals, unresolved local imports, or `.only` skipping sibling specs.
+- **Static analysis caveats** when a `*.law.ts` file has syntax errors, dynamic `import()`, computed spec names (`law(variable, ...)`), specs inside helpers, loops or conditionals, unresolved local imports, or `.only` skipping sibling specs.
 
 When any dependency changed, re-run `pudding` to re-verify the laws against the updated code.
 
